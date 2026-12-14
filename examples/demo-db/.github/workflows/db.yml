@@ -29,6 +29,9 @@ jobs:
     uses: akaalholdings/azsqlcd/.github/workflows/verify.yml@v1.0.0
     permissions:
       contents: read
+    # Optional independent offline Microsoft SQL Projects build (no database access):
+    # with:
+    #   sqlproj: db.sqlproj
 
   # Push: builds the commit and creates release r<n>. Dispatch: builds the tag again and compares.
   release:
@@ -149,6 +152,12 @@ jobs:
       # evidence-mode: artifact # artifact (default, immutable-release safe) | branch | release
       # security: true
       # runs-on-security: '{"group":"azsql-prod-security"}'
+      # wave: '1' # Optional canary/batched rollout: assign `wave = 1` / `wave = 2` on targets in azsqlcd.toml
+
+  # Optional multi-target canary + batch rollout for prod:
+  # 1. Uncomment `wave: '1'` on `prod` above and assign `wave = 1` / `wave = 2` on prod targets in azsqlcd.toml.
+  # 2. Add a `validate_prod_canary` job (`needs: [release, prod]`) that runs health and Query Store checks.
+  # 3. Duplicate the `prod` job as `prod_batch` with `needs: [release, validate_prod_canary]` and `wave: '2'`.
 
   # Optional post-stage validation hook (uncomment and wire into the next stage's `needs:`):
   # validate_test:

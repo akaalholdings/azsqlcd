@@ -414,7 +414,7 @@ COMMANDS = {
     # command -> flags that take a value, flags that take none (docs/design.md, "Command line")
     "verify": ({"--base", "--ci"}, set()),
     "build": ({"--commit", "--out", "--ci"}, set()),
-    "targets": ({"--bundle", "--digest", "--env", "--ci"}, set()),
+    "targets": ({"--bundle", "--digest", "--env", "--wave", "--ci"}, set()),
     "plan": ({"--bundle", "--digest", "--env", "--target", "--out", "--ci"}, set()),
     "deploy": (
         {
@@ -430,7 +430,7 @@ COMMANDS = {
             "--triggering-actor",
             "--ci-run-url",
         },
-        {"--inline-plan", "--security"},
+        {"--inline-plan", "--security", "--verify-clean"},
     ),
     "drift": ({"--bundle", "--digest", "--env", "--target", "--export", "--out", "--ci"}, set()),
     "export": ({"--root", "--env", "--target", "--out", "--schema", "--ci"}, set()),
@@ -490,7 +490,8 @@ def test_every_tool_call_writes_ci_outputs_and_database_commands_install_the_dri
 def test_gated_deploy_uses_the_approved_plan_and_ungated_deploy_plans_under_the_lock():
     (deploy,) = [lines for where, lines in tool_calls() if where == ".github/workflows/stage.yml: deploy"]
     assert "${{ inputs.gated && '--expect-plan-file' || '--inline-plan' }}" in deploy
-    plan_file = "format('plan/plan-{0}-{1}/plan.json', inputs.environment, matrix.target.id)"
+    assert "--verify-clean" in deploy
+    plan_file = "format('plan/plan-{0}-{1}/plan.json', needs.targets.outputs.scope, matrix.target.id)"
     assert f"${{{{ inputs.gated && {plan_file} || '' }}}}" in deploy
     for flag in ("--approved-by", "--approved-utc", "--triggering-actor", "--ci-run-url"):
         assert any(flag in line for line in deploy), flag
@@ -517,16 +518,17 @@ def test_an_artefact_holds_one_directory_of_its_name_and_a_download_by_pattern_m
     # by pattern merges: one layout for one target and for several.
     stage = jobs(WORKFLOWS / "stage.yml")
     expected_artefacts = (
-        ("plan", "plan", "plan-${{ inputs.environment }}-${{ matrix.target.id }}"),
+        ("plan", "plan", "plan-${{ needs.targets.outputs.scope }}-${{ matrix.target.id }}"),
         (
             "deploy",
             "report",
-            "report-${{ inputs.environment }}-${{ matrix.target.id }}-a${{ github.run_attempt }}",
+            "report-${{ needs.targets.outputs.scope }}-${{ matrix.target.id }}-a${{ github.run_attempt }}",
         ),
         (
             "security",
             "report",
-            "report-${{ inputs.environment }}-${{ matrix.target.id }}-security-a${{ github.run_attempt }}",
+            "report-${{ needs.targets.outputs.scope }}-${{ matrix.target.id }}"
+            "-security-a${{ github.run_attempt }}",
         ),
     )
     for job_id, kind, name in expected_artefacts:
@@ -551,7 +553,9 @@ def test_an_artefact_holds_one_directory_of_its_name_and_a_download_by_pattern_m
     # and security jobs is plan/<artefact name>/plan.json
     approved = [values for values in downloads if values.get("path") == "plan"]
     assert len(approved) == 2
-    assert all(a["name"] == "plan-${{ inputs.environment }}-${{ matrix.target.id }}" for a in approved)
+    assert all(
+        a["name"] == "plan-${{ needs.targets.outputs.scope }}-${{ matrix.target.id }}" for a in approved
+    )
     assert all("name" in values for values in downloads if "pattern" not in values)
 
 
@@ -1185,7 +1189,7 @@ def test_deploy_runs_only_after_the_gate_or_with_an_inline_plan_and_never_in_che
     )
     stage = jobs(WORKFLOWS / "stage.yml")
     assert stage["plan"]["if"] == "${{ inputs.gated || inputs.check-only }}"
-    assert stage["gate"]["needs"] == "plan" and "if" not in stage["gate"]
+    assert stage["gate"]["needs"] == ["targets", "plan"] and "if" not in stage["gate"]
     assert deploy["environment"] == "${{ inputs.environment }}"
     assert stage["plan"]["environment"] == "${{ inputs.environment }}-plan"
 
@@ -2108,8 +2112,9 @@ PINNED_INPUTS = {
         "runs-on-light",
         "runs-on-security",
         "security",
+        "wave",
     },
-    "verify.yml": {"runs-on"},
+    "verify.yml": {"runs-on", "sqlproj"},
     "drift.yml": {"environment", "export_object", "runs-on", "runs-on-light", "target"},
     "onboard.yml": {
         "action",

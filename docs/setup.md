@@ -1185,6 +1185,32 @@ From tool version 1.0.0:
 - `drift.yml` accepts optional inputs `export_object` and `target` to run `drift --export` and
   upload the live module file as an artefact.
 
+### Post-deploy clean-plan verification, canary rollout waves and optional SQL Projects check
+
+From tool version 1.0.0:
+
+- **Post-deploy clean-plan verification (`--verify-clean`)**: `stage.yml` passes `--verify-clean`
+  to `azsqlcd deploy`. Whenever a deploy executes one or more units, the engine recomputes a fresh
+  plan under the deploy lock immediately after closing the run and fails loud with exit 23
+  `POST_DEPLOY_NOT_CLEAN` (marking the run `unknown`) if the follow-up plan is not a clean `NOOP`.
+- **Canary and batched multi-target rollouts (`wave`)**: assign an optional positive integer
+  `wave = 1`, `wave = 2`, ... on each target under `[env.<name>.targets]` in `azsqlcd.toml`
+  (default `1`). Call `stage.yml` with `wave: '1'` for the canary target, run automated health
+  and Query Store checks in a validation job, then call `stage.yml` with `wave: '2'` for the
+  remaining targets. All plan, report, and evidence artefacts are scoped by `<env>-w<N>` so waves
+  within the same workflow run never collide.
+- **Optional independent offline `.sqlproj` build**: pass `sqlproj: <relative-path>.sqlproj` to
+  `verify.yml` on pull requests to run `dotnet build "<sqlproj>" -p:NetCoreBuild=true --nologo`
+  as an independent offline SQL Projects validation step alongside `azsqlcd verify` (zero database
+  access or extra permissions). `azsqlcd` remains the sole deployment engine.
+- **Tool-repository governance on public and single-maintainer repositories**:
+  `scripts/setup_repo.py --tool-repo` automatically detects public repositories (skipping the
+  private/internal-only `actions/permissions/access` endpoint) and private user-owned repositories
+  (`access_level = "user"`). For a single-maintainer repository where GitHub forbids approving your
+  own pull requests, pass `--solo-maintainer` alongside `--tool-repo` to keep pull requests, all
+  four CI checks, no force push, no branch deletion, and immutable `v*` tags active while setting
+  `required_approving_review_count = 0`; organisation copies must keep the default (`>= 1` review).
+
 ## 8. Operation
 
 - `docs/runbook.md`: exit codes, reason codes and recovery; one line for each finding code of

@@ -195,8 +195,13 @@ def desired_rulesets() -> tuple[dict[str, Any], ...]:
     return (branch, tags)
 
 
-def desired_tool_rulesets() -> tuple[dict[str, Any], ...]:
-    """Baseline rulesets for the tool repository (docs/porting.md, step B.6)."""
+def desired_tool_rulesets(*, solo_maintainer: bool = False) -> tuple[dict[str, Any], ...]:
+    """Baseline rulesets for the tool repository (docs/porting.md, step B.6).
+
+    ``solo_maintainer=True`` is only for single-maintainer personal/upstream copies where GitHub
+    forbids approving your own pull request: it keeps pull requests, all four CI checks, no force
+    push, no delete and immutable ``v*`` tags enforced while relaxing approving-review count to 0.
+    """
     branch = {
         "name": BRANCH_RULESET,
         "target": "branch",
@@ -209,10 +214,10 @@ def desired_tool_rulesets() -> tuple[dict[str, Any], ...]:
             {
                 "type": "pull_request",
                 "parameters": {
-                    "required_approving_review_count": 1,
+                    "required_approving_review_count": 0 if solo_maintainer else 1,
                     "dismiss_stale_reviews_on_push": True,
                     "require_code_owner_review": False,
-                    "require_last_push_approval": True,
+                    "require_last_push_approval": not solo_maintainer,
                     "required_review_thread_resolution": False,
                 },
             },
@@ -260,6 +265,7 @@ class Live:
 class ToolLive:
     access_level: str | None
     rulesets: dict[str, dict[str, Any]]  # name -> full ruleset JSON, with its id
+    expected_access_level: str | None = TOOL_ACCESS_LEVEL
 
 
 def environment_state(
@@ -323,11 +329,23 @@ def read_live(call: Gh, repo: str) -> Live:
 
 
 def read_tool_live(call: Gh, repo: str) -> ToolLive:
+    meta = call("GET", f"repos/{repo}", None) or {}
+    is_public = meta.get("private") is False
+    owner_type = str((meta.get("owner") or {}).get("type") or "Organization")
+    if is_public:
+        # GitHub returns HTTP 422 on actions/permissions/access for public repositories.
+        return ToolLive(
+            access_level=None,
+            rulesets=_read_rulesets(call, repo),
+            expected_access_level=None,
+        )
+    expected_level = "user" if owner_type == "User" else TOOL_ACCESS_LEVEL
     access = call("GET", f"repos/{repo}/actions/permissions/access", None) or {}
     level = access.get("access_level")
     return ToolLive(
         access_level=level if isinstance(level, str) and level else None,
         rulesets=_read_rulesets(call, repo),
+        expected_access_level=expected_level,
     )
 
 
@@ -654,27 +672,28 @@ def stricter_notes(dba_team_id: int, live: Live) -> list[str]:
     return notes
 
 
-def plan_tool_changes(repo: str, live: ToolLive) -> list[Change]:
+def plan_tool_changes(repo: str, live: ToolLive, *, solo_maintainer: bool = False) -> list[Change]:
     """Every write that brings the tool repository to its governance policy."""
     changes: list[Change] = []
-    if live.access_level != TOOL_ACCESS_LEVEL:
+    if live.expected_access_level is not None and live.access_level != live.expected_access_level:
         changes.append(
             Change(
-                f"actions access: access_level is {live.access_level!r}, policy {TOOL_ACCESS_LEVEL!r}",
+                f"actions access: access_level is {live.access_level!r}, "
+                f"policy {live.expected_access_level!r}",
                 "PUT",
                 f"repos/{repo}/actions/permissions/access",
-                {"access_level": TOOL_ACCESS_LEVEL},
+                {"access_level": live.expected_access_level},
             )
         )
-    for ruleset in desired_tool_rulesets():
+    for ruleset in desired_tool_rulesets(solo_maintainer=solo_maintainer):
         changes += ruleset_changes(repo, ruleset, live.rulesets.get(ruleset["name"]))
     return changes
 
 
-def tool_stricter_notes(live: ToolLive) -> list[str]:
+def tool_stricter_notes(live: ToolLive, *, solo_maintainer: bool = False) -> list[str]:
     """Stricter settings on the tool repository that the script preserves."""
     notes: list[str] = []
-    for ruleset in desired_tool_rulesets():
+    for ruleset in desired_tool_rulesets(solo_maintainer=solo_maintainer):
         notes += ruleset_stricter(ruleset, live.rulesets.get(ruleset["name"]))
     return notes
 
@@ -1236,15 +1255,26 @@ def run_tool_repo(
     check_runners: bool = False,
     managed_identity: bool = False,
     expected_ref: str | None = None,
+    solo_maintainer: bool = False,
 ) -> int:
     """Compare or apply tool-repository governance settings. Returns 0 when the repo meets policy."""
     live = read_tool_live(call, repo)
-    changes = plan_tool_changes(repo, live)
+    if live.expected_access_level is None:
+        out(
+            "note: public repository: GitHub actions/permissions/access applies only to private "
+            "and internal repositories (skipped)."
+        )
+    if solo_maintainer:
+        out(
+            "note: --solo-maintainer sets required_approving_review_count=0 and "
+            "require_last_push_approval=false on main; organisation mirrors must use the default."
+        )
+    changes = plan_tool_changes(repo, live, solo_maintainer=solo_maintainer)
     for change in changes:
         if not check:
             call(change.method, change.path, change.body)
         out(f"{'differs' if check else 'applied'}: {change.summary}")
-    for note in tool_stricter_notes(live):
+    for note in tool_stricter_notes(live, solo_maintainer=solo_maintainer):
         out(f"note: stricter setting preserved: {note}")
     manual: list[str] = []
     if check_runners or managed_identity:
@@ -1271,6 +1301,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--tool-repo",
         action="store_true",
         help="apply or --check tool-repository governance settings instead of database-repo settings",
+    )
+    parser.add_argument(
+        "--solo-maintainer",
+        action="store_true",
+        help="with --tool-repo: allow 0 approving PR reviews on main (for single-maintainer repos; "
+        "organisation copies must keep the default of >= 1 approving review)",
     )
     parser.add_argument(
         "--check-runners",
@@ -1325,6 +1361,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--tool-repo cannot be combined with --print-azure or --bump")
     if args.tool_repo and args.dba_team:
         parser.error("--dba-team is not used with --tool-repo")
+    if args.solo_maintainer and not args.tool_repo:
+        parser.error("--solo-maintainer is an option of --tool-repo")
     if (args.check_runners or args.managed_identity) and offline_mode:
         parser.error("--check-runners and --managed-identity cannot be combined with --print-azure or --bump")
     if args.subject_prefix is not None and not offline_mode:
@@ -1396,6 +1434,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 check_runners=args.check_runners,
                 managed_identity=args.managed_identity,
                 expected_ref=args.tool_sha,
+                solo_maintainer=args.solo_maintainer,
             )
         except SetupError as error:
             print(f"setup_repo: {error}", file=sys.stderr)

@@ -1576,9 +1576,68 @@ def test_check_runners_with_tool_sha_rejects_tag_mismatch_and_accepts_matching_s
         ["--repo", REPO, "--print-azure", "--tool-sha", "A" * 40],
         ["--repo", REPO, "--dba-team", "dba", "--check", "--tool-sha", SAMPLE_SHA],
         ["--repo", REPO, "--bump", "v0.3.0", "v1.0.0", "--tool-sha", SAMPLE_SHA],
+        ["--repo", REPO, "--dba-team", "dba", "--solo-maintainer"],
     ],
 )
 def test_tool_sha_invalid_args_exit_2(argv):
     with pytest.raises(SystemExit) as stop:
         setup_repo.main(argv)
     assert stop.value.code == 2
+
+
+def test_tool_repo_public_repository_skips_actions_access_and_applies_rulesets():
+    """Public repositories get HTTP 422 on actions/permissions/access; setup_repo skips that endpoint."""
+    tool_repo = "akaalholdings/azsqlcd"
+    github = FakeGitHub(tool_repo)
+    github.repo_meta["private"] = False
+    github.repo_meta["owner"]["type"] = "User"
+
+    def guard_no_access(method: str, path: str, body: Mapping[str, Any] | None) -> Any:
+        assert "actions/permissions/access" not in path, f"must not call {method} {path} on public repo"
+        return github(method, path, body)
+
+    lines: list[str] = []
+    assert setup_repo.run_tool_repo(guard_no_access, tool_repo, True, lines.append) == 1
+    assert any("public repository" in line for line in lines)
+    assert any("ruleset azsqlcd-main: does not exist" in line for line in lines)
+
+    lines.clear()
+    assert setup_repo.run_tool_repo(guard_no_access, tool_repo, False, lines.append) == 0
+    assert not any("actions/permissions/access" in path for _, path in github.writes)
+    lines.clear()
+    assert setup_repo.run_tool_repo(guard_no_access, tool_repo, True, lines.append) == 0
+
+
+def test_tool_repo_private_user_owned_repository_sets_user_access_level():
+    tool_repo = "akaalholdings/azsqlcd"
+    github = FakeGitHub(tool_repo)
+    github.repo_meta["private"] = True
+    github.repo_meta["owner"]["type"] = "User"
+    lines: list[str] = []
+    assert setup_repo.run_tool_repo(github, tool_repo, False, lines.append) == 0
+    assert github.access_level == "user"
+    lines.clear()
+    assert setup_repo.run_tool_repo(github, tool_repo, True, lines.append) == 0
+
+
+def test_tool_repo_solo_maintainer_keeps_pr_and_ci_checks_while_allowing_zero_reviews():
+    tool_repo = "akaalholdings/azsqlcd"
+    github = FakeGitHub(tool_repo)
+    github.repo_meta["private"] = False
+    github.repo_meta["owner"]["type"] = "User"
+    lines: list[str] = []
+    assert setup_repo.run_tool_repo(github, tool_repo, False, lines.append, solo_maintainer=True) == 0
+    assert any("--solo-maintainer" in line for line in lines)
+    main_rs = ruleset(github, setup_repo.BRANCH_RULESET)
+    pr_params = rule(main_rs, "pull_request")["parameters"]
+    assert pr_params["required_approving_review_count"] == 0
+    assert pr_params["require_last_push_approval"] is False
+    checks = {
+        c["context"] for c in rule(main_rs, "required_status_checks")["parameters"]["required_status_checks"]
+    }
+    assert checks == set(setup_repo.TOOL_REQUIRED_CHECKS)
+    # Solo check passes; default (organisation) check still flags review count < 1 and last_push_approval.
+    assert setup_repo.run_tool_repo(github, tool_repo, True, [].append, solo_maintainer=True) == 0
+    org_lines: list[str] = []
+    assert setup_repo.run_tool_repo(github, tool_repo, True, org_lines.append, solo_maintainer=False) == 1
+    assert any("required_approving_review_count" in line for line in org_lines)

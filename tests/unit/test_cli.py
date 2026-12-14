@@ -265,7 +265,9 @@ SWITCHES = (
     "inputs.force_no_readback",
     "inputs.schema",
     "inputs.export_object",
+    "inputs.wave",
 )
+SWITCH_VALUES = {"inputs.wave": "1"}
 RESOLVE_ACTIONS = yaml.safe_load(
     (REPO / "templates" / "db-repo" / ".github" / "workflows" / "resolve.yml").read_text(encoding="utf-8")
 )[True]["workflow_dispatch"]["inputs"]["action"]["options"]  # YAML reads the key `on` as true
@@ -305,9 +307,12 @@ def scenarios(block: str) -> Iterator[list[str]]:
     argument on or off, and for each resolve action. Empty lines are dropped, as the action does."""
     used = [name for name in SWITCHES if name in block]
     actions = RESOLVE_ACTIONS if "inputs.action" in block else ["x"]
-    for settings in itertools.product(("true", ""), repeat=len(used)):
+    for settings in itertools.product((True, False), repeat=len(used)):
         for action in actions:
-            values = dict(zip(used, settings, strict=True)) | {
+            values = {
+                name: (SWITCH_VALUES.get(name, "true") if on else "")
+                for name, on in zip(used, settings, strict=True)
+            } | {
                 "inputs.action": action,
                 "inputs.subject": "7",  # a migration, an object key, an environment or a run id
                 "steps.audit.outputs.approved_utc": "2026-10-07T09:00:00Z",

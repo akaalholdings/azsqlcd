@@ -1050,3 +1050,299 @@ def test_p1_5_and_p1_6_record_branch_and_release_modes_preserve_multi_target_ret
         if line.startswith("gh release upload")
     ]
     assert uploads == ["gh release upload r57 -R akaalholdings/db-sales assets/report-prod-eu-900-2.json"]
+
+
+# -------------------------------------------------------------- Open items: verify-clean, wave, sqlproj
+
+
+def test_verify_clean_plan_passes_on_chunked_deploy_and_fails_loud_when_work_remains():
+    """--verify-clean passes when a fresh plan under the deploy lock is NOOP (including a 101-proc
+    chunked deploy), and fails with Exit 23 POST_DEPLOY_NOT_CLEAN + run status unknown if any work
+    remains after commit."""
+    toml_text = _toml(table_model=True, module_chunk=100, gated=False)
+    cfg = config.load_config(toml_text)
+    db = FakeDatabase("sales", setup_sql=state.setup_sql(cfg, "prod", "sales-prod"))
+    db.out_of_band("CREATE SCHEMA [sales];")
+
+    files: dict[str, str] = {
+        "azsqlcd.toml": toml_text,
+        "migrations/migrations.sum": "azsqlcd-sum 1\n",
+        "schema/schemas/sales.sql": "CREATE SCHEMA [sales];\n",
+    }
+    ack_keys: list[str] = []
+    for i in range(1, 102):
+        name = f"usp_vc_{i:03d}"
+        db.out_of_band(f"CREATE PROCEDURE [sales].[{name}] AS BEGIN SELECT {i}; END;\n")
+        files[f"schema/procedures/sales.{name}.sql"] = (
+            f"CREATE OR ALTER PROCEDURE [sales].[{name}] AS BEGIN SELECT {i + 500}; END;\n"
+        )
+        ack_keys.append(f"PROCEDURE:[sales].[{name}]")
+    files["onboarding/prod/overwrite-ack.toml"] = (
+        "modules = [\n" + "".join(f'  "{k}",\n' for k in sorted(ack_keys)) + "]\n"
+    )
+    b = _bundle(files, seq=1)
+    hooks = tables.Hooks(b, cfg, env="prod")
+    with contextlib.closing(db.session()) as s:
+        onboard.baseline(
+            s,
+            b,
+            cfg,
+            "prod",
+            "sales-prod",
+            report_only=False,
+            confirm_database="sales",
+            tool_version="1.0.0",
+            tool_digest=TOOL_DIGEST_A,
+            table_hooks=hooks,
+        )
+
+    # 1. Clean 101-procedure chunked deploy with verify_clean_plan=True succeeds.
+    rep = runner.deploy(
+        b,
+        cfg,
+        "prod",
+        "sales-prod",
+        session_factory=db.session,
+        token_provider=_Tokens(),
+        expect_plan=None,
+        inline_plan=True,
+        tool_version="1.0.0",
+        tool_digest=TOOL_DIGEST_A,
+        table_hooks=hooks,
+        audit=AUDIT_APPROVED,
+        verify_clean_plan=True,
+    )
+    assert rep.exit_code == 0 and len(rep.modules_deployed) == 101
+
+    # 2. Simulate an omitted / corrupted state write right when _close_run marks status='ok' so the
+    #    post-deploy plan sees remaining work: deploy MUST raise Exit 23 POST_DEPLOY_NOT_CLEAN and
+    #    update the run row to status='unknown'.
+    files2 = dict(files)
+    files2["schema/procedures/sales.usp_vc_001.sql"] = (
+        "CREATE OR ALTER PROCEDURE [sales].[usp_vc_001] AS BEGIN SELECT 9999; END;\n"
+    )
+    b2 = _bundle(files2, seq=2)
+    hooks2 = tables.Hooks(b2, cfg, env="prod")
+
+    class _TamperingSession:
+        def __init__(self, inner):
+            self._inner = inner
+            self._tampered = False
+
+        @property
+        def closed(self) -> bool:
+            return self._inner.closed
+
+        def execute(self, sql: str):
+            res = self._inner.execute(sql)
+            if not self._tampered and "SET [status] = N'ok'" in sql:
+                self._tampered = True
+                # Revert recorded module hash to simulate a missed batch / inconsistent commit.
+                assert db.tables is not None
+                row = next(
+                    r
+                    for r in db.tables["object"]
+                    if str(r["object_key"]).casefold() == "procedure:[sales].[usp_vc_001]"
+                )
+                row["source_sha256"] = "0" * 64
+            return res
+
+        def close(self) -> None:
+            self._inner.close()
+
+    with pytest.raises(runner.RunError) as raised:
+        runner.deploy(
+            b2,
+            cfg,
+            "prod",
+            "sales-prod",
+            session_factory=lambda: _TamperingSession(db.session()),
+            token_provider=_Tokens(),
+            expect_plan=None,
+            inline_plan=True,
+            tool_version="1.0.0",
+            tool_digest=TOOL_DIGEST_A,
+            table_hooks=hooks2,
+            audit=AUDIT_APPROVED,
+            verify_clean_plan=True,
+        )
+    assert raised.value.exit_code == Exit.UNKNOWN
+    assert raised.value.reason_code == "POST_DEPLOY_NOT_CLEAN"
+    assert db.tables is not None
+    latest_run = max(db.tables["run"], key=lambda row: int(row["run_id"]))
+    assert latest_run["status"] == "unknown"
+
+
+def test_canary_wave_config_and_cli_targets_filtering(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+):
+    from azsqlcd import cli
+
+    toml_text = (
+        "[project]\n"
+        'name = "sales"\n'
+        'tenant_id = "00000000-0000-0000-0000-000000000000"\n'
+        "table_model = true\n"
+        "module_chunk = 100\n"
+        "min_token_minutes = 20\n\n"
+        "[identities]\n"
+        'plan_id = "00000000-0000-0000-0000-000000000001"\n'
+        'deploy_id = "00000000-0000-0000-0000-000000000002"\n\n'
+        "[env.prod]\n"
+        'plan_identity = "plan_id"\n'
+        'deploy_identity = "deploy_id"\n'
+        'drift = "block"\n'
+        "lock_timeout_ms = 30000\n"
+        "applock_wait_s = 600\n"
+        "job_timeout_minutes = 120\n"
+        "gated = true\n"
+        "require_approval = true\n"
+        "prevent_self_review = true\n"
+        "targets = [\n"
+        '  { id = "canary-uk", server = "s1.database.windows.net", database = "sales_uk", wave = 1 },\n'
+        '  { id = "batch-eu", server = "s2.database.windows.net", database = "sales_eu", wave = 2 },\n'
+        '  { id = "batch-us", server = "s3.database.windows.net", database = "sales_us", wave = 2 },\n'
+        "]\n"
+    )
+    cfg = config.load_config(toml_text)
+    assert [row["id"] for row in config.targets_matrix(cfg, "prod")] == ["canary-uk", "batch-eu", "batch-us"]
+    w1 = config.targets_matrix(cfg, "prod", wave=1)
+    assert [row["id"] for row in w1] == ["canary-uk"] and "wave" not in w1[0]
+    w2 = config.targets_matrix(cfg, "prod", wave=2)
+    assert [row["id"] for row in w2] == ["batch-eu", "batch-us"] and all(row["wave"] == 2 for row in w2)
+    with pytest.raises(ToolError) as err:
+        config.targets_matrix(cfg, "prod", wave=3)
+    assert err.value.reason_code == "TARGET_NOT_CONFIGURED"
+
+    b = _bundle({"azsqlcd.toml": toml_text, "migrations/migrations.sum": "azsqlcd-sum 1\n"}, seq=1)
+    rel_dir = tmp_path / "release"
+    release.write(release.Release(b.manifest, b.files), rel_dir)
+    gh_out = tmp_path / "gh_output.txt"
+    gh_sum = tmp_path / "gh_summary.md"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(gh_out))
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(gh_sum))
+    rc = cli.main(
+        [
+            "targets",
+            "--bundle",
+            str(rel_dir),
+            "--digest",
+            release.digest(b.manifest),
+            "--env",
+            "prod",
+            "--wave",
+            "2",
+            "--ci",
+            "github",
+        ]
+    )
+    assert rc == 0
+    stdout = capsys.readouterr().out
+    assert "batch-eu:" in stdout and "batch-us:" in stdout and "canary-uk:" not in stdout
+    matrix_line = next(
+        line for line in gh_out.read_text(encoding="utf-8").splitlines() if line.startswith("matrix=")
+    )
+    rows = json.loads(matrix_line.removeprefix("matrix="))
+    assert [row["id"] for row in rows] == ["batch-eu", "batch-us"]
+
+
+@needs_bash
+@needs_jq
+def test_stage_wave_scope_and_branch_evidence_isolation(tmp_path: Path):
+    agree_script = _stage_step("targets", "agree")
+    matrix = json.dumps(
+        [{"id": "canary-uk", "gated": True, "require_approval": True, "prevent_self_review": True}]
+    )
+    base_env = {
+        "ENVIRONMENT": "prod",
+        "MATRIX": matrix,
+        "GATED": "true",
+        "REQUIRE_APPROVAL": "true",
+        "PREVENT_SELF_REVIEW": "true",
+        "SECURITY": "false",
+        "EVIDENCE_MODE": "branch",
+    }
+    d_all = tmp_path / "all"
+    d_all.mkdir()
+    r_all = _run_bash(agree_script, d_all, {**base_env, "WAVE": ""})
+    assert r_all.returncode == 0 and "scope=prod" in (d_all / "output.txt").read_text(encoding="utf-8")
+
+    d_w1 = tmp_path / "w1"
+    d_w1.mkdir()
+    r_w1 = _run_bash(agree_script, d_w1, {**base_env, "WAVE": "1"})
+    assert r_w1.returncode == 0 and "scope=prod-w1" in (d_w1 / "output.txt").read_text(encoding="utf-8")
+
+    d_bad = tmp_path / "bad"
+    d_bad.mkdir()
+    r_bad = _run_bash(agree_script, d_bad, {**base_env, "WAVE": "0"})
+    assert r_bad.returncode != 0 and "positive integer" in r_bad.stdout
+
+    # Verify wave 1 and wave 2 in the SAME workflow run write distinct manifests & files on azsqlcd-evidence.
+    attach_script = _stage_step("record", "attach")
+    bare = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "--bare", "-q", str(bare)], check=True)
+    for wave, target_id in (("1", "canary-uk"), ("2", "batch-eu")):
+        wdir = tmp_path / f"wave-{wave}"
+        for rel_path, content in {
+            f"out/plan-prod-w{wave}-{target_id}/plan.json": json.dumps({"target": target_id}),
+            f"out/report-prod-w{wave}-{target_id}-a2/report.json": json.dumps({"target": target_id}),
+        }.items():
+            p = wdir / rel_path
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(content, encoding="utf-8")
+        res = _run_bash(
+            attach_script,
+            wdir,
+            {
+                "RELEASE": "r57",
+                "ENVIRONMENT": "prod",
+                "WAVE": wave,
+                "EVIDENCE_MODE": "branch",
+                "EVIDENCE_GIT_REMOTE": str(bare),
+                "GH_TOKEN": "unused",
+            },
+        )
+        assert res.returncode == 0, res.stdout + res.stderr
+    tree = subprocess.run(
+        ["git", "--git-dir", str(bare), "ls-tree", "-r", "--name-only", "refs/heads/azsqlcd-evidence"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.splitlines()
+    assert sorted(tree) == [
+        "evidence/r57/prod/evidence-manifest-w1-900-2.json",
+        "evidence/r57/prod/evidence-manifest-w2-900-2.json",
+        "evidence/r57/prod/plan-prod-w1-canary-uk-900-2.json",
+        "evidence/r57/prod/plan-prod-w2-batch-eu-900-2.json",
+        "evidence/r57/prod/report-prod-w1-canary-uk-900-2.json",
+        "evidence/r57/prod/report-prod-w2-batch-eu-900-2.json",
+    ]
+
+
+@needs_bash
+def test_verify_workflow_sqlproj_step_validates_path_and_runs_dotnet_build(tmp_path: Path):
+    verify_doc = yaml.safe_load((REPO / ".github" / "workflows" / "verify.yml").read_text(encoding="utf-8"))
+    (step,) = [s for s in verify_doc["jobs"]["verify"]["steps"] if s.get("id") == "sqlproj"]
+    script = str(step["run"])
+    fake_dotnet = '#!/bin/bash\nprintf \'%s\\n\' "dotnet $*" >> "$LOG"\n'
+
+    for bad_path in (
+        "/etc/passwd.sqlproj",
+        "../escape.sqlproj",
+        "db\\evil.sqlproj",
+        "readme.md",
+        "missing.sqlproj",
+    ):
+        d = tmp_path / f"bad-{abs(hash(bad_path))}"
+        d.mkdir()
+        res = _run_bash(script, d, {"SQLPROJ": bad_path}, {"dotnet": fake_dotnet})
+        assert res.returncode != 0, f"expected refusal for {bad_path!r}"
+
+    good_dir = tmp_path / "good"
+    (good_dir / "sql").mkdir(parents=True)
+    (good_dir / "sql" / "db.sqlproj").write_text("<Project />\n", encoding="utf-8")
+    res_ok = _run_bash(script, good_dir, {"SQLPROJ": "sql/db.sqlproj"}, {"dotnet": fake_dotnet})
+    assert res_ok.returncode == 0, res_ok.stdout + res_ok.stderr
+    assert (good_dir / "log.txt").read_text(encoding="utf-8").splitlines() == [
+        "dotnet build sql/db.sqlproj -p:NetCoreBuild=true --nologo"
+    ]

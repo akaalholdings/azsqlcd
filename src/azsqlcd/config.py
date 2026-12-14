@@ -228,6 +228,7 @@ class Target:
     id: str
     server: str
     database: str
+    wave: int = 1
 
 
 @dataclass(frozen=True)
@@ -480,8 +481,14 @@ def _environment(
     targets: list[Target] = []
     for i, item in enumerate(raw_targets):
         tpath = f"{path}.targets[{i}]"
-        t = _table(item, tpath, ("id", "server", "database"))
-        target = Target(_str(t, "id", tpath), _str(t, "server", tpath), _printable(t, "database", tpath))
+        t = _table(item, tpath, ("id", "server", "database"), ("wave",))
+        wave = _int(t, "wave", tpath, 1) if "wave" in t else 1
+        target = Target(
+            _str(t, "id", tpath),
+            _str(t, "server", tpath),
+            _printable(t, "database", tpath),
+            wave=wave,
+        )
         if not _TARGET_ID.fullmatch(target.id):
             raise _fail(f"{tpath}.id", "may hold only letters, digits, '_' and '-'")
         if target.id in seen_ids:
@@ -832,13 +839,24 @@ def security_client_id(config: Config, env: str) -> str | None:
     return config.identities[name]
 
 
-def targets_matrix(config: Config, env: str) -> list[dict[str, str | bool]]:
+def targets_matrix(config: Config, env: str, *, wave: int | None = None) -> list[dict[str, str | bool | int]]:
     """One row per target of the environment, for the workflow matrix. Client ids are resolved.
-    auth: how the jobs of the row sign in (oidc or managed-identity), with the same identities."""
+    auth: how the jobs of the row sign in (oidc or managed-identity), with the same identities.
+    wave: optional positive integer selecting one canary/rollout batch of targets."""
     environment = config.env.get(env)
     if environment is None:
         raise refused("ENV_NOT_CONFIGURED", f"azsqlcd.toml has no [env.{env}]", environment=env)
-    sec_extra: dict[str, str | bool] = {}
+    selected = (
+        tuple(t for t in environment.targets if t.wave == wave) if wave is not None else environment.targets
+    )
+    if wave is not None and not selected:
+        raise refused(
+            "TARGET_NOT_CONFIGURED",
+            f"azsqlcd.toml: [env.{env}] has no target in rollout wave {wave}",
+            environment=env,
+            wave=wave,
+        )
+    sec_extra: dict[str, str | bool | int] = {}
     if config.security.enabled:
         sec_cid = security_client_id(config, env)
         sec_extra = {
@@ -846,7 +864,7 @@ def targets_matrix(config: Config, env: str) -> list[dict[str, str | bool]]:
             "security_mode": config.security.mode,
             **({"security_client_id": sec_cid} if sec_cid is not None else {}),
         }
-    approval_extra: dict[str, str | bool] = {}
+    approval_extra: dict[str, str | bool | int] = {}
     if environment.require_approval:
         approval_extra = {
             "require_approval": True,
@@ -862,8 +880,9 @@ def targets_matrix(config: Config, env: str) -> list[dict[str, str | bool]]:
             "tenant_id": config.project.tenant_id,
             "gated": environment.gated,
             "auth": environment.auth,
+            **({"wave": target.wave} if target.wave != 1 else {}),
             **approval_extra,
             **sec_extra,
         }
-        for target in environment.targets
+        for target in selected
     ]

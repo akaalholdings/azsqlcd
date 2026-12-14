@@ -52,16 +52,25 @@ number and date. Version numbers follow semantic versioning.
   drops a module that holds live explicit grants, even when `[security] enabled = false`.
 - Optional `[project] schema_owner_policy = "deploy_identity" | "dba_precreated"` (`N3-F2`).
 - Workflow upgrades:
+  - `verify.yml` accepts optional `sqlproj` input for independent offline Microsoft SQL Projects
+    (`dotnet build -p:NetCoreBuild=true`) validation on pull requests with zero database access.
   - `onboard.yml` now supports `action = align` (plan identity, read-only) and uploads `report.json`
     from `baseline`.
   - `drift.yml` now accepts optional `export_object` and `target` inputs for `drift --export`.
   - `resolve.yml` now passes `--out resolve-report` and uploads `report.json`.
   - `stage.yml` now supports optional `security: true` and `runs-on-security` inputs for the
-    separate-identity `<env>-security` deploy job, gated on `SECURITY_PENDING:` in `plan.json`.
+    separate-identity `<env>-security` deploy job, gated on `SECURITY_PENDING:` in `plan.json`,
+    optional `wave` input (`azsqlcd targets --wave N` + `wave` on targets in `azsqlcd.toml`) for
+    canary and batched multi-target production rollouts with wave-scoped artefacts, `--verify-clean`
+    post-deploy `NOOP` verification under the deploy lock (`POST_DEPLOY_NOT_CLEAN`), fail-closed
+    promotion proof (`exact_release_applied`), fail-closed environment approvals, and
+    immutable-release-safe `evidence-mode` (`artifact` default, `branch`, or legacy `release`).
 - Governance and porting upgrades:
-  - `scripts/setup_repo.py`: `--tool-repo` governance setup/check, `--check-runners` runner-group
-    split verification, `--managed-identity`, `--detect-subject`, `--with-security`, and `--bump`
-    tag-upgrade command generator.
+  - `scripts/setup_repo.py`: `--tool-repo` governance setup/check (with automatic public-repo and
+    user-owned-repo `actions/permissions/access` handling and `--solo-maintainer` support),
+    exact DBA reviewer enforcement on reviewed environments, `--tool-sha` OIDC alignment,
+    `--check-runners` runner-group split verification, `--managed-identity`, `--detect-subject`,
+    `--with-security`, and `--bump` tag/SHA upgrade command generator.
   - `scripts/port_to_org.py`: `--runs-on-light`, `--runs-on-nonprod`, `--runs-on-prod`,
     `--pin-sha` commit-SHA pinning, and `--stages` configurable stage subsets.
 - Committed end-to-end live verification suite `scripts/live_cli_e2e.py` covering passes P0 to P5

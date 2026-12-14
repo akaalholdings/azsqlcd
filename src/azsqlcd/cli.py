@@ -594,7 +594,7 @@ def _largest_nontx_minutes(files: Mapping[str, bytes]) -> int | None:
 def _cmd_targets(call: _Call) -> None:
     bundle = release.read_bundle(call.args.bundle, call.args.digest)
     config = _config_of(bundle.files, "the release")
-    matrix = targets_matrix(config, call.args.env)
+    matrix = targets_matrix(config, call.args.env, wave=call.args.wave)
     # a job timeout must not act as a client timeout on a long build (Part 2 (i))
     timeout = config.env[call.args.env].job_timeout_minutes
     largest = _largest_nontx_minutes(bundle.files)
@@ -1056,6 +1056,7 @@ def _cmd_deploy(call: _Call) -> None:
             tool_digest=release.tool_digest(),
             repo_url=_repo_url(),
             table_hooks=_hooks(bundle, config, args.env),
+            verify_clean_plan=args.verify_clean,
         ),
         plan_file=args.inline_plan,
     )
@@ -1519,6 +1520,16 @@ def _utc(text: str) -> datetime:
     return value
 
 
+def _positive_int(text: str) -> int:
+    try:
+        value = int(text)
+    except ValueError:
+        value = 0
+    if value < 1:
+        raise argparse.ArgumentTypeError("must be a positive integer (1 or greater)")
+    return value
+
+
 _LOG_DIR_HELP = (
     "directory of the triage logs. Default: the variable AZSQLCD_LOG_DIR; else <--out>/logs for "
     "plan, deploy, baseline and resolve; else .azsqlcd/logs in the working directory"
@@ -1622,7 +1633,16 @@ def parsers() -> tuple[argparse.ArgumentParser, dict[str, argparse.ArgumentParse
         "--out", required=True, metavar="DIR", help="directory for bundle.tar and manifest.json"
     )
 
-    add("targets", _cmd_targets, bundle, help="the targets of an environment, for the workflow matrix")
+    targets_cmd = add(
+        "targets", _cmd_targets, bundle, help="the targets of an environment, for the workflow matrix"
+    )
+    targets_cmd.add_argument(
+        "--wave",
+        type=_positive_int,
+        default=None,
+        metavar="N",
+        help="only include targets assigned to rollout wave N (canary / batched production rollout)",
+    )
     listed = add("products", _cmd_products, root, help="the products of azsqlcd.toml (offline)")
     listed.add_argument("--env", metavar="E", help="also what the files hold back from this environment")
     listed.add_argument(
@@ -1664,6 +1684,11 @@ def parsers() -> tuple[argparse.ArgumentParser, dict[str, argparse.ArgumentParse
         "--security",
         action="store_true",
         help="apply declarative security files under schema/security/ using the security identity",
+    )
+    deploy.add_argument(
+        "--verify-clean",
+        action="store_true",
+        help="recompute a fresh plan under the deploy lock after commit and fail if any work remains",
     )
     deploy.add_argument("--out", required=True, metavar="DIR", help="directory for report.json")
     deploy.add_argument(

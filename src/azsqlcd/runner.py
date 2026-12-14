@@ -602,7 +602,7 @@ def _insert_run(run: _Run, **fields: Any) -> None:
     run.started_utc = str(started)
 
 
-def _close_run(run: _Run) -> None:
+def _close_run(run: _Run, *, unlock: bool = True) -> None:
     """Set the run row to ok, and prove that the write is committed. Then exit 0 is true."""
     run.step = "close"
     run.db.execute(state.set_run_status(run.id, "ok"))
@@ -620,7 +620,8 @@ def _close_run(run: _Run) -> None:
         )
     run.ended = True
     run.step = None
-    _unlock(run)
+    if unlock:
+        _unlock(run)
 
 
 # ------------------------------------------------------------------ transaction and guard
@@ -1538,6 +1539,7 @@ def deploy(
     tool_digest: str,
     repo_url: str | None = None,
     table_hooks: TableHooks | None = None,
+    verify_clean_plan: bool = False,
     now: Callable[[], float] = time.time,
 ) -> Report:
     """Apply one release to one target (design (e), deploy algorithm). Returns the Report of exit 0.
@@ -1701,7 +1703,49 @@ def deploy(
                 f"(first: {missing_exec[0]}). Run azsqlcd plan and inspect database state",
                 objects=missing_exec,
             )
-        _close_run(run)
+        if verify_clean_plan and computed.units:
+            _close_run(run, unlock=False)
+            run.step = "verify_clean"
+            try:
+                post_plan = plan.compute_plan(
+                    bundle,
+                    config,
+                    env,
+                    target_id,
+                    run.db,
+                    tool_version=tool_version,
+                    tool_digest=tool_digest,
+                    repo_url=repo_url,
+                    table_hooks=table_hooks,
+                    lock_held=True,
+                )
+            except ToolError as err:
+                run.ended = False
+                raise unknown(
+                    "POST_DEPLOY_NOT_CLEAN",
+                    f"post-deploy clean-plan verification failed after run {run.run_id} committed: "
+                    f"fresh plan raised {err.reason_code}: {err.message}. "
+                    "Inspect the database before promoting",
+                    run_id=run.run_id,
+                    post_error=err.reason_code,
+                ) from err
+            if post_plan.outcome != plan.NOOP or post_plan.pending:
+                run.ended = False
+                raise unknown(
+                    "POST_DEPLOY_NOT_CLEAN",
+                    f"post-deploy clean-plan verification failed: after run {run.run_id} committed, "
+                    f"a fresh plan still reports outcome={post_plan.outcome} "
+                    f"(pending={post_plan.pending}, units={len(post_plan.units)}). "
+                    "Inspect the database before promoting",
+                    run_id=run.run_id,
+                    post_outcome=post_plan.outcome,
+                    post_pending=post_plan.pending,
+                    post_units=len(post_plan.units),
+                )
+            run.step = None
+            _unlock(run)
+        else:
+            _close_run(run)
         run.message = (
             f"release r{seq} is recorded as run {run.run_id}: {len(run.steps_applied)} plan step(s) applied, "
             f"{len(run.modules_deployed)} module(s) deployed, {len(run.modules_dropped)} dropped"

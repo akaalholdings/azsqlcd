@@ -80,6 +80,12 @@ on:
           enabled = true and mode = "separate_identity" in azsqlcd.toml).
         type: boolean
         default: false
+      wave:
+        description: >-
+          Optional positive integer rollout wave (for example '1' for canary target, '2' for the
+          remaining production batch). Empty = all targets of the environment.
+        type: string
+        default: ''
     outputs:
       pending:
         description: "'true' when a gated or check-only stage had pending schema work"
@@ -99,6 +105,7 @@ jobs:
     outputs:
       matrix: ${{ steps.targets.outputs.matrix }}
       timeout: ${{ steps.targets.outputs.timeout }}
+      scope: ${{ steps.agree.outputs.scope }}
     steps:
       - id: fetch
         name: Download the release
@@ -106,10 +113,15 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE: ${{ inputs.release }}
+          WAVE: ${{ inputs.wave }}
         run: |
           set -euo pipefail
           name='^r[0-9]+$'
           if ! [[ "$RELEASE" =~ $name ]]; then echo "::error::input release must match ^r[0-9]+\$"; exit 1; fi
+          if [ -n "${WAVE:-}" ] && ! [[ "$WAVE" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::input wave must be a positive integer (1 or greater)"
+            exit 1
+          fi
           gh release download "$RELEASE" -R "$GITHUB_REPOSITORY" -p bundle.tar -p manifest.json -D release
       - id: targets
         uses: akaalholdings/azsqlcd@v1.0.0
@@ -122,18 +134,22 @@ jobs:
             ${{ inputs.digest }}
             --env
             ${{ inputs.environment }}
+            ${{ inputs.wave && '--wave' || '' }}
+            ${{ inputs.wave }}
             --ci
             github
       - id: agree
-        name: The gated, approval, security and evidence inputs must agree with azsqlcd.toml
+        name: The gated, approval, security, wave and evidence inputs must agree with azsqlcd.toml
         shell: bash
         env:
+          ENVIRONMENT: ${{ inputs.environment }}
           MATRIX: ${{ steps.targets.outputs.matrix }}
           GATED: ${{ inputs.gated }}
           REQUIRE_APPROVAL: ${{ inputs.require-approval }}
           PREVENT_SELF_REVIEW: ${{ inputs.prevent-self-review }}
           SECURITY: ${{ inputs.security }}
           EVIDENCE_MODE: ${{ inputs.evidence-mode }}
+          WAVE: ${{ inputs.wave }}
         run: |
           set -euo pipefail
           differs=$(jq -r --argjson gated "$GATED" '[.[] | select(.gated != $gated) | .id] | join(" ")' <<< "$MATRIX" | tr -d '\r')
@@ -155,6 +171,10 @@ jobs:
             artifact|branch|release) ;;
             *) echo "::error::input evidence-mode must be one of: artifact, branch, release"; exit 1 ;;
           esac
+          if [ -n "${WAVE:-}" ] && ! [[ "$WAVE" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::input wave must be a positive integer (1 or greater)"
+            exit 1
+          fi
           if [ "${SECURITY:-false}" = "true" ]; then
             bad_sec=$(jq -r '[.[] | select(.security_enabled != true or .security_mode != "separate_identity" or ((.security_client_id // "") == "")) | .id] | join(" ")' <<< "$MATRIX" | tr -d '\r')
             if [ -n "$bad_sec" ]; then
@@ -162,6 +182,11 @@ jobs:
               exit 1
             fi
           fi
+          scope="${ENVIRONMENT:-}"
+          if [ -n "${WAVE:-}" ]; then
+            scope="${scope}-w${WAVE}"
+          fi
+          echo "scope=$scope" >> "$GITHUB_OUTPUT"
 
   plan:
     needs: targets
@@ -216,7 +241,7 @@ jobs:
             --target
             ${{ matrix.target.id }}
             --out
-            plan/plan-${{ inputs.environment }}-${{ matrix.target.id }}
+            plan/plan-${{ needs.targets.outputs.scope }}-${{ matrix.target.id }}
             --ci
             github
       - id: outcome
@@ -225,7 +250,7 @@ jobs:
         shell: bash
         env:
           JOB: plan
-          DIR: plan/plan-${{ inputs.environment }}-${{ matrix.target.id }}
+          DIR: plan/plan-${{ needs.targets.outputs.scope }}-${{ matrix.target.id }}
           TARGET: ${{ matrix.target.id }}
           OUTCOME: ${{ steps.plan.outcome }}
           EXIT_CODE: ${{ steps.plan.outputs.exit_code }}
@@ -256,7 +281,7 @@ jobs:
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: ${{ always() }}
         with:
-          name: plan-${{ inputs.environment }}-${{ matrix.target.id }}
+          name: plan-${{ needs.targets.outputs.scope }}-${{ matrix.target.id }}
           path: plan
           overwrite: true
       # The triage log of the tool: statement classes, hashes and error numbers; no SQL text, no data.
@@ -271,7 +296,7 @@ jobs:
 
   # Collects the plan results. No token, no database.
   gate:
-    needs: plan
+    needs: [targets, plan]
     runs-on: ${{ fromJSON(inputs.runs-on-light) }}
     permissions: {}
     outputs:
@@ -280,7 +305,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          pattern: plan-${{ inputs.environment }}-*
+          pattern: plan-${{ needs.targets.outputs.scope }}-*
           path: plans
           merge-multiple: true
       - id: gate
@@ -375,7 +400,7 @@ jobs:
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         if: ${{ inputs.gated }}
         with:
-          name: plan-${{ inputs.environment }}-${{ matrix.target.id }}
+          name: plan-${{ needs.targets.outputs.scope }}-${{ matrix.target.id }}
           path: plan
       # A28. The approvers of this run for this environment. The list is empty when the environment
       # has no reviewers. Uses the latest approval timestamp from the approvals API when present,
@@ -452,9 +477,10 @@ jobs:
             --target
             ${{ matrix.target.id }}
             ${{ inputs.gated && '--expect-plan-file' || '--inline-plan' }}
-            ${{ inputs.gated && format('plan/plan-{0}-{1}/plan.json', inputs.environment, matrix.target.id) || '' }}
+            ${{ inputs.gated && format('plan/plan-{0}-{1}/plan.json', needs.targets.outputs.scope, matrix.target.id) || '' }}
+            --verify-clean
             --out
-            report/report-${{ inputs.environment }}-${{ matrix.target.id }}-a${{ github.run_attempt }}
+            report/report-${{ needs.targets.outputs.scope }}-${{ matrix.target.id }}-a${{ github.run_attempt }}
             ${{ steps.audit.outputs.approved_by && '--approved-by' || '' }}
             ${{ steps.audit.outputs.approved_by }}
             ${{ steps.audit.outputs.approved_by && '--approved-utc' || '' }}
@@ -485,7 +511,7 @@ jobs:
         shell: bash
         env:
           JOB: deploy
-          DIR: report/report-${{ inputs.environment }}-${{ matrix.target.id }}-a${{ github.run_attempt }}
+          DIR: report/report-${{ needs.targets.outputs.scope }}-${{ matrix.target.id }}-a${{ github.run_attempt }}
           TARGET: ${{ matrix.target.id }}
           OUTCOME: ${{ steps.deploy.outcome }}
           EXIT_CODE: ${{ steps.deploy.outputs.exit_code }}
@@ -513,7 +539,7 @@ jobs:
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: ${{ always() }}
         with:
-          name: report-${{ inputs.environment }}-${{ matrix.target.id }}-a${{ github.run_attempt }}
+          name: report-${{ needs.targets.outputs.scope }}-${{ matrix.target.id }}-a${{ github.run_attempt }}
           path: report
           overwrite: true
       # The triage log of the tool: statement classes, hashes and error numbers; no SQL text, no data.
@@ -567,7 +593,7 @@ jobs:
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         if: ${{ inputs.gated }}
         with:
-          name: plan-${{ inputs.environment }}-${{ matrix.target.id }}
+          name: plan-${{ needs.targets.outputs.scope }}-${{ matrix.target.id }}
           path: plan
       - id: audit
         name: Read and verify the security approvers of this run
@@ -641,9 +667,9 @@ jobs:
             --target
             ${{ matrix.target.id }}
             ${{ inputs.gated && '--expect-plan-file' || '--inline-plan' }}
-            ${{ inputs.gated && format('plan/plan-{0}-{1}/plan.json', inputs.environment, matrix.target.id) || '' }}
+            ${{ inputs.gated && format('plan/plan-{0}-{1}/plan.json', needs.targets.outputs.scope, matrix.target.id) || '' }}
             --out
-            report/report-${{ inputs.environment }}-${{ matrix.target.id }}-security-a${{ github.run_attempt }}
+            report/report-${{ needs.targets.outputs.scope }}-${{ matrix.target.id }}-security-a${{ github.run_attempt }}
             ${{ steps.audit.outputs.approved_by && '--approved-by' || '' }}
             ${{ steps.audit.outputs.approved_by }}
             ${{ steps.audit.outputs.approved_by && '--approved-utc' || '' }}
@@ -660,7 +686,7 @@ jobs:
         shell: bash
         env:
           JOB: security
-          DIR: report/report-${{ inputs.environment }}-${{ matrix.target.id }}-security-a${{ github.run_attempt }}
+          DIR: report/report-${{ needs.targets.outputs.scope }}-${{ matrix.target.id }}-security-a${{ github.run_attempt }}
           TARGET: ${{ matrix.target.id }}
           OUTCOME: ${{ steps.security.outcome }}
           EXIT_CODE: ${{ steps.security.outputs.exit_code }}
@@ -687,7 +713,7 @@ jobs:
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: ${{ always() }}
         with:
-          name: report-${{ inputs.environment }}-${{ matrix.target.id }}-security-a${{ github.run_attempt }}
+          name: report-${{ needs.targets.outputs.scope }}-${{ matrix.target.id }}-security-a${{ github.run_attempt }}
           path: report
           overwrite: true
       - name: Upload the triage log
@@ -703,7 +729,7 @@ jobs:
   # Collects the latest-attempt plan.json and report.json for EVERY target across run attempts
   # (preserving each artefact's own attempt number so partial-failure retries never lose reports).
   record:
-    needs: [plan, deploy, security]
+    needs: [targets, plan, deploy, security]
     if: >-
       ${{
         always() && !inputs.check-only &&
@@ -715,12 +741,12 @@ jobs:
     steps:
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          pattern: plan-${{ inputs.environment }}-*
+          pattern: plan-${{ needs.targets.outputs.scope }}-*
           path: out
           merge-multiple: true
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          pattern: report-${{ inputs.environment }}-*
+          pattern: report-${{ needs.targets.outputs.scope }}-*
           path: out
           merge-multiple: true
       - id: attach
@@ -731,6 +757,7 @@ jobs:
           RELEASE: ${{ inputs.release }}
           ENVIRONMENT: ${{ inputs.environment }}
           EVIDENCE_MODE: ${{ inputs.evidence-mode }}
+          WAVE: ${{ inputs.wave }}
         run: |
           set -euo pipefail
           shopt -s nullglob
@@ -793,16 +820,21 @@ jobs:
           if [ "$count" -eq 0 ]; then echo "no plan.json or report.json to attach"; exit 0; fi
 
           if [ "$mode" = "artifact" ] || [ "$mode" = "branch" ]; then
+            wave_suffix=""
+            if [ -n "${WAVE:-}" ]; then
+              wave_suffix="-w${WAVE}"
+            fi
             manifest_files=$(printf '%s\n' "${files[@]#assets/}" | jq -R . | jq -s .)
             jq -n \
               --arg release "$RELEASE" \
               --arg environment "${ENVIRONMENT:-}" \
+              --arg wave "${WAVE:-}" \
               --arg run_id "$GITHUB_RUN_ID" \
               --arg run_attempt "${GITHUB_RUN_ATTEMPT:-1}" \
               --arg evidence_mode "$mode" \
               --argjson files "$manifest_files" \
-              '{release: $release, environment: $environment, run_id: $run_id, run_attempt: $run_attempt, evidence_mode: $evidence_mode, files: $files}' \
-              > "assets/evidence-manifest-$GITHUB_RUN_ID-${GITHUB_RUN_ATTEMPT:-1}.json"
+              '{release: $release, environment: $environment, wave: (if $wave == "" then null else $wave end), run_id: $run_id, run_attempt: $run_attempt, evidence_mode: $evidence_mode, files: $files}' \
+              > "assets/evidence-manifest${wave_suffix}-$GITHUB_RUN_ID-${GITHUB_RUN_ATTEMPT:-1}.json"
           fi
 
           if [ "$mode" = "artifact" ]; then
@@ -880,7 +912,7 @@ jobs:
         if: ${{ inputs.evidence-mode == 'artifact' }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: evidence-${{ inputs.environment }}-${{ inputs.release }}-run${{ github.run_id }}-a${{ github.run_attempt }}
+          name: evidence-${{ needs.targets.outputs.scope }}-${{ inputs.release }}-run${{ github.run_id }}-a${{ github.run_attempt }}
           path: assets
           if-no-files-found: ignore
           overwrite: true
@@ -897,12 +929,12 @@ jobs:
     steps:
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          pattern: plan-${{ inputs.environment }}-*
+          pattern: plan-${{ needs.targets.outputs.scope }}-*
           path: out
           merge-multiple: true
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          pattern: report-${{ inputs.environment }}-*-a${{ github.run_attempt }}
+          pattern: report-${{ needs.targets.outputs.scope }}-*-a${{ github.run_attempt }}
           path: out
           merge-multiple: true
       - id: issue
