@@ -88,7 +88,7 @@ _REASON_CODE = re.compile(r"[A-Z][A-Z0-9_]*")
 _MARKUP = re.compile(r"([\\`*\[\]~|])")
 _URL_SAFE = "/:?#@!$&'*+,;=%"  # not ( ) < > [ ] and space: they would end the address
 # The commands that open a session: each call of one writes a triage log.
-_DATABASE_COMMANDS = frozenset({"plan", "deploy", "drift", "export", "baseline", "resolve", "align"})
+_DATABASE_COMMANDS = frozenset({"plan", "deploy", "drift", "export", "baseline", "resolve", "align", "adopt"})
 # Their --out holds plan.json and report.json, so the log goes to <out>/logs beside them. The --out
 # of export and of drift is a directory of repository files: no log goes there.
 _OUT_OF_THE_RUN = frozenset({"plan", "deploy", "baseline", "resolve"})
@@ -783,8 +783,77 @@ def _plan_summary(computed: plan.Plan, auth: str | None = None) -> list[str]:
     return parts
 
 
+def _cmd_fmt(call: _Call) -> None:
+    args = call.args
+    result = gen.format_repo(args.root, check=args.check)
+    if args.check:
+        if result.changed:
+            for path in result.changed:
+                call.say(f"needs format: {path}")
+            raise refused(
+                "FMT_CHECK_FAILED",
+                f"{len(result.changed)} table-class file(s) are not in canonical NF000 form "
+                f"(first: {result.changed[0]}). Run `azsqlcd fmt` to format them",
+                files=list(result.changed),
+            )
+        call.say(f"{result.checked} table-class file(s) checked: all in canonical NF000 form")
+        return
+    for path in result.changed:
+        call.say(f"formatted {path}")
+    call.say(f"{result.checked} table-class file(s) checked; {len(result.changed)} formatted")
+
+
+def _cmd_adopt(call: _Call) -> None:
+    args = call.args
+    config = _root_config(args.root)
+    _, target = resolve_target(config, args.env, args.target)
+    with _read_session(call, config) as db:
+        plan.check_fence(catalog.fence_facts(db), target.database)
+        adopted = onboard.adopt_object(db, config, args.object)
+    out = Path(args.out if args.out is not None else args.root)
+    dest = out / adopted.path
+    if dest.exists() and not args.overwrite:
+        raise refused(
+            "ADOPT_FILE_EXISTS",
+            f"{dest} already exists; pass --overwrite to replace it",
+            path=adopted.path,
+        )
+    _write(dest, adopted.data)
+    call.say(f"adopted {adopted.key} -> {adopted.path}")
+    for step in adopted.next_steps:
+        call.say(f"next: {step}")
+    call.summary.append(f"Adopted `{_md(adopted.key)}` to `{_md(adopted.path)}`.\n")
+
+
 def _cmd_plan(call: _Call) -> None:
     args = call.args
+    if args.connect_only:
+        if args.bundle is not None:
+            _, config = _release(call)
+        else:
+            config = _root_config(args.root)
+        provider = _token_provider(call)
+        token = None if isinstance(provider, SqlLogin) else provider.get()
+        minutes = None if token is None else int((token.expires_on - time.time()) // 60)
+        with _read_session(call, config) as db:
+            checked = plan.connect_check(db, config, args.env, args.target, token_minutes_left=minutes)
+        if args.out is not None:
+            out_dir = _out_dir(call)
+            if out_dir is not None:
+                _write(out_dir / "connect-check.json", checked.to_json())
+        call.say(
+            f"connect-only OK: {checked.target_id} ({checked.environment}) -> "
+            f"{checked.database} on {checked.server} ({checked.service_objective})"
+        )
+        call.say(
+            f"recorded: r{checked.recorded_release_seq} {checked.recorded_git_sha or '(no run ended ok)'}"
+        )
+        call.say(
+            f"permissions: VIEW DEFINITION={'yes' if checked.has_view_definition else 'no'}, "
+            f"VIEW DATABASE STATE={'yes' if checked.has_view_database_state else 'no'}"
+        )
+        call.outputs |= {"pending": "false", "connect_only": "true"}
+        return
     out = _out_dir(call)
     bundle, config = _release(call)
     sessions = _sessions(call, config, read_only=True)
@@ -1434,6 +1503,12 @@ def parsers() -> tuple[argparse.ArgumentParser, dict[str, argparse.ArgumentParse
         return command
 
     add("lint", _cmd_lint, root, help="file rules, batch classifier, allow lines, tombstones")
+    formatted = add(
+        "fmt", _cmd_fmt, root, help="format table-class files under schema/ to canonical NF000 form"
+    )
+    formatted.add_argument(
+        "--check", action="store_true", help="check only: write nothing, exit 22 if any file differs"
+    )
     verify = add(
         "verify", _cmd_verify, root, help="lint, chain, module rules and the proof of a pull request"
     )
@@ -1487,8 +1562,24 @@ def parsers() -> tuple[argparse.ArgumentParser, dict[str, argparse.ArgumentParse
     setup.add_argument("--env", required=True, metavar="E", help="environment of azsqlcd.toml")
     setup.add_argument("--target", required=True, metavar="T", help="target id of azsqlcd.toml")
 
-    planned = add("plan", _cmd_plan, bundle, target, help="read-only plan of a release for a target")
-    planned.add_argument("--out", required=True, metavar="DIR", help="directory for plan.json")
+    planned = add("plan", _cmd_plan, root, target, help="read-only plan of a release for a target")
+    planned.add_argument(
+        "--bundle",
+        metavar="DIR",
+        help="directory of bundle.tar and manifest.json (required unless --connect-only)",
+    )
+    planned.add_argument(
+        "--digest", metavar="D", help="digest of the release (required unless --connect-only)"
+    )
+    planned.add_argument("--env", required=True, metavar="E", help="environment of azsqlcd.toml")
+    planned.add_argument(
+        "--out", metavar="DIR", help="directory for plan.json (required unless --connect-only)"
+    )
+    planned.add_argument(
+        "--connect-only",
+        action="store_true",
+        help="verify connection, fence, state tables and read permissions with zero writes",
+    )
 
     deploy = add("deploy", _cmd_deploy, bundle, target, help="apply a release to a target")
     which = deploy.add_mutually_exclusive_group(required=True)
@@ -1517,6 +1608,23 @@ def parsers() -> tuple[argparse.ArgumentParser, dict[str, argparse.ArgumentParse
     export.add_argument("--env", required=True, metavar="E", help="environment of azsqlcd.toml")
     export.add_argument("--out", required=True, metavar="DIR", help="schema/ and onboarding/<env>/ go here")
     export.add_argument("--schema", metavar="NAME", help="export this one schema: onboard schema by schema")
+
+    adopted = add(
+        "adopt",
+        _cmd_adopt,
+        root,
+        target,
+        help="read-only: export one live unmanaged object into its canonical repository file",
+    )
+    adopted.add_argument("--env", required=True, metavar="E", help="environment of azsqlcd.toml")
+    adopted.add_argument(
+        "--object",
+        required=True,
+        metavar="KEY",
+        help="object key to adopt, for example PROCEDURE:[sales].[usp_x] or TABLE:[sales].[Order]",
+    )
+    adopted.add_argument("--out", metavar="DIR", help="repository root to write into (default: --root)")
+    adopted.add_argument("--overwrite", action="store_true", help="overwrite the file if it already exists")
 
     aligned = add(
         "align",
@@ -1614,6 +1722,12 @@ def parse(argv: Sequence[str] | None = None) -> argparse.Namespace:
         commands["gen"].error("--rename is not used with --resum")
     if args.command == "drift" and (args.export is None) != (args.out is None):
         commands["drift"].error("--export and --out are given together")
+    if args.command == "plan" and not args.connect_only:
+        for flag in ("bundle", "digest", "out"):
+            if getattr(args, flag) is None:
+                commands["plan"].error(f"the following arguments are required: --{flag}")
+    if args.command == "plan" and args.connect_only and (args.bundle is None) != (args.digest is None):
+        commands["plan"].error("--bundle and --digest are given together")
     return args
 
 

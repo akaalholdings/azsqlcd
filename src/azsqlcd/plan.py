@@ -1368,8 +1368,8 @@ def pending_work(
             Step(id=f"drop:{key}", kind="drop_module", object_key=key, path=chain.TOMBSTONES_PATH)
             for key in drop_keys
         ]
-        # a data or raw batch is not modelled: it can change any object, so all are read back
-        unmodelled = any(step.batch_kind in ("data", "raw") for step in steps)
+        # a data, raw or unmodelled ddl batch is not modelled: it can change any object, so all are read back
+        unmodelled = any(step.batch_kind in ("data", "raw", "ddl") for step in steps)
         if sent or unmodelled:
             steps.append(_readback([change.key for change in sent], unmodelled))
         units = (Unit("nontx" if nontx else "tx", tuple(steps)),) if steps else ()
@@ -1913,6 +1913,16 @@ def _refuse_policy_batches(work: Work, config: Config) -> None:
                     f"{migration.file} batch {number} (line {batch.first_line}) is a data batch "
                     "('-- azsqlcd:data'), and [project] data_batches is false in azsqlcd.toml. "
                     "Set data_batches = true in azsqlcd.toml to run data batches",
+                    migration=migration.file,
+                    batch=number,
+                    line=batch.first_line,
+                )
+            if batch.kind == "ddl" and not config.project.allow_unmodelled_ddl:
+                raise refused(
+                    "DDL_BATCH_FORBIDDEN",
+                    f"{migration.file} batch {number} (line {batch.first_line}) is an unmodelled DDL "
+                    "batch ('-- azsqlcd:ddl'), and [project] allow_unmodelled_ddl is false in "
+                    "azsqlcd.toml. Set allow_unmodelled_ddl = true under [project] to run it",
                     migration=migration.file,
                     batch=number,
                     line=batch.first_line,
@@ -2483,4 +2493,68 @@ def compute_plan(
         ),
         service_objective=catalog.service_objective(cached),
         syntax_check=syntax_check,
+    )
+
+
+@dataclass(frozen=True)
+class ConnectCheck:
+    """Read-only preflight result of `azsqlcd plan --connect-only` (zero DDL, zero writes)."""
+
+    environment: str
+    target_id: str
+    server: str
+    database: str
+    service_objective: str
+    recorded_release_seq: int
+    recorded_git_sha: str | None
+    has_view_definition: bool
+    has_view_database_state: bool
+    token_minutes_left: int | None = None
+
+    def to_json(self) -> str:
+        return json.dumps(asdict(self), indent=2, ensure_ascii=True) + "\n"
+
+
+def connect_check(
+    session: Session,
+    config: Config,
+    env: str,
+    target_id: str,
+    *,
+    token_minutes_left: int | None = None,
+) -> ConnectCheck:
+    """Verify connection, fence, state table readability and read permissions with zero writes."""
+    _, target = resolve_target(config, env, target_id)
+    facts = catalog.fence_facts(session)
+    check_fence(facts, target.database)
+    recorded = state.read_state(session)
+    if (recorded.meta.project, recorded.meta.environment) != (config.project.name, env):
+        raise refused(
+            "FENCE_META_MISMATCH",
+            f"this database is bound to project {recorded.meta.project!r}, environment "
+            f"{recorded.meta.environment!r}; the plan is for {config.project.name!r}, {env!r}",
+            project=recorded.meta.project,
+            environment=recorded.meta.environment,
+        )
+    has_view_def, has_view_state = catalog.connect_permissions(session)
+    if not has_view_def:
+        raise refused(
+            "NO_VIEW_DEFINITION",
+            "the connected principal does not hold VIEW DEFINITION on the database. "
+            "Grant VIEW DEFINITION (run azsqlcd setup-sql) before planning",
+            environment=env,
+            target_id=target_id,
+        )
+    objective = catalog.service_objective(session)
+    return ConnectCheck(
+        environment=env,
+        target_id=target_id,
+        server=target.server,
+        database=target.database,
+        service_objective=objective,
+        recorded_release_seq=recorded.recorded_release_seq,
+        recorded_git_sha=recorded.recorded_git_sha,
+        has_view_definition=has_view_def,
+        has_view_database_state=has_view_state,
+        token_minutes_left=token_minutes_left,
     )

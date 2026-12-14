@@ -244,13 +244,15 @@ class Allow:
 
 @dataclass(frozen=True)
 class MigrationBatch:
-    kind: str  # model | data | raw
+    kind: str  # model | data | raw | ddl
     text: str  # exactly as it is sent; directive lines stay, they are comments
     first_line: int  # 1-based line in the file
     # in file order; DeployModule and Unbind always stand above the first statement of the batch
     directives: tuple[DeployModule | Unbind | Allow, ...]
     raw_object: str | None = None  # raw only: the object key of the unmanaged object
     raw_reason: str | None = None  # raw only
+    # ddl only: canonical object keys declared via '-- azsqlcd:updates <object>'
+    updates: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -293,6 +295,7 @@ def parse_migration(text: str, file_name: str) -> Migration:
         found = {d.line: d for d in lex.directives(batch.text)}
         kind, raw_object, raw_reason = "model", None, None
         attached: list[DeployModule | Unbind | Allow] = []
+        updates: list[str] = []
         above_statements = True
         kind_line = True  # only blank lines and header directives so far
         for t in tokens:
@@ -316,14 +319,14 @@ def parse_migration(text: str, file_name: str) -> Migration:
                 header[d.name] = (d.args, line)
                 kind_line = True
                 continue
-            if d.name in ("data", "raw"):
+            if d.name in ("data", "raw", "ddl"):
                 if not kind_line:
                     raise bad(line, f"'{d.name}' must be the first line of its batch")
                 kind_line = False
                 kind = d.name
-                if kind == "data":
+                if kind in ("data", "ddl"):
                     if d.args:
-                        raise bad(line, "'data' takes no text")
+                        raise bad(line, f"'{kind}' takes no text")
                     continue
                 m = _RAW.fullmatch(d.args)
                 if not m:
@@ -335,6 +338,24 @@ def parse_migration(text: str, file_name: str) -> Migration:
                 raw_object, raw_reason = m["object"], m["reason"]
                 continue
             kind_line = False
+            if d.name == "updates":
+                if kind != "ddl":
+                    raise bad(line, "'updates' is only allowed in a '-- azsqlcd:ddl' batch")
+                if not above_statements:
+                    raise bad(line, "'updates' must be above the first statement of its batch")
+                if _TWO_PART.fullmatch(d.args):
+                    toks = lex.significant(lex.tokenize(d.args))
+                    updates.append(names.object_key("TABLE", toks[0].value, toks[2].value))
+                else:
+                    try:
+                        ukind, uschema, uname = names.parse_object_key(d.args)
+                    except ValueError:
+                        raise bad(
+                            line,
+                            "expected: updates [schema].[table] or updates <KIND>:[schema].[name]",
+                        ) from None
+                    updates.append(names.object_key(ukind, uschema, uname))
+                continue
             if d.name == "allow":
                 m = _ALLOW.fullmatch(d.args)
                 if not m:
@@ -354,7 +375,9 @@ def parse_migration(text: str, file_name: str) -> Migration:
             else:
                 raise bad(line, f"unknown directive '{d.name}'")
         batches.append(
-            MigrationBatch(kind, batch.text, batch.first_line, tuple(attached), raw_object, raw_reason)
+            MigrationBatch(
+                kind, batch.text, batch.first_line, tuple(attached), raw_object, raw_reason, tuple(updates)
+            )
         )
 
     for name in ("migration", "mode"):

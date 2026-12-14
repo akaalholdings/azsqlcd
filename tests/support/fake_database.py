@@ -319,6 +319,8 @@ class FakeDatabase:
         self.updateability = "READ_WRITE"
         self.case_sensitive = False
         self.service_objective = "GP_S_Gen5_2"
+        self.has_view_definition = True
+        self.has_view_database_state = True
         self.model = Model()
         self.modules: dict[Name, Module] = {}
         self.tables: dict[str, list[dict[str, Any]]] | None = None
@@ -932,6 +934,9 @@ class FakeDatabase:
     def _q_fence_facts(self, toks: list[Tok]) -> Rows:
         facts = (self.engine_edition, self.updateability, self.name, self.collation, int(self.case_sensitive))
         return [facts]
+
+    def _q_connect_perms(self, toks: list[Tok]) -> Rows:
+        return [(int(self.has_view_definition), int(self.has_view_database_state))]
 
     def _q_read_model(self, query: str, toks: list[Tok]) -> Rows:
         """The eleven queries of catalog_tables.read_model, for everything or for the asked ids."""

@@ -167,6 +167,17 @@ def service_objective(session: Session) -> str:
     return str(objective)
 
 
+def connect_permissions(session: Session) -> tuple[bool, bool]:
+    """(has VIEW DEFINITION, has VIEW DATABASE STATE) for the connected principal (read-only)."""
+    has_view_def, has_view_state = one_row(
+        session,
+        "/* azsqlcd:connect_perms */ "
+        "SELECT CAST(HAS_PERMS_BY_NAME(DB_NAME(), N'DATABASE', N'VIEW DEFINITION') AS bit), "
+        "CAST(HAS_PERMS_BY_NAME(DB_NAME(), N'DATABASE', N'VIEW DATABASE STATE') AS bit);",
+    )
+    return flag(has_view_def), flag(has_view_state)
+
+
 # ------------------------------------------------------------------ modules
 def _modules_batch(source: str | None, managed: Scope | None = None) -> str:
     if source is None:

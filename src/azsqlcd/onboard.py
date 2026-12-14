@@ -34,6 +34,7 @@ from typing import Any, NamedTuple
 from azsqlcd import (
     catalog,
     catalog_tables,
+    emit,
     lint,
     modules,
     names,
@@ -1402,3 +1403,111 @@ def export_drift(session: Session, key: str) -> tuple[str, bytes]:
         code = unfit.code if unfit.code == "SECRET_LITERAL" else "MODULE_NOT_EXPORTABLE"
         raise refused(code, f"{key}: {unfit.reason}", object=key, code=unfit.code) from None
     return path, data
+
+
+@dataclass(frozen=True)
+class AdoptResult:
+    """Result of `azsqlcd adopt`: one live object exported into its canonical repository file."""
+
+    key: str
+    path: str
+    data: bytes
+    was_unmanaged: bool
+    next_steps: tuple[str, ...]
+
+
+def adopt_object(session: Session, config: Config, key: str) -> AdoptResult:
+    """Read one live object (module or table-class) and return its canonical file and next steps.
+
+    Read-only: changes nothing in the database and writes nothing to disk. Refuses objects outside
+    [scope], objects that do not exist in the database, encrypted/unsupported/secret-bearing
+    objects, or invalid object keys.
+    """
+    try:
+        kind, schema, name = names.parse_object_key(key)
+    except ValueError:
+        raise refused(
+            "ADOPT_INVALID",
+            f"{key!r} is not a valid object key (for example TABLE:[sales].[Order] or "
+            "PROCEDURE:[sales].[usp_x])",
+            object=key,
+        ) from None
+    canonical_key = names.object_key(kind, schema, name)
+    if config.scope is not None:
+        why = out_of_scope(config.scope, canonical_key)
+        if why is not None:
+            raise refused(
+                "OUT_OF_SCOPE",
+                f"{canonical_key} cannot be adopted because {why}",
+                object=canonical_key,
+            )
+    was_unmanaged = any(fold(u) == fold(canonical_key) for u in config.unmanaged_objects)
+    steps: list[str] = []
+    if was_unmanaged:
+        steps.append(
+            f"Remove {canonical_key!r} from [unmanaged] objects in azsqlcd.toml in the same pull request."
+        )
+    if kind in names.MODULE_KINDS:
+        capture = catalog.capture_modules(session, [canonical_key]).get(canonical_key)
+        if capture is None or capture["kind"] != kind:
+            raise refused(
+                "ADOPT_NOT_FOUND",
+                f"{canonical_key}: the database has no live {kind.lower()} with this name",
+                object=canonical_key,
+            )
+        facts = _export_facts(session, config.scope, schema)
+        try:
+            _refuse_properties(canonical_key, capture, facts)
+            path, data, _ = _module_file(canonical_key, capture["definition"])
+        except _Unfit as unfit:
+            code = unfit.code if unfit.code == "SECRET_LITERAL" else "ADOPT_UNSUPPORTED"
+            raise refused(
+                code, f"{canonical_key}: {unfit.reason}", object=canonical_key, code=unfit.code
+            ) from None
+        steps.append(
+            f"Commit {path}, merge the pull request, and run "
+            f"`azsqlcd resolve --adopt-module {canonical_key}` (or `azsqlcd baseline`) on every target."
+        )
+        return AdoptResult(canonical_key, path, data, was_unmanaged, tuple(steps))
+
+    if kind in names.TABLE_CLASS_KINDS:
+        live = catalog_tables.read_model(session, keys=[canonical_key], include_extended=True)
+        for bad in live.unsupported:
+            if fold(bad.object_key) == fold(canonical_key):
+                raise refused(
+                    "ADOPT_UNSUPPORTED",
+                    f"{canonical_key}: {bad.reason}",
+                    object=canonical_key,
+                )
+        obj = live.model.get(canonical_key)
+        if obj is None:
+            raise refused(
+                "ADOPT_NOT_FOUND",
+                f"{canonical_key}: the database has no live {kind.lower()} with this name",
+                object=canonical_key,
+            )
+        text = emit.emit_object_file(obj)
+        data = text.encode("utf-8")
+        if _secret_literal(data):
+            raise refused(
+                "SECRET_LITERAL",
+                f"{canonical_key}: the live definition holds a PASSWORD = or SECRET = literal; "
+                "a secret is never written to a file",
+                object=canonical_key,
+            )
+        try:
+            path = names.path_for(kind, schema, name)
+        except ValueError as err:
+            raise refused("ADOPT_UNSUPPORTED", f"{canonical_key}: {err}", object=canonical_key) from None
+        schema_arg = f" --schema {schema}" if schema is not None else ""
+        steps.append(
+            f"Commit {path}, merge the pull request, and run "
+            f"`azsqlcd baseline{schema_arg}` on every target to record {canonical_key} as managed."
+        )
+        return AdoptResult(canonical_key, path, data, was_unmanaged, tuple(steps))
+
+    raise refused(
+        "ADOPT_UNSUPPORTED",
+        f"{canonical_key}: object kind {kind!r} cannot be adopted as a repository file",
+        object=canonical_key,
+    )

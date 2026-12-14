@@ -41,6 +41,7 @@ ALLOW_CODES = frozenset(
         "DYNAMIC_SQL",
         "EXEC_PROC",
         "RAW",
+        "UNMODELLED_DDL",
         "OLD_MODULE",
         "REPLACEMENT_EDGE",
     }
@@ -71,6 +72,7 @@ CODES: dict[str, str] = {
     "DYNAMIC_SQL": ERROR,
     "EXEC_PROC": ERROR,
     "RAW": ERROR,
+    "UNMODELLED_DDL": ERROR,
     # allow lines
     "ALLOW_UNUSED": ERROR,
     "ALLOW_REASON": ERROR,
@@ -80,6 +82,8 @@ CODES: dict[str, str] = {
     "THREE_PART_NAME": ERROR,
     "SECURITY_STATEMENT": ERROR,
     "DATA000": ERROR,
+    "DDL000": ERROR,
+    "DDL_DML_FORBIDDEN": ERROR,
     "DATA_DDL": ERROR,
     "DATA_FORBIDDEN": ERROR,
     "SCHEMA_CREATE_FORBIDDEN": ERROR,
@@ -134,6 +138,10 @@ _CONFIG_PATH = "azsqlcd.toml"
 _DATA_OFF = (
     "data batches are switched off; this version manages structural changes; set data_batches = true "
     "in azsqlcd.toml to use them"
+)
+_DDL_OFF = (
+    "unmodelled DDL batches ('-- azsqlcd:ddl') are switched off; set allow_unmodelled_ddl = true "
+    "under [project] in azsqlcd.toml to use them"
 )
 _IDENT = ("word", "bident", "qident")
 _EXEC = ("EXEC", "EXECUTE")
@@ -595,7 +603,7 @@ class _Classifier:
             # STATISTICS holds is an object too.
             is_object = (
                 self.word(i - 1) in _OBJECT_WORDS
-                or (self.word(i - 1) == "ON" and self.word(i - 3) == "INDEX")
+                or (self.word(i - 1) == "ON" and self.word(i - 3) in ("INDEX", "STATISTICS"))
                 or i in dropped
             )
             named = len(parts) - (self.op(end, "(") and not is_object)
@@ -748,6 +756,47 @@ class _Classifier:
                 self.select_into(i)
             elif w in ("UPDATE", "DELETE") and self.starts_statement(i) and not self.has_where(i):
                 self.no_where(i)
+
+    def ddl(self, *, data_batches: bool = False) -> None:
+        """Controlled non-data DDL escape hatch ('-- azsqlcd:ddl').
+
+        Always requires an explicit allow UNMODELLED_DDL line on the batch. Forbids DML
+        (INSERT, UPDATE, DELETE, MERGE, TRUNCATE, SELECT INTO non-temp table) whenever
+        [project] data_batches is false.
+        """
+        self.item("UNMODELLED_DDL", BATCH_OBJECT, 0)
+        if data_batches:
+            return
+        for i in range(len(self.sig)):
+            w = self.word(i)
+            if w in ("INSERT", "MERGE", "TRUNCATE"):
+                self.report(
+                    "DDL_DML_FORBIDDEN",
+                    i,
+                    f"{w} is DML and is not allowed in a '-- azsqlcd:ddl' batch when data_batches = false",
+                )
+            elif w in ("UPDATE", "DELETE") and self.starts_statement(i):
+                self.report(
+                    "DDL_DML_FORBIDDEN",
+                    i,
+                    f"{w} is DML and is not allowed in a '-- azsqlcd:ddl' batch when data_batches = false",
+                )
+            elif w == "INTO":
+                for j in range(i - 1, -1, -1):
+                    if self.depth[j] < self.depth[i]:
+                        break
+                    if self.depth[j] == self.depth[i] and self.word(j) in _INTO_OWNERS:
+                        if self.word(j) == "OUTPUT" and not self.output_clause(j):
+                            continue
+                        target, _ = _dotted(self.sig, i + 1)
+                        if self.word(j) == "SELECT" and target and not target[-1].startswith("#"):
+                            self.report(
+                                "DDL_DML_FORBIDDEN",
+                                i,
+                                f"SELECT ... INTO {_show(target)} is DML and is not allowed in a "
+                                "'-- azsqlcd:ddl' batch when data_batches = false",
+                            )
+                        break
 
     def execute(self, i: int) -> None:
         j = i + 1
@@ -1507,7 +1556,12 @@ class _Classifier:
 
 
 def classify_batch(
-    batch: chain.MigrationBatch, mode: str, created_tables: Collection[str] = (), *, path: str = ""
+    batch: chain.MigrationBatch,
+    mode: str,
+    created_tables: Collection[str] = (),
+    *,
+    path: str = "",
+    data_batches: bool = False,
 ) -> BatchFacts:
     """Classify one migration batch with the lexer only.
 
@@ -1517,7 +1571,7 @@ def classify_batch(
     """
     if mode not in ("tx", "nontx"):
         raise ValueError(f"unknown migration mode {mode!r}")
-    if batch.kind not in ("model", "data", "raw"):
+    if batch.kind not in ("model", "data", "raw", "ddl"):
         raise ValueError(f"unknown batch kind {batch.kind!r}")
     c = _Classifier(batch, path)
     c.parentheses()  # first: no other rule takes the token of this finding
@@ -1533,6 +1587,8 @@ def classify_batch(
         c.phrases(_SECURITY, "SECURITY_STATEMENT", why)
         if batch.kind == "data":
             c.data()
+        elif batch.kind == "ddl":
+            c.ddl(data_batches=data_batches)
         else:
             statement, creates = c.model(mode, created_tables)
     if mode == "nontx":
@@ -1905,9 +1961,9 @@ def _chain_findings(files: Mapping[str, bytes], parsed: _Parsed) -> list[Finding
     return out
 
 
-def _data_line(batch: chain.MigrationBatch) -> int:
-    """The file line of the '-- azsqlcd:data' line of a data batch: the first line of the batch."""
-    line = next((d.line for d in lex.directives(batch.text) if d.name == "data"), 1)
+def _directive_line(batch: chain.MigrationBatch, name: str) -> int:
+    """The file line of the '-- azsqlcd:<name>' line of a batch."""
+    line = next((d.line for d in lex.directives(batch.text) if d.name == name), 1)
     return batch.first_line - 1 + line
 
 
@@ -1918,6 +1974,7 @@ def _migration_findings(
     withdrawn: bool = False,
     *,
     schema_owner_policy: str = config.SCHEMA_OWNER_DEPLOY_USER,
+    allow_unmodelled_ddl: bool = False,
 ) -> list[Finding]:
     """data_batches: [project] data_batches of azsqlcd.toml. When it is false, a data batch is one
     DATA000 finding and no other rule reads the batch.
@@ -1953,15 +2010,18 @@ def _migration_findings(
                 )
                 out.append(_finding("ALLOW_FORMAT", path, batch.first_line - 1 + t.line, message))
         if batch.kind == "data" and not data_batches:
-            out.append(_finding("DATA000", path, _data_line(batch), _DATA_OFF))
+            out.append(_finding("DATA000", path, _directive_line(batch, "data"), _DATA_OFF))
             continue
-        facts = classify_batch(batch, migration.mode, created, path=path)
+        if batch.kind == "ddl" and not allow_unmodelled_ddl:
+            out.append(_finding("DDL000", path, _directive_line(batch, "ddl"), _DDL_OFF))
+            continue
+        facts = classify_batch(batch, migration.mode, created, path=path, data_batches=data_batches)
         out += [f for f in facts.findings if not (withdrawn and f.code == "PAR001")]
         out += _allow_findings(path, batch, facts)
         if (
             schema_owner_policy == config.SCHEMA_OWNER_DBA_PRECREATED
             and not withdrawn
-            and batch.kind in ("model", "raw")
+            and batch.kind in ("model", "raw", "ddl")
         ):
             line = create_schema_line(batch)
             if line is not None:
@@ -2281,6 +2341,7 @@ def lint_repo(
     if problem is not None:
         out.append(_finding("CONFIG_INVALID", _CONFIG_PATH, 1, problem))
     data_batches = found is not None and found.project.data_batches
+    allow_unmodelled_ddl = found is not None and found.project.allow_unmodelled_ddl
     schema_owner_policy = (
         found.project.schema_owner_policy if found is not None else config.SCHEMA_OWNER_DEPLOY_USER
     )
@@ -2300,6 +2361,7 @@ def lint_repo(
             data_batches,
             migration.file in withdrawn,
             schema_owner_policy=schema_owner_policy,
+            allow_unmodelled_ddl=allow_unmodelled_ddl,
         )
     out += _module_findings(parsed.modules)
     out += _tombstone_findings(files, parsed)
@@ -2419,6 +2481,7 @@ def lint_change(
     project = None if found is None else found.project
     scope = None if found is None else found.scope
     data_batches = project is not None and project.data_batches
+    allow_unmodelled_ddl = project is not None and project.allow_unmodelled_ddl
     table_model = project is not None and project.table_model
     out: list[Finding] = []
 
@@ -2526,8 +2589,12 @@ def lint_change(
                 for d in batch.directives
                 if isinstance(d, chain.DeployModule)
             }
-            if batch.kind == "model" or (batch.kind == "data" and not data_batches):
-                continue  # a data batch that is switched off is DATA000 in lint_repo
+            if (
+                batch.kind == "model"
+                or (batch.kind == "data" and not data_batches)
+                or (batch.kind == "ddl" and not allow_unmodelled_ddl)
+            ):
+                continue  # a disabled batch is DATA000 or DDL000 in lint_repo
             covered = deployed | {
                 _fold(_name_parts(d.object))
                 for d in batch.directives

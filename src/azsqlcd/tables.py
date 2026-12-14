@@ -518,7 +518,17 @@ class Hooks:
 
     def touched_table_objects(self, work: Work) -> Collection[str]:
         """Keys of the table-class objects that the pending migrations create, alter or drop."""
-        return self._touched(op for migration in work.pending for op in self._ops(migration))
+        keys = list(self._touched(op for migration in work.pending for op in self._ops(migration)))
+        seen = {fold(k) for k in keys}
+        for migration in work.pending:
+            for batch in migration.batches:
+                if batch.kind == "ddl":
+                    for key in batch.updates:
+                        resolved = self.model[key].key if key in self.model else key
+                        if fold(resolved) not in seen:
+                            seen.add(fold(resolved))
+                            keys.append(resolved)
+        return keys
 
     def _targets(self, work: Work) -> list[_Target]:
         found: dict[tuple[str, str], _Target] = {}
@@ -552,6 +562,10 @@ class Hooks:
         managed = {fold(key) for key in _managed(state)}
         created: set[str] = set()
         for migration in (*work.pending, *work.set_aside):
+            for batch in migration.batches:
+                if batch.kind == "ddl":
+                    for key in batch.updates:
+                        created.add(fold(key))
             for op in self._ops(migration):
                 match op:
                     case CreateSchema():

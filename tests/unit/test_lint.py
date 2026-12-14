@@ -204,6 +204,64 @@ def _inline_cases() -> list[tuple[str, dict[str, bytes], list[str], set[str]]]:
             [],
             {"ENV_VAR_MISMATCH"},
         ),
+        (
+            "ddl000_broken",
+            repo(
+                "-- azsqlcd:ddl\n"
+                "-- azsqlcd:allow UNMODELLED_DDL batch reason: custom stats\n"
+                "CREATE STATISTICS [ST_Order_Status] ON [sales].[Order] ([Status]);"
+            ),
+            [f"DDL000 {MIGRATION}:3"],
+            set(),
+        ),
+        (
+            "ddl000_near_miss",
+            repo(
+                "-- azsqlcd:ddl\n"
+                "-- azsqlcd:allow UNMODELLED_DDL batch reason: custom stats\n"
+                "CREATE STATISTICS [ST_Order_Status] ON [sales].[Order] ([Status]);",
+                files={
+                    "azsqlcd.toml": DEFAULT_CONFIG.replace(
+                        b"table_model = false",
+                        b"table_model = false\nallow_unmodelled_ddl = true",
+                    )
+                },
+            ),
+            [],
+            {"DDL000", "UNMODELLED_DDL", "DDL_DML_FORBIDDEN"},
+        ),
+        (
+            "unmodelled_ddl_broken",
+            repo(
+                "-- azsqlcd:ddl\nCREATE STATISTICS [ST_Order_Status] ON [sales].[Order] ([Status]);",
+                files={
+                    "azsqlcd.toml": DEFAULT_CONFIG.replace(
+                        b"table_model = false",
+                        b"table_model = false\nallow_unmodelled_ddl = true",
+                    )
+                },
+            ),
+            [f"UNMODELLED_DDL {MIGRATION}:4"],
+            set(),
+        ),
+        (
+            "ddl_dml_forbidden_broken",
+            repo(
+                "-- azsqlcd:ddl\n"
+                "-- azsqlcd:allow UNMODELLED_DDL batch reason: custom stats\n"
+                "DELETE FROM [sales].[Order] WHERE [OrderId] = 1;",
+                files={
+                    "azsqlcd.toml": DEFAULT_CONFIG.replace(
+                        b"data_batches = true", b"data_batches = false"
+                    ).replace(
+                        b"table_model = false",
+                        b"table_model = false\nallow_unmodelled_ddl = true",
+                    )
+                },
+            ),
+            [f"DDL_DML_FORBIDDEN {MIGRATION}:5"],
+            set(),
+        ),
     ]
 
 

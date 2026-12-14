@@ -213,6 +213,9 @@ class Project:
     # dba_precreated: CREATE SCHEMA in a migration is refused by lint and plan
     # (SCHEMA_CREATE_FORBIDDEN); an administrator pre-creates schemas with AUTHORIZATION [dbo].
     schema_owner_policy: str = SCHEMA_OWNER_DEPLOY_USER
+    # false: a '-- azsqlcd:ddl' escape-hatch batch is refused by lint (DDL000) and plan
+    # (DDL_BATCH_FORBIDDEN). true: allowed with an explicit allow UNMODELLED_DDL directive.
+    allow_unmodelled_ddl: bool = False
 
 
 @dataclass(frozen=True)
@@ -486,7 +489,14 @@ def load_config(text: str) -> Config:
         doc["project"],
         "project",
         ("name", "tenant_id", "table_model", "min_token_minutes"),
-        ("module_chunk", "server_suffixes", "data_batches", "park_failed", "schema_owner_policy"),
+        (
+            "module_chunk",
+            "server_suffixes",
+            "data_batches",
+            "park_failed",
+            "schema_owner_policy",
+            "allow_unmodelled_ddl",
+        ),
     )
     suffixes = DEFAULT_SERVER_SUFFIXES
     if "server_suffixes" in p:
@@ -515,6 +525,9 @@ def load_config(text: str) -> Config:
         data_batches=_bool(p, "data_batches", "project") if "data_batches" in p else False,
         park_failed=_bool(p, "park_failed", "project") if "park_failed" in p else False,
         schema_owner_policy=schema_owner_policy,
+        allow_unmodelled_ddl=_bool(p, "allow_unmodelled_ddl", "project")
+        if "allow_unmodelled_ddl" in p
+        else False,
     )
     if len(project.name) > 128:  # azsqlcd.meta.project is nvarchar(128)
         raise _fail("project.name", "must be at most 128 characters")
