@@ -75,7 +75,7 @@ def type_list(*kinds: str) -> str:
 def object_id_sql(key: str) -> str:
     """OBJECT_ID(N'[schema].[name]') for the key of an object that sys.objects holds."""
     kind, schema, name = names.parse_object_key(key)
-    if schema is None or kind not in OBJECT_TYPES.values():
+    if schema is None or kind not in (*OBJECT_TYPES.values(), "EXTERNAL_TABLE"):
         raise ValueError(f"not the key of an object in sys.objects: {key!r}")
     return f"OBJECT_ID({literal(names.qualified(schema, name))})"
 

@@ -112,6 +112,8 @@ CODES: dict[str, str] = {
     "MODULE_DUPLICATE": ERROR,
     "OUT_OF_SCOPE": ERROR,  # an object file for an object that [scope] of azsqlcd.toml does not manage
     "PRODUCT_OVERLAP": ERROR,  # an object file that the patterns of two [products.<name>] match
+    "ENV_VAR_MISSING": ERROR,  # ${AZSQLCD_VAR_<NAME>} referenced in SQL but missing from an [env.<e>.vars]
+    "ENV_VAR_MISMATCH": WARNING,  # [env.prod.vars] value holds a lower-environment name token
     "DIR001": ERROR,
     "DIR002": WARNING,
     "TMB002": ERROR,
@@ -206,19 +208,23 @@ _MODEL_WORDS = frozenset(
     "REFERENCES CASCADE NO ACTION SET DELETE UPDATE FOR REPLICATION IDENTITY COLLATE SPARSE PERSISTED "
     "ROWGUIDCOL FILESTREAM COLUMN_SET MASKED ENCRYPTED GENERATED ALWAYS AS ROW START END HIDDEN NEXT "
     "VALUE INCLUDE WHERE AND OR IS IN LIKE BETWEEN ORDER ASC DESC AUTHORIZATION FROM INCREMENT BY "
-    "MINVALUE MAXVALUE CYCLE CACHE RESTART TEXTIMAGE_ON FILESTREAM_ON PRECISION VARYING FILLFACTOR".split()
+    "MINVALUE MAXVALUE CYCLE CACHE RESTART TEXTIMAGE_ON FILESTREAM_ON PRECISION VARYING FILLFACTOR "
+    "PARTITION FUNCTION SCHEME RANGE LEFT RIGHT ALL TO SPLIT MERGE USED SWITCH EXTERNAL DATA SOURCE "
+    "FILE FORMAT LOCATION DATABASE_NAME CREDENTIAL SHARD_MAP_NAME PUSHDOWN".split()
 )
 # The words of the list after which a name can start.
 _MODEL_NAME_AFTER = frozenset(
     "ADD DROP TABLE INDEX SEQUENCE SCHEMA TYPE SYNONYM COLUMN CONSTRAINT EXISTS ON REFERENCES FOR COLLATE AS "
-    "FROM AUTHORIZATION DEFAULT WHERE AND OR NOT TEXTIMAGE_ON FILESTREAM_ON".split()
+    "FROM AUTHORIZATION DEFAULT WHERE AND OR NOT TEXTIMAGE_ON FILESTREAM_ON "
+    "FUNCTION SCHEME PARTITION TO USED SOURCE FORMAT CREDENTIAL".split()
 )
 # The reserved words of the list. In the place of a name they are the keyword (ADD CONSTRAINT,
 # ON DELETE); any other word there is a name (ADD [Value] and ADD Value are one column).
 _MODEL_RESERVED = frozenset(
-    "ADD ALTER AND AS AUTHORIZATION BETWEEN BY CASCADE CHECK CLUSTERED COLLATE COLUMN CONSTRAINT DEFAULT "
-    "DELETE DROP EXISTS FOR FOREIGN FROM IF IN INDEX IS KEY LIKE NOCHECK NONCLUSTERED NOT NULL ON OR ORDER "
-    "PRIMARY REFERENCES SCHEMA SET TABLE UNIQUE UPDATE VALUES WHERE WITH".split()
+    "ADD ALTER AND AS AUTHORIZATION BETWEEN BY CASCADE CHECK CLUSTERED COLLATE COLUMN CONSTRAINT DATA "
+    "DEFAULT DELETE DROP EXISTS EXTERNAL FILE FOR FOREIGN FORMAT FROM FUNCTION IF IN INDEX IS KEY LIKE "
+    "NOCHECK NONCLUSTERED NOT NULL ON OR ORDER PARTITION PRIMARY RANGE REFERENCES SCHEME SET SOURCE TABLE "
+    "TO UNIQUE UPDATE USED VALUES WHERE WITH".split()
 )
 # '(' and ')' are read apart; ';' ends the statement.
 _MODEL_OPS = frozenset(", . = < > <= >= <> != !< !> + - * / % & | ^ ~".split())
@@ -231,6 +237,12 @@ _MODEL_NO_GROUP = frozenset(
         "DROP TYPE",
         "DROP SCHEMA",
         "DROP SYNONYM",
+        "DROP PARTITION FUNCTION",
+        "DROP PARTITION SCHEME",
+        "DROP EXTERNAL DATA SOURCE",
+        "DROP EXTERNAL FILE FORMAT",
+        "DROP EXTERNAL TABLE",
+        "ALTER PARTITION SCHEME",
         "CREATE SCHEMA",
         "CREATE SYNONYM",
         "ALTER SEQUENCE",
@@ -870,11 +882,48 @@ class _Classifier:
                     creates = (_show(table),)
                 elif w1 == "TABLE":
                     self.unreadable(0)
+            elif j == 1 and w1 == "PARTITION" and self.word(2) in ("FUNCTION", "SCHEME"):
+                statement = f"CREATE PARTITION {self.word(2)}"
+            elif j == 1 and w1 == "EXTERNAL":
+                w2, w3 = self.word(2), self.word(3)
+                if (w2, w3) == ("DATA", "SOURCE"):
+                    statement = "CREATE EXTERNAL DATA SOURCE"
+                elif (w2, w3) == ("FILE", "FORMAT"):
+                    statement = "CREATE EXTERNAL FILE FORMAT"
+                elif w2 == "TABLE":
+                    statement = "CREATE EXTERNAL TABLE"
         elif w0 == "ALTER" and w1 == "SEQUENCE":
             statement = "ALTER SEQUENCE"
+        elif w0 == "ALTER" and w1 == "PARTITION":
+            w2 = self.word(2)
+            if w2 == "FUNCTION":
+                statement = "ALTER PARTITION FUNCTION"
+                name, after = _dotted(self.sig, 3)
+                if name and any(self.word(k) in ("SPLIT", "MERGE") for k in range(after, len(self.sig))):
+                    self.long_lock(name, mode, created)
+            elif w2 == "SCHEME":
+                statement = "ALTER PARTITION SCHEME"
+        elif w0 == "ALTER" and w1 == "EXTERNAL" and self.word(2) == "DATA" and self.word(3) == "SOURCE":
+            statement = "ALTER EXTERNAL DATA SOURCE"
         elif w0 == "ALTER" and w1 == "TABLE":
             statement = "ALTER TABLE"
             action = self.alter_table(mode, created)
+        elif w0 == "DROP" and w1 == "PARTITION" and self.word(2) in ("FUNCTION", "SCHEME"):
+            statement = f"DROP PARTITION {self.word(2)}"
+        elif w0 == "DROP" and w1 == "EXTERNAL":
+            w2, w3 = self.word(2), self.word(3)
+            if (w2, w3) == ("DATA", "SOURCE"):
+                statement = "DROP EXTERNAL DATA SOURCE"
+            elif (w2, w3) == ("FILE", "FORMAT"):
+                statement = "DROP EXTERNAL FILE FORMAT"
+            elif w2 == "TABLE":
+                statement = "DROP EXTERNAL TABLE"
+                idx = 5 if self.word(3) == "IF" and self.word(4) == "EXISTS" else 3
+                name, _ = _dotted(self.sig, idx)
+                if name:
+                    self.item("DROP_TABLE", _show(name), idx)
+                else:
+                    self.unreadable(idx)
         elif w0 == "DROP" and w1 in ("TABLE", "SEQUENCE", "TYPE", "SCHEMA", "INDEX", "SYNONYM"):
             statement = f"DROP {w1}"
             self.drop(w1, mode, created)
@@ -942,6 +991,8 @@ class _Classifier:
             self.drop_list(table, j + 1, mode, created)
         elif action == "REBUILD":
             self.rebuild(table, j, mode, created)
+        elif action == "SWITCH":
+            self.long_lock(table, mode, created)
         elif action == "SET":
             self.system_versioning(table, j)
         else:
@@ -1073,7 +1124,11 @@ class _Classifier:
         tx migration. PARTITION = ALL is the form for a partitioned table; one partition
         (PARTITION = <n>) is an operation on the data and is outside the list."""
         k = j + 1  # index of WITH
-        if self.word(k) == "PARTITION" and self.op(k + 1, "=") and self.word(k + 2) == "ALL":
+        if (
+            self.word(k) == "PARTITION"
+            and self.op(k + 1, "=")
+            and (self.word(k + 2) == "ALL" or self.kind(k + 2) == "number")
+        ):
             k += 3
         end = self.close(k + 1) if self.word(k) == "WITH" else None
         if end is None or not self.rebuild_options(k + 2, end):
@@ -1224,9 +1279,18 @@ class _Classifier:
                 self.depth[j] == 0
                 and j not in keywords
                 and (
-                    w in _MODEL_STRAY
+                    (
+                        w in _MODEL_STRAY
+                        and not (
+                            w == "MERGE"
+                            and statement == "ALTER PARTITION FUNCTION"
+                            and self.word(j + 1) == "RANGE"
+                        )
+                    )
                     or (w in ("UPDATE", "DELETE") and not self.fk_action(j))  # ON DELETE CASCADE
-                    or (w == "SET" and not self.fk_action(j - 1))  # ON DELETE SET NULL
+                    or (
+                        w == "SET" and not self.fk_action(j - 1) and statement != "ALTER EXTERNAL DATA SOURCE"
+                    )  # ON DELETE SET NULL
                     or (w == "IF" and self.word(j + 1) != "EXISTS")  # DROP COLUMN IF EXISTS
                 )
             )
@@ -1943,7 +2007,7 @@ def _file_keys(path: str, module_keys: Mapping[str, str]) -> list[str]:
     if kind is None:
         return []
     stem = names.key_for_path(path)[1]
-    if kind == "SCHEMA":
+    if kind in names.ONE_PART_KINDS:
         return [names.object_key(kind, None, stem)]
     return [
         names.object_key(kind, stem[:at], stem[at + 1 :])
@@ -2013,6 +2077,51 @@ def _product_findings(
     return out
 
 
+def _env_var_findings(files: Mapping[str, bytes], cfg: config.Config | None) -> list[Finding]:
+    """Validate ${AZSQLCD_VAR_<NAME>} placeholders across all configured environments."""
+    if cfg is None:
+        return []
+    out: list[Finding] = []
+    prod_env = cfg.env.get("prod")
+    if prod_env is not None:
+        for var_name, token in config.prod_env_var_warnings(prod_env.vars):
+            out.append(
+                _finding(
+                    "ENV_VAR_MISMATCH",
+                    _CONFIG_PATH,
+                    1,
+                    f"[env.prod.vars].{var_name} holds non-prod token {token!r}",
+                )
+            )
+    for path in sorted(files):
+        if not (path.startswith("schema/") or path.startswith("migrations/")):
+            continue
+        if not path.endswith(".sql"):
+            continue
+        try:
+            text = files[path].decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        refs = config.find_env_var_refs(text)
+        if not refs:
+            continue
+        for var_name in refs:
+            missing_envs = [
+                env_name for env_name, env_obj in cfg.env.items() if var_name not in env_obj.vars_map
+            ]
+            if missing_envs:
+                out.append(
+                    _finding(
+                        "ENV_VAR_MISSING",
+                        path,
+                        1,
+                        f"${{AZSQLCD_VAR_{var_name}}} is not defined in [env.<name>.vars] for: "
+                        f"{', '.join(missing_envs)}",
+                    )
+                )
+    return out
+
+
 def lint_repo(
     files: Mapping[str, bytes],
     *,
@@ -2047,6 +2156,7 @@ def lint_repo(
     )
     out += _scope_findings(files, parsed, None if found is None else found.scope)
     out += _product_findings(files, parsed, found)
+    out += _env_var_findings(files, found)
     for path in files:
         out += secret_findings(path, files[path])
     out += _path_findings(files, table_file_check)

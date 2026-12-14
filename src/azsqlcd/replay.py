@@ -73,41 +73,60 @@ from azsqlcd.model import (
     AliasType,
     AlterColumn,
     AlterColumnProperty,
+    AlterExternalDataSource,
+    AlterPartitionSchemeNextUsed,
     AlterSequence,
     Check,
     Column,
     Constraint,
+    CreateExternalDataSource,
+    CreateExternalFileFormat,
+    CreateExternalTable,
     CreateIndex,
+    CreatePartitionFunction,
+    CreatePartitionScheme,
     CreateSchema,
     CreateSequence,
     CreateSynonym,
     CreateTable,
     CreateType,
+    DatabaseObject,
     DefaultConstraint,
     DropColumn,
     DropConstraint,
+    DropExternalDataSource,
+    DropExternalFileFormat,
+    DropExternalTable,
     DropIndex,
+    DropPartitionFunction,
+    DropPartitionScheme,
     DropSchema,
     DropSequence,
     DropSynonym,
     DropTable,
     DropType,
     Expression,
+    ExternalDataSource,
+    ExternalTable,
     ForeignKey,
     Index,
     KeyColumn,
     MaskColumn,
+    MergePartitionFunction,
     Model,
     MutableModel,
     Operation,
     Partition,
+    PartitionFunction,
+    PartitionScheme,
     Place,
     PrimaryKey,
     RebuildTable,
     Rename,
-    Schema,
     Sequence,
     SetSystemVersioning,
+    SplitPartitionFunction,
+    SwitchPartition,
     Table,
     TableType,
     Temporal,
@@ -224,7 +243,7 @@ def _holder(model: Model, schema: str, name: str) -> str | None:
     if isinstance(model, MutableModel):
         return model.holder(schema, name)
     for obj in model.values():
-        if isinstance(obj, Schema | AliasType | TableType) or not _same(obj.schema, schema):
+        if isinstance(obj, DatabaseObject | AliasType | TableType) or not _same(obj.schema, schema):
             continue
         if _same(obj.name, name):
             return obj.key
@@ -776,15 +795,40 @@ def _rebuild_table(model: Model, op: RebuildTable) -> Model:
             f"the table has the clustered columnstore index {names.quote(item.name or '')}: its "
             "DATA_COMPRESSION is COLUMNSTORE or COLUMNSTORE_ARCHIVE",
         )
+    if op.partition_number is not None:
+        if table.on is None:
+            _blocked(table.key, "REBUILD PARTITION = <n> needs a partitioned table")
+        if item is None:
+            part_map = dict(table.partition_compressions)
+            part_map[op.partition_number] = op.compression
+            return model.replace(
+                replace(table, compression=None, partition_compressions=tuple(sorted(part_map.items())))
+            )
+        part_map = dict(item.partition_compressions)
+        part_map[op.partition_number] = op.compression
+        opts = tuple(pair for pair in item.options if pair[0] != "DATA_COMPRESSION")
+        rebuilt = replace(item, options=opts, partition_compressions=tuple(sorted(part_map.items())))
+        if isinstance(rebuilt, Index):
+            return model.replace(
+                replace(table, indexes=tuple(rebuilt if i is item else i for i in table.indexes))
+            )
+        constraints = tuple(rebuilt if c is item else c for c in table.constraints)
+        return model.replace(replace(table, constraints=constraints))
     if item is None:
-        return model.replace(replace(table, compression=None if op.compression == "NONE" else op.compression))
+        return model.replace(
+            replace(
+                table,
+                compression=None if op.compression == "NONE" else op.compression,
+                partition_compressions=(),
+            )
+        )
     # the engine rebuilds the clustered index with this compression. The compression that no option
     # gives (NONE, COLUMNSTORE) is stated by no option, as the catalog reads it back
     found = {**dict(item.options), "DATA_COMPRESSION": op.compression}
     if op.compression in ("NONE", "COLUMNSTORE"):
         del found["DATA_COMPRESSION"]
     options = tuple(sorted(found.items()))
-    rebuilt = replace(item, options=options)
+    rebuilt = replace(item, options=options, partition_compressions=())
     if isinstance(rebuilt, Index):
         return model.replace(
             replace(table, indexes=tuple(rebuilt if i is item else i for i in table.indexes))
@@ -1053,7 +1097,11 @@ def apply(model: Model, op: Operation) -> Model:
             key = names.object_key("SCHEMA", None, op.name)
             if key not in model:
                 _blocked(key, "the schema does not exist")
-            inside = [o.key for o in model.values() if not isinstance(o, Schema) and _same(o.schema, op.name)]
+            inside = [
+                o.key
+                for o in model.values()
+                if not isinstance(o, DatabaseObject) and _same(o.schema, op.name)
+            ]
             inside += [
                 f"the history table {names.qualified(t.temporal.history_schema, t.temporal.history_table)} "
                 f"of {t.key}"
@@ -1062,6 +1110,156 @@ def apply(model: Model, op: Operation) -> Model:
             ]
             if inside:
                 _blocked(key, f"the schema is not empty: it holds {_some(inside)}")
+            return model.remove(key)
+        case CreatePartitionFunction():
+            if op.function.key in model:
+                _blocked(op.function.key, "the partition function exists already")
+            return model.add(op.function)
+        case DropPartitionFunction():
+            key = names.object_key("PARTITION_FUNCTION", None, op.name)
+            if key not in model:
+                _blocked(key, "the partition function does not exist")
+            users = [
+                obj.key
+                for obj in model.values()
+                if isinstance(obj, PartitionScheme) and _same(obj.function, op.name)
+            ]
+            if users:
+                _blocked(key, f"the partition function is used by {_some(users)}")
+            return model.remove(key)
+        case SplitPartitionFunction():
+            key = names.object_key("PARTITION_FUNCTION", None, op.name)
+            fn = model.get(key)
+            if not isinstance(fn, PartitionFunction):
+                _blocked(key, "the partition function does not exist")
+            if any(b == op.boundary for b in fn.boundaries):
+                _blocked(key, "SPLIT RANGE: the boundary value exists already")
+            return model.replace(replace(fn, boundaries=(*fn.boundaries, op.boundary)))
+        case MergePartitionFunction():
+            key = names.object_key("PARTITION_FUNCTION", None, op.name)
+            fn = model.get(key)
+            if not isinstance(fn, PartitionFunction):
+                _blocked(key, "the partition function does not exist")
+            if not any(b == op.boundary for b in fn.boundaries):
+                _blocked(key, "MERGE RANGE: the boundary value does not exist")
+            kept = tuple(b for b in fn.boundaries if b != op.boundary)
+            return model.replace(replace(fn, boundaries=kept))
+        case CreatePartitionScheme():
+            if op.scheme.key in model:
+                _blocked(op.scheme.key, "the partition scheme exists already")
+            fn_key = names.object_key("PARTITION_FUNCTION", None, op.scheme.function)
+            if fn_key not in model:
+                _blocked(
+                    op.scheme.key, f"partition function {names.quote(op.scheme.function)} does not exist"
+                )
+            return model.add(op.scheme)
+        case DropPartitionScheme():
+            key = names.object_key("PARTITION_SCHEME", None, op.name)
+            if key not in model:
+                _blocked(key, "the partition scheme does not exist")
+            users = [
+                t.key
+                for t in _tables(model)
+                if (t.on is not None and _same(t.on.scheme, op.name))
+                or any(
+                    isinstance(item.on, Partition) and _same(item.on.scheme, op.name)
+                    for _, item in t.placed_items()
+                )
+            ]
+            if users:
+                _blocked(key, f"the partition scheme is used by {_some(users)}")
+            return model.remove(key)
+        case AlterPartitionSchemeNextUsed():
+            key = names.object_key("PARTITION_SCHEME", None, op.name)
+            if key not in model:
+                _blocked(key, "the partition scheme does not exist")
+            return model
+        case SwitchPartition():
+            src = _table(model, op.source_schema, op.source_table)
+            dst = _table(model, op.target_schema, op.target_table)
+            src_sig = [(c.type, c.nullable) for c in src.columns]
+            dst_sig = [(c.type, c.nullable) for c in dst.columns]
+            if src_sig != dst_sig:
+                _blocked(src.key, "SWITCH requires source and target tables to have the same column list")
+            return model
+        case CreateExternalDataSource():
+            if op.source.key in model:
+                _blocked(op.source.key, "the external data source exists already")
+            return model.add(op.source)
+        case AlterExternalDataSource():
+            existing_ds = model.get(op.source.key)
+            if not isinstance(existing_ds, ExternalDataSource):
+                _blocked(op.source.key, "the external data source does not exist")
+            updated = replace(
+                existing_ds,
+                location=op.source.location,
+                source_type=op.source.source_type
+                if op.source.source_type is not None
+                else existing_ds.source_type,
+                database_name=(
+                    op.source.database_name
+                    if op.source.database_name is not None
+                    else existing_ds.database_name
+                ),
+                credential=op.source.credential
+                if op.source.credential is not None
+                else existing_ds.credential,
+                shard_map_name=(
+                    op.source.shard_map_name
+                    if op.source.shard_map_name is not None
+                    else existing_ds.shard_map_name
+                ),
+                pushdown=op.source.pushdown if op.source.pushdown is not None else existing_ds.pushdown,
+            )
+            return model.replace(updated)
+        case DropExternalDataSource():
+            key = names.object_key("EXTERNAL_DATA_SOURCE", None, op.name)
+            if key not in model:
+                _blocked(key, "the external data source does not exist")
+            users = [
+                obj.key
+                for obj in model.values()
+                if isinstance(obj, ExternalTable) and _same(obj.data_source, op.name)
+            ]
+            if users:
+                _blocked(key, f"the external data source is used by {_some(users)}")
+            return model.remove(key)
+        case CreateExternalFileFormat():
+            if op.file_format.key in model:
+                _blocked(op.file_format.key, "the external file format exists already")
+            return model.add(op.file_format)
+        case DropExternalFileFormat():
+            key = names.object_key("EXTERNAL_FILE_FORMAT", None, op.name)
+            if key not in model:
+                _blocked(key, "the external file format does not exist")
+            users = [
+                obj.key
+                for obj in model.values()
+                if isinstance(obj, ExternalTable)
+                and obj.file_format is not None
+                and _same(obj.file_format, op.name)
+            ]
+            if users:
+                _blocked(key, f"the external file format is used by {_some(users)}")
+            return model.remove(key)
+        case CreateExternalTable():
+            et = op.table
+            _need_schema(model, et.key, et.schema)
+            _need_free(model, et.key, et.schema, et.name)
+            ds_key = names.object_key("EXTERNAL_DATA_SOURCE", None, et.data_source)
+            if ds_key not in model:
+                _blocked(et.key, f"external data source {names.quote(et.data_source)} does not exist")
+            if et.file_format is not None:
+                ff_key = names.object_key("EXTERNAL_FILE_FORMAT", None, et.file_format)
+                if ff_key not in model:
+                    _blocked(et.key, f"external file format {names.quote(et.file_format)} does not exist")
+            for col in et.columns:
+                _need_type(model, et.key, col.type, f"column {names.quote(col.name)}")
+            return model.add(et)
+        case DropExternalTable():
+            key = names.object_key("EXTERNAL_TABLE", op.schema, op.name)
+            if key not in model:
+                _blocked(key, "the external table does not exist")
             return model.remove(key)
         case CreateType():
             key = op.type.key

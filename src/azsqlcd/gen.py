@@ -35,6 +35,7 @@ from azsqlcd.model import (
     CreateSynonym,
     CreateTable,
     CreateType,
+    DatabaseObject,
     DefaultConstraint,
     DropColumn,
     DropConstraint,
@@ -46,7 +47,6 @@ from azsqlcd.model import (
     MutableModel,
     Operation,
     Rename,
-    Schema,
     Table,
     TableType,
     fold,
@@ -390,7 +390,7 @@ def _missing_schemas(model: Model) -> list[tuple[str, Finding]]:
     """
     out: list[tuple[str, Finding]] = []
     for obj in model.values():
-        if isinstance(obj, Schema):
+        if isinstance(obj, DatabaseObject):
             continue
         wanted = [(obj.schema, "")]
         if isinstance(obj, Table) and obj.temporal is not None:

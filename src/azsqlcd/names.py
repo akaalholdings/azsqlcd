@@ -9,15 +9,38 @@ from __future__ import annotations
 import re
 
 MODULE_KINDS = ("VIEW", "FUNCTION", "PROCEDURE", "TRIGGER")
-TABLE_CLASS_KINDS = ("SCHEMA", "TYPE", "SEQUENCE", "TABLE", "SYNONYM")
+DATABASE_SCOPED_KINDS = (
+    "PARTITION_FUNCTION",
+    "PARTITION_SCHEME",
+    "EXTERNAL_DATA_SOURCE",
+    "EXTERNAL_FILE_FORMAT",
+)
+ONE_PART_KINDS = frozenset(("SCHEMA", *DATABASE_SCOPED_KINDS))
+TABLE_CLASS_KINDS = (
+    "SCHEMA",
+    "PARTITION_FUNCTION",
+    "PARTITION_SCHEME",
+    "EXTERNAL_DATA_SOURCE",
+    "EXTERNAL_FILE_FORMAT",
+    "TYPE",
+    "SEQUENCE",
+    "TABLE",
+    "EXTERNAL_TABLE",
+    "SYNONYM",
+)
 KINDS = TABLE_CLASS_KINDS + MODULE_KINDS
 
 # kind -> directory under schema/
 KIND_DIRS = {
     "SCHEMA": "schemas",
+    "PARTITION_FUNCTION": "partition_functions",
+    "PARTITION_SCHEME": "partition_schemes",
+    "EXTERNAL_DATA_SOURCE": "external_data_sources",
+    "EXTERNAL_FILE_FORMAT": "external_file_formats",
     "TYPE": "types",
     "SEQUENCE": "sequences",
     "TABLE": "tables",
+    "EXTERNAL_TABLE": "external_tables",
     "SYNONYM": "synonyms",
     "VIEW": "views",
     "FUNCTION": "functions",
@@ -26,7 +49,7 @@ KIND_DIRS = {
 }
 DIR_KINDS = {v: k for k, v in KIND_DIRS.items()}
 
-_KEY = re.compile(r"^([A-Z]+):((?:\[(?:[^\]]|\]\])+\])(?:\.\[(?:[^\]]|\]\])+\])?)$")
+_KEY = re.compile(r"^([A-Z_]+):((?:\[(?:[^\]]|\]\])+\])(?:\.\[(?:[^\]]|\]\])+\])?)$")
 _PART = re.compile(r"\[((?:[^\]]|\]\])+)\]")
 # characters that cannot appear in a file name on Windows or in a git path we want to keep simple
 _UNSAFE_IN_PATH = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
@@ -65,13 +88,13 @@ def sql_literal(text: str) -> str:
 
 
 def object_key(kind: str, schema: str | None, name: str) -> str:
-    """Stable identity of an object: 'PROCEDURE:[sales].[usp_x]'. A schema is 'SCHEMA:[sales]'."""
+    """Stable identity of an object: 'PROCEDURE:[sales].[usp_x]'. One-part kinds: 'SCHEMA:[sales]'."""
     if kind not in KINDS:
         raise ValueError(f"unknown object kind {kind!r}")
-    if kind == "SCHEMA":
+    if kind in ONE_PART_KINDS:
         if schema is not None:
-            raise ValueError("a SCHEMA key has one part")
-        return f"SCHEMA:{quote(name)}"
+            raise ValueError(f"a {kind} key has one part")
+        return f"{kind}:{quote(name)}"
     if schema is None:
         raise ValueError(f"{kind} needs a schema")
     return f"{kind}:{qualified(schema, name)}"
@@ -84,20 +107,30 @@ def parse_object_key(key: str) -> tuple[str, str | None, str]:
         raise ValueError(f"not an object key: {key!r}")
     parts = [p.replace("]]", "]") for p in _PART.findall(m.group(2))]
     kind = m.group(1)
-    if kind == "SCHEMA":
+    if kind in ONE_PART_KINDS:
         if len(parts) != 1:
-            raise ValueError(f"a SCHEMA key has one part: {key!r}")
+            raise ValueError(f"a {kind} key has one part: {key!r}")
         return kind, None, parts[0]
     if len(parts) != 2:
         raise ValueError(f"{kind} key needs schema and name: {key!r}")
     return kind, parts[0], parts[1]
 
 
+def optional_schema_of(key: str) -> str | None:
+    """The schema of a key, the schema name for SCHEMA, or None for database-scoped objects."""
+    kind, schema, name = parse_object_key(key)
+    if kind in DATABASE_SCOPED_KINDS:
+        return None
+    return name if schema is None else schema
+
+
 def schema_of(key: str) -> str:
     """The schema that the object of a key is in; for the key of a schema, the schema itself.
-    Raises ValueError as parse_object_key does."""
-    _, schema, name = parse_object_key(key)
-    return name if schema is None else schema
+    Raises ValueError as parse_object_key does, and for database-scoped kinds without a schema."""
+    found = optional_schema_of(key)
+    if found is None:
+        raise ValueError(f"object key has no schema: {key!r}")
+    return found
 
 
 def file_name_problem(name: str) -> str | None:
@@ -148,7 +181,7 @@ def path_for(kind: str, schema: str | None, name: str) -> str:
     Raises ValueError for a name that file_name_problem refuses: export then leaves the object
     unmanaged and never writes a file that Windows cannot check out.
     """
-    stem = name if kind == "SCHEMA" else f"{schema}.{name}"
+    stem = name if kind in ONE_PART_KINDS else f"{schema}.{name}"
     problem = _stem_problem(stem)
     if problem:
         raise ValueError(f"name cannot be used as a file name: {stem!r} {problem}")

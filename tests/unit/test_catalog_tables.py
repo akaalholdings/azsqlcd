@@ -32,8 +32,12 @@ from azsqlcd.model import (
     Check,
     Column,
     Computed,
+    DatabaseObject,
     DefaultConstraint,
     Expression,
+    ExternalDataSource,
+    ExternalFileFormat,
+    ExternalTable,
     ForeignKey,
     Identity,
     Index,
@@ -41,6 +45,8 @@ from azsqlcd.model import (
     Model,
     ModelObject,
     Partition,
+    PartitionFunction,
+    PartitionScheme,
     PrimaryKey,
     Schema,
     Sequence,
@@ -212,6 +218,68 @@ COLUMNS: dict[str, tuple[str, ...]] = {
     ),
     "synonyms": ("schema_name", "name", "base_object_name"),
 }
+EXTENDED_COLUMNS: dict[str, tuple[str, ...]] = {
+    "partition_functions": (
+        "name",
+        "type_name",
+        "max_length",
+        "precision",
+        "scale",
+        "boundary_value_on_right",
+        "boundary_id",
+        "value",
+    ),
+    "partition_schemes": ("name", "function_name", "destination_id", "filegroup_name"),
+    "external_data_sources": (
+        "name",
+        "type_desc",
+        "location",
+        "database_name",
+        "credential_name",
+        "shard_map_name",
+        "pushdown",
+    ),
+    "external_file_formats": (
+        "name",
+        "format_type",
+        "field_terminator",
+        "string_delimiter",
+        "date_format",
+        "use_type_default",
+        "serde_method",
+        "row_terminator",
+        "encoding",
+        "data_compression",
+    ),
+    "external_tables": (
+        "object_id",
+        "schema_name",
+        "name",
+        "data_source_name",
+        "remote_schema",
+        "remote_object",
+        "location",
+        "file_format_name",
+        "reject_type",
+        "reject_value",
+        "reject_sample_value",
+    ),
+    "external_columns": (
+        "object_id",
+        "column_id",
+        "name",
+        "type_schema",
+        "type_name",
+        "type_is_user_defined",
+        "type_is_assembly",
+        "max_length",
+        "precision",
+        "scale",
+        "is_nullable",
+        "collation_name",
+    ),
+}
+PARTITION_COMP_COLUMNS = ("object_id", "index_id", "partition_number", "data_compression")
 COMPRESSION = {"NONE": 0, "ROW": 1, "PAGE": 2, "COLUMNSTORE": 3, "COLUMNSTORE_ARCHIVE": 4}
 # what a normal table has in the temporal columns of the tabulars row (all NULL in the catalog)
 NOT_TEMPORAL: dict[str, Any] = dict.fromkeys(COLUMNS["tabulars"][11:])
@@ -399,6 +467,9 @@ def tabular_rows(object_id: int, obj: Table | TableType, rows: CatalogRows) -> N
         heap = heap_row(object_id, is_type, obj.on if isinstance(obj, Table) else None)
         if isinstance(obj, Table) and obj.compression is not None:
             heap["data_compression"] = COMPRESSION[obj.compression]
+        if isinstance(obj, Table) and obj.partition_compressions:
+            heap["compression_kinds"] = max(2, len({c for _, c in obj.partition_compressions}))
+            heap["partition_count"] = max(heap["partition_count"], len(obj.partition_compressions))
         rows["indexes"].append(heap)
         if isinstance(obj, Table) and obj.on is not None:
             # a partitioned heap has one row in sys.index_columns: its partitioning column
@@ -407,9 +478,11 @@ def tabular_rows(object_id: int, obj: Table | TableType, rows: CatalogRows) -> N
             )
     for number, item in enumerate(keyed):
         index_id = 1 if item.clustered else number + 2
-        rows["indexes"].append(
-            index_row(object_id, index_id, item, is_type, f"K__engine__{object_id}_{number}")
-        )
+        irow = index_row(object_id, index_id, item, is_type, f"K__engine__{object_id}_{number}")
+        if item.partition_compressions:
+            irow["compression_kinds"] = max(2, len({c for _, c in item.partition_compressions}))
+            irow["partition_count"] = max(irow["partition_count"], len(item.partition_compressions))
+        rows["indexes"].append(irow)
         members = [(c.name, int(c.descending), 0, 0) for c in item.columns]
         members += [(name, 0, 1, 0) for name in (item.included if isinstance(item, Index) else ())]
         if isinstance(item, Index) and item.columnstore:
@@ -489,7 +562,7 @@ def rows_from_model(model: Model) -> CatalogRows:
     ON [PRIMARY] and no place are both a filegroup.
     """
     rows: CatalogRows = {name: [] for name in COLUMNS}
-    used = {fold(obj.schema) for obj in model.values() if not isinstance(obj, Schema)}
+    used = {fold(obj.schema) for obj in model.values() if not isinstance(obj, DatabaseObject)}
     for name in ("dbo", "sys", "guest", "INFORMATION_SCHEMA", "db_owner"):
         rows["schemas"].append({"name": name, "owner_name": name, "module_count": 0})
     for object_id, obj in enumerate(model.values(), 1000):
@@ -544,10 +617,167 @@ def rows_from_model(model: Model) -> CatalogRows:
     return rows
 
 
+def _strip_quotes(text: str) -> str:
+    if text.startswith("N'") and text.endswith("'"):
+        return text[2:-1].replace("''", "'")
+    if text.startswith("'") and text.endswith("'"):
+        return text[1:-1].replace("''", "'")
+    return text
+
+
+def extended_rows_from_model(model: Model) -> CatalogRows:
+    """Extended catalog rows (partitions, external objects, per-partition compressions) for a model."""
+    rows: CatalogRows = {name: [] for name in EXTENDED_COLUMNS}
+    rows["partition_compressions"] = []
+    for object_id, obj in enumerate(model.values(), 1000):
+        match obj:
+            case PartitionFunction():
+                facts = type_facts(obj.input_type)
+                right = int(obj.range_side == "RIGHT")
+                if not obj.boundaries:
+                    rows["partition_functions"].append(
+                        {
+                            "name": obj.name,
+                            "type_name": facts["type_name"],
+                            "max_length": facts["max_length"],
+                            "precision": facts["precision"],
+                            "scale": facts["scale"],
+                            "boundary_value_on_right": right,
+                            "boundary_id": None,
+                            "value": None,
+                        }
+                    )
+                else:
+                    for bid, expr in enumerate(obj.boundaries, 1):
+                        rows["partition_functions"].append(
+                            {
+                                "name": obj.name,
+                                "type_name": facts["type_name"],
+                                "max_length": facts["max_length"],
+                                "precision": facts["precision"],
+                                "scale": facts["scale"],
+                                "boundary_value_on_right": right,
+                                "boundary_id": bid,
+                                "value": _strip_quotes(sql(expr)),
+                            }
+                        )
+            case PartitionScheme():
+                fgs = (obj.all_to,) if obj.all_to is not None else obj.filegroups
+                for dest_id, fg in enumerate(fgs, 1):
+                    rows["partition_schemes"].append(
+                        {
+                            "name": obj.name,
+                            "function_name": obj.function,
+                            "destination_id": dest_id,
+                            "filegroup_name": fg,
+                        }
+                    )
+            case ExternalDataSource():
+                rows["external_data_sources"].append(
+                    {
+                        "name": obj.name,
+                        "type_desc": obj.source_type,
+                        "location": obj.location,
+                        "database_name": obj.database_name,
+                        "credential_name": obj.credential,
+                        "shard_map_name": obj.shard_map_name,
+                        "pushdown": obj.pushdown,
+                    }
+                )
+            case ExternalFileFormat():
+                opts = dict(obj.options)
+
+                def _str_opt(k: str, mapping: dict[str, str] = opts) -> str | None:
+                    v = mapping.get(k)
+                    return v[4:] if v and v.startswith("str:") else None
+
+                utd_raw = opts.get("FORMAT_OPTIONS.USE_TYPE_DEFAULT")
+                utd = None if utd_raw is None else int(utd_raw == "kw:TRUE")
+                rows["external_file_formats"].append(
+                    {
+                        "name": obj.name,
+                        "format_type": obj.format_type,
+                        "field_terminator": _str_opt("FORMAT_OPTIONS.FIELD_TERMINATOR"),
+                        "string_delimiter": _str_opt("FORMAT_OPTIONS.STRING_DELIMITER"),
+                        "date_format": _str_opt("FORMAT_OPTIONS.DATE_FORMAT"),
+                        "use_type_default": utd,
+                        "serde_method": _str_opt("SERDE_METHOD"),
+                        "row_terminator": _str_opt("FORMAT_OPTIONS.ROW_TERMINATOR"),
+                        "encoding": _str_opt("FORMAT_OPTIONS.ENCODING"),
+                        "data_compression": _str_opt("DATA_COMPRESSION"),
+                    }
+                )
+            case ExternalTable():
+                ro = dict(obj.reject_options)
+                rows["external_tables"].append(
+                    {
+                        "object_id": object_id,
+                        "schema_name": obj.schema,
+                        "name": obj.name,
+                        "data_source_name": obj.data_source,
+                        "remote_schema": obj.schema_name,
+                        "remote_object": obj.object_name,
+                        "location": obj.location,
+                        "file_format_name": obj.file_format,
+                        "reject_type": ro.get("REJECT_TYPE"),
+                        "reject_value": ro.get("REJECT_VALUE"),
+                        "reject_sample_value": ro.get("REJECT_SAMPLE_VALUE"),
+                    }
+                )
+                for col_id, col in enumerate(obj.columns, 1):
+                    assert col.type is not None
+                    facts = type_facts(col.type)
+                    rows["external_columns"].append(
+                        {
+                            "object_id": object_id,
+                            "column_id": col_id,
+                            "name": col.name,
+                            "type_schema": facts["type_schema"],
+                            "type_name": facts["type_name"],
+                            "type_is_user_defined": facts["type_is_user_defined"],
+                            "type_is_assembly": 0,
+                            "max_length": facts["max_length"],
+                            "precision": facts["precision"],
+                            "scale": facts["scale"],
+                            "is_nullable": int(bool(col.nullable)),
+                            "collation_name": col.collation,
+                        }
+                    )
+            case Table():
+                keyed = [c for c in obj.constraints if isinstance(c, PrimaryKey | Unique)] + list(obj.indexes)
+                keyed.sort(key=lambda item: not item.clustered)
+                if not any(item.clustered for item in keyed) and obj.partition_compressions:
+                    for part_num, comp in obj.partition_compressions:
+                        rows["partition_compressions"].append(
+                            {
+                                "object_id": object_id,
+                                "index_id": 0,
+                                "partition_number": part_num,
+                                "data_compression": COMPRESSION[comp],
+                            }
+                        )
+                for number, item in enumerate(keyed):
+                    if item.partition_compressions:
+                        index_id = 1 if item.clustered else number + 2
+                        for part_num, comp in item.partition_compressions:
+                            rows["partition_compressions"].append(
+                                {
+                                    "object_id": object_id,
+                                    "index_id": index_id,
+                                    "partition_number": part_num,
+                                    "data_compression": COMPRESSION[comp],
+                                }
+                            )
+    return rows
+
+
 def session_for(rows: CatalogRows) -> FakeSession:
     """A session that answers each query of the reader with the rows, in the column order of COLUMNS."""
     db = FakeSession()
-    for name, columns in COLUMNS.items():
+    all_cols = {**COLUMNS, **EXTENDED_COLUMNS, "partition_compressions": PARTITION_COMP_COLUMNS}
+    for name, columns in all_cols.items():
+        if name not in rows:
+            continue
         for row in rows[name]:
             assert tuple(row) == columns, f"a {name} row does not have the columns of the contract"
         db.respond(f"/* azsqlcd:read_{name} */", [[tuple(row.values()) for row in rows[name]]])
@@ -648,13 +878,26 @@ def states_a_default(obj: ModelObject) -> bool:
 
 def test_the_fixture_models_cover_every_kind_of_object():
     kinds = {type(obj) for case in fixture_models() for obj in case.values[0].values()}
-    assert kinds == {Schema, Table, TableType, AliasType, Sequence, Synonym}
+    assert kinds == {
+        Schema,
+        PartitionFunction,
+        PartitionScheme,
+        ExternalDataSource,
+        ExternalFileFormat,
+        ExternalTable,
+        Table,
+        TableType,
+        AliasType,
+        Sequence,
+        Synonym,
+    }
     assert len(fixture_models()) > 50
 
 
 @pytest.mark.parametrize("model", fixture_models())
 def test_the_catalog_rows_of_a_model_are_read_back_as_that_model(model: Model):
-    found = read(rows_from_model(model))
+    all_rows = rows_from_model(model) | extended_rows_from_model(model)
+    found = read_model(session_for(all_rows), include_extended=True)
 
     assert found.unsupported == ()
     assert found.system_named == ()
@@ -2433,6 +2676,9 @@ def test_a_result_set_of_another_shape_is_a_defect_not_an_unsupported_object():
 def test_the_width_of_every_result_set_is_the_width_of_the_contract():
     assert {name: width for name, (_, width) in catalog_tables._QUERIES.items()} == {
         name: len(columns) for name, columns in COLUMNS.items()
+    }
+    assert {name: width for name, (_, width) in catalog_tables._EXTENDED_QUERIES.items()} == {
+        name: len(columns) for name, columns in EXTENDED_COLUMNS.items()
     }
 
 

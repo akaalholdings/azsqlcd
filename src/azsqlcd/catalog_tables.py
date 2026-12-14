@@ -89,8 +89,12 @@ from azsqlcd.model import (
     Column,
     Computed,
     Constraint,
+    DatabaseObject,
     DefaultConstraint,
     Expression,
+    ExternalDataSource,
+    ExternalFileFormat,
+    ExternalTable,
     ForeignKey,
     Identity,
     Index,
@@ -99,6 +103,8 @@ from azsqlcd.model import (
     ModelObject,
     Options,
     Partition,
+    PartitionFunction,
+    PartitionScheme,
     Place,
     PrimaryKey,
     Schema,
@@ -203,12 +209,20 @@ class _Scope:
     sequences: tuple[str, ...] = ()
     synonyms: tuple[str, ...] = ()
     schemas: tuple[str, ...] = ()
+    partition_functions: tuple[str, ...] = ()
+    partition_schemes: tuple[str, ...] = ()
+    external_data_sources: tuple[str, ...] = ()
+    external_file_formats: tuple[str, ...] = ()
+    external_tables: tuple[str, ...] = ()
     managed: Scope | None = None
+    include_extended: bool = False
 
 
-def _scopes(keys: Collection[str] | None, managed: Scope | None = None) -> list[_Scope]:
+def _scopes(
+    keys: Collection[str] | None, managed: Scope | None = None, *, include_extended: bool = False
+) -> list[_Scope]:
     if keys is None:
-        return [_Scope(True, managed=managed)]
+        return [_Scope(True, managed=managed, include_extended=include_extended)]
     scopes: list[_Scope] = []
     for chunk in itertools.batched(sorted(set(keys)), KEY_CHUNK):
         ids: dict[str, list[str]] = defaultdict(list)
@@ -216,6 +230,8 @@ def _scopes(keys: Collection[str] | None, managed: Scope | None = None) -> list[
             kind, schema, name = names.parse_object_key(key)
             if kind == "SCHEMA":
                 ids[kind].append(f"SCHEMA_ID({literal(name)})")
+            elif kind in names.DATABASE_SCOPED_KINDS:
+                ids[kind].append(literal(name))
             elif kind == "TYPE" and schema is not None:
                 ids[kind].append(f"TYPE_ID({literal(names.qualified(schema, name))})")
             elif kind in names.TABLE_CLASS_KINDS:
@@ -230,6 +246,11 @@ def _scopes(keys: Collection[str] | None, managed: Scope | None = None) -> list[
                 tuple(ids["SEQUENCE"]),
                 tuple(ids["SYNONYM"]),
                 tuple(ids["SCHEMA"]),
+                tuple(ids["PARTITION_FUNCTION"]),
+                tuple(ids["PARTITION_SCHEME"]),
+                tuple(ids["EXTERNAL_DATA_SOURCE"]),
+                tuple(ids["EXTERNAL_FILE_FORMAT"]),
+                tuple(ids["EXTERNAL_TABLE"]),
             )
         )
     return scopes
@@ -550,6 +571,133 @@ def _synonyms_sql(scope: _Scope) -> str | None:
     )
 
 
+def _partition_functions_sql(scope: _Scope) -> str | None:
+    """Tag azsqlcd:read_partition_functions. One row per boundary (or one NULL boundary row if empty):
+    (name, type_name, max_length, precision, scale, boundary_value_on_right, boundary_id, value)."""
+    if not ((scope.everything and scope.include_extended) or scope.partition_functions):
+        return None
+    where = (
+        "pf.[is_system] = 0"
+        if scope.everything
+        else f"pf.[is_system] = 0 AND {_in('pf.[name]', scope.partition_functions)}"
+    )
+    return (
+        "/* azsqlcd:read_partition_functions */ SELECT pf.[name], ty.[name], pp.[max_length], "
+        "pp.[precision], pp.[scale], pf.[boundary_value_on_right], rv.[boundary_id], "
+        "CAST(rv.[value] AS nvarchar(4000)) "
+        "FROM sys.partition_functions AS pf "
+        "JOIN sys.partition_parameters AS pp "
+        "ON pp.[function_id] = pf.[function_id] AND pp.[parameter_id] = 1 "
+        "JOIN sys.types AS ty "
+        "ON ty.[system_type_id] = pp.[system_type_id] AND ty.[user_type_id] = pp.[user_type_id] "
+        "LEFT JOIN sys.partition_range_values AS rv "
+        "ON rv.[function_id] = pf.[function_id] AND rv.[parameter_id] = 1 "
+        f"WHERE {where} ORDER BY pf.[name], rv.[boundary_id];"
+    )
+
+
+def _partition_schemes_sql(scope: _Scope) -> str | None:
+    """Tag azsqlcd:read_partition_schemes. One row per destination filegroup:
+    (name, function_name, destination_id, filegroup_name)."""
+    if not ((scope.everything and scope.include_extended) or scope.partition_schemes):
+        return None
+    where = (
+        "ps.[is_system] = 0"
+        if scope.everything
+        else f"ps.[is_system] = 0 AND {_in('ps.[name]', scope.partition_schemes)}"
+    )
+    return (
+        "/* azsqlcd:read_partition_schemes */ SELECT ps.[name], pf.[name], dds.[destination_id], fg.[name] "
+        "FROM sys.partition_schemes AS ps "
+        "JOIN sys.partition_functions AS pf ON pf.[function_id] = ps.[function_id] "
+        "JOIN sys.destination_data_spaces AS dds ON dds.[partition_scheme_id] = ps.[data_space_id] "
+        "JOIN sys.data_spaces AS fg ON fg.[data_space_id] = dds.[data_space_id] "
+        f"WHERE {where} ORDER BY ps.[name], dds.[destination_id];"
+    )
+
+
+def _external_data_sources_sql(scope: _Scope) -> str | None:
+    """Tag azsqlcd:read_external_data_sources. One row per external data source:
+    (name, type_desc, location, database_name, credential_name, shard_map_name, pushdown)."""
+    if not ((scope.everything and scope.include_extended) or scope.external_data_sources):
+        return None
+    where = "" if scope.everything else f" WHERE {_in('eds.[name]', scope.external_data_sources)}"
+    return (
+        "/* azsqlcd:read_external_data_sources */ SELECT eds.[name], eds.[type_desc], eds.[location], "
+        "eds.[database_name], cred.[name], eds.[shard_map_name], eds.[pushdown] "
+        "FROM sys.external_data_sources AS eds "
+        "LEFT JOIN sys.database_scoped_credentials AS cred ON cred.[credential_id] = eds.[credential_id]"
+        f"{where} ORDER BY eds.[name];"
+    )
+
+
+def _external_file_formats_sql(scope: _Scope) -> str | None:
+    """Tag azsqlcd:read_external_file_formats. One row per external file format:
+    (name, format_type, field_terminator, string_delimiter, date_format, use_type_default,
+    serde_method, row_terminator, encoding, data_compression)."""
+    if not ((scope.everything and scope.include_extended) or scope.external_file_formats):
+        return None
+    where = "" if scope.everything else f" WHERE {_in('eff.[name]', scope.external_file_formats)}"
+    return (
+        "/* azsqlcd:read_external_file_formats */ SELECT eff.[name], eff.[format_type], "
+        "eff.[field_terminator], eff.[string_delimiter], eff.[date_format], eff.[use_type_default], "
+        "eff.[serde_method], eff.[row_terminator], eff.[encoding], eff.[data_compression] "
+        f"FROM sys.external_file_formats AS eff{where} ORDER BY eff.[name];"
+    )
+
+
+def _external_tables_sql(scope: _Scope) -> str | None:
+    """Tag azsqlcd:read_external_tables. One row per external table:
+    (object_id, schema_name, name, data_source_name, remote_schema, remote_object, location,
+    file_format_name, reject_type, reject_value, reject_sample_value)."""
+    if not ((scope.everything and scope.include_extended) or scope.external_tables):
+        return None
+    where = "et.[is_ms_shipped] = 0" if scope.everything else _in("et.[object_id]", scope.external_tables)
+    where += _within(scope, "et.[schema_id]")
+    return (
+        "/* azsqlcd:read_external_tables */ SELECT et.[object_id], s.[name], et.[name], eds.[name], "
+        "et.[schema_name], et.[object_name], et.[location], eff.[name], et.[reject_type], "
+        "et.[reject_value], et.[reject_sample_value] "
+        "FROM sys.external_tables AS et "
+        "JOIN sys.schemas AS s ON s.[schema_id] = et.[schema_id] "
+        "JOIN sys.external_data_sources AS eds ON eds.[data_space_id] = et.[data_source_id] "
+        "LEFT JOIN sys.external_file_formats AS eff ON eff.[file_format_id] = et.[file_format_id] "
+        f"WHERE {where} ORDER BY s.[name], et.[name];"
+    )
+
+
+def _external_columns_sql(scope: _Scope) -> str | None:
+    """Tag azsqlcd:read_external_columns. One row per column of an external table:
+    (object_id, column_id, name, type_schema, type_name, type_is_user_defined, type_is_assembly,
+    max_length, precision, scale, is_nullable, collation_name)."""
+    if not ((scope.everything and scope.include_extended) or scope.external_tables):
+        return None
+    where = "et.[is_ms_shipped] = 0" if scope.everything else _in("et.[object_id]", scope.external_tables)
+    where += _within(scope, "et.[schema_id]")
+    return (
+        "/* azsqlcd:read_external_columns */ SELECT c.[object_id], c.[column_id], c.[name], "
+        "ts.[name], ty.[name], ty.[is_user_defined], ty.[is_assembly_type], c.[max_length], "
+        "c.[precision], c.[scale], c.[is_nullable], c.[collation_name] "
+        "FROM sys.columns AS c "
+        "JOIN sys.external_tables AS et ON et.[object_id] = c.[object_id] "
+        "JOIN sys.types AS ty ON ty.[user_type_id] = c.[user_type_id] "
+        "JOIN sys.schemas AS ts ON ts.[schema_id] = ty.[schema_id] "
+        f"WHERE {where} ORDER BY c.[object_id], c.[column_id];"
+    )
+
+
+def _partition_compressions_sql(object_ids: Collection[int]) -> str:
+    """Tag azsqlcd:read_partition_compressions. One row per partition for objects with mixed compression:
+    (object_id, index_id, partition_number, data_compression)."""
+    ids = ", ".join(str(int(oid)) for oid in sorted(set(object_ids)))
+    return (
+        "/* azsqlcd:read_partition_compressions */ SELECT p.[object_id], p.[index_id], "
+        "p.[partition_number], p.[data_compression] "
+        f"FROM sys.partitions AS p WHERE p.[object_id] IN ({ids}) "
+        "ORDER BY p.[object_id], p.[index_id], p.[partition_number];"
+    )
+
+
 # query name -> (the batch for a scope, the number of columns of its result set)
 _QUERIES: dict[str, tuple[Callable[[_Scope], str | None], int]] = {
     "schemas": (_schemas_sql, 3),
@@ -563,6 +711,15 @@ _QUERIES: dict[str, tuple[Callable[[_Scope], str | None], int]] = {
     "alias_types": (_alias_types_sql, 8),
     "sequences": (_sequences_sql, 14),
     "synonyms": (_synonyms_sql, 3),
+}
+
+_EXTENDED_QUERIES: dict[str, tuple[Callable[[_Scope], str | None], int]] = {
+    "partition_functions": (_partition_functions_sql, 8),
+    "partition_schemes": (_partition_schemes_sql, 4),
+    "external_data_sources": (_external_data_sources_sql, 7),
+    "external_file_formats": (_external_file_formats_sql, 10),
+    "external_tables": (_external_tables_sql, 11),
+    "external_columns": (_external_columns_sql, 12),
 }
 
 
@@ -631,11 +788,11 @@ def _type_ref(
     return TypeRef(name)  # ValueError for a name that is not a built-in type
 
 
-def _options(row: tuple[Any, ...]) -> Options:
+def _options(row: tuple[Any, ...], *, ignore_compression: bool = False) -> Options:
     """The options of an index row, as declared: only what is not the default of the engine."""
     fill_factor, padded, ignore_dup, row_locks, page_locks, sequential, no_recompute = row[13:20]
     compression, xml_compression, incremental = row[23], row[24], row[27]
-    if compression not in (None, *_COMPRESSION):
+    if not ignore_compression and compression not in (None, *_COMPRESSION):
         raise _Reject("a rowstore index with a compression that is not NONE, ROW or PAGE")
     found = {
         "FILLFACTOR": str(int(fill_factor)) if int(fill_factor) not in (0, 100) else None,
@@ -646,20 +803,22 @@ def _options(row: tuple[Any, ...]) -> Options:
         "ALLOW_ROW_LOCKS": None if flag(row_locks) else "OFF",
         "ALLOW_PAGE_LOCKS": None if flag(page_locks) else "OFF",
         "OPTIMIZE_FOR_SEQUENTIAL_KEY": "ON" if flag(sequential) else None,
-        "DATA_COMPRESSION": _COMPRESSION[compression] if compression else None,
+        "DATA_COMPRESSION": None if ignore_compression or not compression else _COMPRESSION[compression],
         "XML_COMPRESSION": "ON" if xml_compression else None,
     }
     return tuple(sorted((name, value) for name, value in found.items() if value is not None))
 
 
-def _columnstore_options(row: tuple[Any, ...]) -> Options:
+def _columnstore_options(row: tuple[Any, ...], *, ignore_compression: bool = False) -> Options:
     """The options of a columnstore index row, as declared: only what is not the engine default."""
     compression, xml_compression, delay = row[23], row[24], row[25]
-    if compression not in (None, *_COLUMNSTORE_COMPRESSION) or xml_compression:
+    if not ignore_compression and (compression not in (None, *_COLUMNSTORE_COMPRESSION) or xml_compression):
         raise _Reject("a columnstore index with a compression that is not COLUMNSTORE or COLUMNSTORE_ARCHIVE")
     found = {
         "COMPRESSION_DELAY": str(int(delay)) if delay else None,
-        "DATA_COMPRESSION": "COLUMNSTORE_ARCHIVE" if compression == 4 else None,
+        "DATA_COMPRESSION": None
+        if ignore_compression
+        else ("COLUMNSTORE_ARCHIVE" if compression == 4 else None),
     }
     return tuple(sorted((name, value) for name, value in found.items() if value is not None))
 
@@ -835,16 +994,17 @@ def _columns(parts: _Parts, column_rows: Rows, default_rows: Rows) -> tuple[Colu
     return tuple(columns)
 
 
-def _partition(row: tuple[Any, ...], members: Rows) -> Partition | None:
+def _partition(row: tuple[Any, ...], members: Rows, *, has_per_partition: bool = False) -> Partition | None:
     """The partition scheme and the partitioning column of a heap or index row; None on a filegroup.
 
-    Also refuses per-partition compression. The model never reads a partitioned object as one that
-    is not: when one catalog fact says "partitioned" and the scheme or the column is not there (a
-    principal that cannot see the scheme), the table stays outside the model.
+    Refuses per-partition compression only when no per-partition compression rows were read for the
+    object (legacy contract). The model never reads a partitioned object as one that is not: when
+    one catalog fact says "partitioned" and the scheme or the column is not there (a principal that
+    cannot see the scheme), the table stays outside the model.
     """
     name, data_space, partition_count, scheme, kinds = row[2], row[21], row[22], row[26], row[28]
     what = "the heap" if name is None else f"index {names.quote(name)}"
-    if int(kinds or 0) > 1:
+    if int(kinds or 0) > 1 and not has_per_partition:
         raise _Reject(
             f"{what}: its partitions do not all have the same compression; "
             "per-partition compression is outside the model"
@@ -862,17 +1022,39 @@ def _partition(row: tuple[Any, ...], members: Rows) -> Partition | None:
     return Partition(scheme, columns[0])
 
 
+def _decode_partition_compressions(
+    raw_rows: Rows, *, columnstore: bool, what: str
+) -> tuple[tuple[int, str], ...]:
+    table = _COLUMNSTORE_COMPRESSION if columnstore else _COMPRESSION
+    out: list[tuple[int, str]] = []
+    for _, _, part_num, comp in sorted(raw_rows, key=lambda r: int(r[2])):
+        code = int(comp or 0)
+        if code not in table:
+            raise _Reject(f"{what}: partition {part_num} has an unsupported compression code {code}")
+        out.append((int(part_num), table[code]))
+    return tuple(out)
+
+
 def _keys_and_indexes(
-    parts: _Parts, index_rows: Rows, index_column_rows: Rows
-) -> tuple[list[Constraint], list[Index], str | None, Partition | None]:
-    """(keys, indexes, DATA_COMPRESSION of the heap: ROW, PAGE or None, the place of the table)."""
+    parts: _Parts,
+    index_rows: Rows,
+    index_column_rows: Rows,
+    part_comp_rows: dict[int, Rows] | None = None,
+) -> tuple[list[Constraint], list[Index], str | None, Partition | None, tuple[tuple[int, str], ...]]:
+    """(keys, indexes, DATA_COMPRESSION of the heap: ROW, PAGE or None, the place of the table,
+    per-partition compressions of the heap)."""
     heap: str | None = None
+    heap_part_comp: tuple[tuple[int, str], ...] = ()
     columns_of: dict[Any, Rows] = defaultdict(list)
     for row in index_column_rows:
         columns_of[row[1]].append(row)
     # never part of the table: a tuning tool made it, not a release
     real = [row for row in index_rows if int(row[3]) == 0 or not (flag(row[9]) or flag(row[10]))]
-    schemes = {row[1]: _partition(row, columns_of[row[1]]) for row in real}
+    pc_map = part_comp_rows or {}
+    schemes = {
+        row[1]: _partition(row, columns_of[row[1]], has_per_partition=bool(pc_map.get(int(row[1]))))
+        for row in real
+    }
     # the heap (index_id 0) or the clustered index (index_id 1) is the table
     table_on = next((schemes[index_id] for index_id in (0, 1) if index_id in schemes), None)
     constraints: list[Constraint] = []
@@ -881,7 +1063,9 @@ def _keys_and_indexes(
         index_id, name, type_code, type_desc, unique, primary, unique_constraint, system = row[1:9]
         has_filter, filter_text = row[11:13]
         disabled, compression, xml_compression = row[20], row[23], row[24]
+        kinds = int(row[28] or 0)
         kind = int(type_code)
+        per_part_raw = pc_map.get(int(index_id), []) if kinds > 1 else []
         # the canonical state of a key or an index on a filegroup: ON [PRIMARY] is a state of its
         # own only on a partitioned table
         on: Place | None = schemes[index_id] or (ON_PRIMARY if table_on is not None else None)
@@ -891,9 +1075,15 @@ def _keys_and_indexes(
         if kind == 0:
             if xml_compression:
                 raise _Reject("a heap with XML compression")
-            if compression not in (None, *_COMPRESSION):
-                raise _Reject("a heap with a compression that is not NONE, ROW or PAGE")
-            heap = _COMPRESSION[compression] if compression else None
+            if per_part_raw:
+                heap_part_comp = _decode_partition_compressions(
+                    per_part_raw, columnstore=False, what="the heap"
+                )
+                heap = None
+            else:
+                if compression not in (None, *_COMPRESSION):
+                    raise _Reject("a heap with a compression that is not NONE, ROW or PAGE")
+                heap = _COMPRESSION[compression] if compression else None
             continue
         members = columns_of[index_id]
         if kind in _COLUMNSTORE:
@@ -905,8 +1095,16 @@ def _keys_and_indexes(
             # partitioning column that the engine added to a nonclustered one is not in its list.
             stated = [r for r in members if flag(r[5]) or not int(r[8] or 0)]
             listed = () if kind == 5 else tuple(r[6] for r in sorted(stated, key=lambda r: r[3]))
-            options = _columnstore_options(row)
+            pcs = (
+                _decode_partition_compressions(
+                    per_part_raw, columnstore=True, what=f"index {names.quote(name)}"
+                )
+                if per_part_raw
+                else ()
+            )
+            options = _columnstore_options(row, ignore_compression=bool(pcs))
             filtered = flag(has_filter)
+            pc_cap: dict[str, Any] = {"partition_compressions": [[p, c] for p, c in pcs]} if pcs else {}
             parts.put(
                 f"index {names.quote(name)}",
                 {
@@ -919,24 +1117,45 @@ def _keys_and_indexes(
                     "included": sorted(listed, key=fold),
                     "filter": filter_text if filtered else None,
                     **place,
+                    **pc_cap,
                 },
             )
             what = f"index {names.quote(name)} of {parts.key}"
             where = _expression(filter_text, what) if filtered else None
-            indexes.append(Index(name, False, kind == 5, order, listed, where, options, True, on=on))
+            indexes.append(
+                Index(
+                    name,
+                    False,
+                    kind == 5,
+                    order,
+                    listed,
+                    where,
+                    options,
+                    True,
+                    on=on,
+                    partition_compressions=pcs,
+                )
+            )
             continue
         if kind not in _ROWSTORE:
             raise _Reject(f"an index of the type {type_desc}")
         keys = [r for r in sorted(members, key=lambda r: r[2]) if int(r[2]) > 0]
         key_columns = tuple(KeyColumn(r[6], flag(r[4])) for r in keys)
         included = tuple(r[6] for r in sorted(members, key=lambda r: r[3]) if flag(r[5]))
-        options = _options(row)
+        pcs = (
+            _decode_partition_compressions(per_part_raw, columnstore=False, what=f"index {names.quote(name)}")
+            if per_part_raw
+            else ()
+        )
+        options = _options(row, ignore_compression=bool(pcs))
+        pc_cap = {"partition_compressions": [[p, c] for p, c in pcs]} if pcs else {}
         shape = {
             "clustered": kind == 1,
             "columns": [[c.name, c.descending] for c in key_columns],
             "options": dict(options),
             "is_disabled": flag(disabled),
             **place,  # written only on a partition scheme: every other capture stays as it was
+            **pc_cap,
         }
         if flag(primary) or flag(unique_constraint):
             what = "PRIMARY KEY" if flag(primary) else "UNIQUE"
@@ -946,7 +1165,7 @@ def _keys_and_indexes(
             final = parts.name(what, name, parts.is_type or flag(system), fixed)
             parts.put(f"constraint {names.quote(final)}", {"kind": what, **shape})
             cls = PrimaryKey if flag(primary) else Unique
-            constraints.append(cls(parts.model_name(final), kind == 1, key_columns, options, on))
+            constraints.append(cls(parts.model_name(final), kind == 1, key_columns, options, on, pcs))
             continue
         filtered = flag(has_filter)
         parts.put(
@@ -959,8 +1178,20 @@ def _keys_and_indexes(
             },
         )
         where = _expression(filter_text, f"index {names.quote(name)} of {parts.key}") if filtered else None
-        indexes.append(Index(name, flag(unique), kind == 1, key_columns, included, where, options, on=on))
-    return constraints, indexes, heap, table_on
+        indexes.append(
+            Index(
+                name,
+                flag(unique),
+                kind == 1,
+                key_columns,
+                included,
+                where,
+                options,
+                on=on,
+                partition_compressions=pcs,
+            )
+        )
+    return constraints, indexes, heap, table_on, heap_part_comp
 
 
 def _checks(parts: _Parts, check_rows: Rows) -> list[Constraint]:
@@ -1041,7 +1272,9 @@ def _retention(period: object, unit: object) -> tuple[int, str] | None:
     return _integer(period), name
 
 
-def _tabular(head: tuple[Any, ...], child: dict[str, Rows]) -> _Built:
+def _tabular(
+    head: tuple[Any, ...], child: dict[str, Rows], part_comp_rows: dict[int, Rows] | None = None
+) -> _Built:
     """The model object and the capture of one table or table type. ValueError: outside the model."""
     kind, schema, name, temporal_type, ledger, memory, node, edge, external, fulltext = head[1:11]
     history_schema, history_table, retention_period, retention_unit, period_start, period_end = head[11:17]
@@ -1086,7 +1319,9 @@ def _tabular(head: tuple[Any, ...], child: dict[str, Rows]) -> _Built:
         versioned,
     )
     columns = _columns(parts, child["columns"], child["defaults"])
-    constraints, indexes, heap, table_on = _keys_and_indexes(parts, child["indexes"], child["index_columns"])
+    constraints, indexes, heap, table_on, heap_part_comp = _keys_and_indexes(
+        parts, child["indexes"], child["index_columns"], part_comp_rows
+    )
     if is_type and table_on is not None:
         raise _Reject("a table type on a partition scheme")
     if not is_type:
@@ -1096,6 +1331,8 @@ def _tabular(head: tuple[Any, ...], child: dict[str, Rows]) -> _Built:
         parts.capture["partition"] = (
             None if table_on is None else {"scheme": table_on.scheme, "column": table_on.column}
         )
+        if heap_part_comp:
+            parts.capture["partition_compressions"] = [[p, c] for p, c in heap_part_comp]
     constraints += _checks(parts, child["checks"])
     constraints += _foreign_keys(parts, child["foreign_keys"])
     if is_type:
@@ -1111,7 +1348,9 @@ def _tabular(head: tuple[Any, ...], child: dict[str, Rows]) -> _Built:
             "history_table": history_table,
             "retention": None if retention is None else list(retention),
         }
-    table = Table(schema, name, columns, tuple(constraints), tuple(indexes), temporal, heap, table_on)
+    table = Table(
+        schema, name, columns, tuple(constraints), tuple(indexes), temporal, heap, table_on, heap_part_comp
+    )
     return table, parts.capture, parts.system_named
 
 
@@ -1195,6 +1434,200 @@ def _synonym(row: tuple[Any, ...]) -> _Built:
     return Synonym(schema, name, parts[0], parts[1]), {"kind": "SYNONYM", "base_object_name": base}, []
 
 
+_NUMERIC_BOUNDARY_TYPES = frozenset(
+    {
+        "tinyint",
+        "smallint",
+        "int",
+        "bigint",
+        "decimal",
+        "numeric",
+        "smallmoney",
+        "money",
+        "float",
+        "real",
+        "bit",
+    }
+)
+
+
+def _boundary_expression(input_type: TypeRef, raw: object) -> Expression:
+    text = str(raw)
+    low = input_type.name.lower()
+    if low in _NUMERIC_BOUNDARY_TYPES:
+        return Expression.from_sql(text)
+    if low in ("nchar", "nvarchar"):
+        return Expression.from_sql(names.sql_literal(text))
+    escaped = text.replace("'", "''")
+    return Expression.from_sql(f"'{escaped}'")
+
+
+def _partition_function(group: Rows) -> _Built:
+    first = group[0]
+    name, type_name, max_length, precision, scale, right = first[:6]
+    input_type = _type_ref("sys", type_name, 0, 0, int(max_length), int(precision), int(scale))
+    side = "RIGHT" if flag(right) else "LEFT"
+    ordered = sorted((r for r in group if r[6] is not None), key=lambda r: int(r[6]))
+    boundaries = tuple(_boundary_expression(input_type, r[7]) for r in ordered)
+    obj = PartitionFunction(name, input_type, side, boundaries)
+    capture = {
+        "kind": "PARTITION_FUNCTION",
+        "type": type_name,
+        "max_length": int(max_length),
+        "precision": int(precision),
+        "scale": int(scale),
+        "range_side": side,
+        "boundaries": [str(r[7]) for r in ordered],
+    }
+    return obj, capture, []
+
+
+def _partition_scheme(group: Rows) -> _Built:
+    ordered = sorted(group, key=lambda r: int(r[2]))
+    name, fn_name = ordered[0][0], ordered[0][1]
+    fgs = tuple(str(r[3]) for r in ordered)
+    if len({fold(fg) for fg in fgs}) == 1:
+        obj = PartitionScheme(name, fn_name, all_to=fgs[0])
+    else:
+        obj = PartitionScheme(name, fn_name, filegroups=fgs)
+    capture = {
+        "kind": "PARTITION_SCHEME",
+        "function": fn_name,
+        "filegroups": list(fgs),
+    }
+    return obj, capture, []
+
+
+def _external_data_source(row: tuple[Any, ...]) -> _Built:
+    name, type_desc, location, db_name, cred, shard_map, pushdown = row
+    if not location:
+        raise _Reject("an external data source with no LOCATION")
+    source_type = str(type_desc).strip().upper() if type_desc else None
+    pd = str(pushdown).strip().upper() if pushdown else None
+    if pd not in (None, "ON", "OFF"):
+        pd = None
+    obj = ExternalDataSource(
+        name=name,
+        location=str(location),
+        source_type=source_type or None,
+        database_name=str(db_name) if db_name else None,
+        credential=str(cred) if cred else None,
+        shard_map_name=str(shard_map) if shard_map else None,
+        pushdown=pd,
+    )
+    capture = {
+        "kind": "EXTERNAL_DATA_SOURCE",
+        "source_type": obj.source_type,
+        "location": obj.location,
+        "database_name": obj.database_name,
+        "credential": obj.credential,
+        "shard_map_name": obj.shard_map_name,
+        "pushdown": obj.pushdown,
+    }
+    return obj, capture, []
+
+
+def _external_file_format(row: tuple[Any, ...]) -> _Built:
+    (
+        name,
+        format_type,
+        field_term,
+        str_delim,
+        date_fmt,
+        use_type_default,
+        serde,
+        row_term,
+        encoding,
+        compression,
+    ) = row
+    fmt = str(format_type).strip().upper()
+    opts: dict[str, str] = {}
+    if field_term is not None:
+        opts["FORMAT_OPTIONS.FIELD_TERMINATOR"] = f"str:{field_term}"
+    if str_delim is not None:
+        opts["FORMAT_OPTIONS.STRING_DELIMITER"] = f"str:{str_delim}"
+    if date_fmt is not None:
+        opts["FORMAT_OPTIONS.DATE_FORMAT"] = f"str:{date_fmt}"
+    if use_type_default is not None:
+        opts["FORMAT_OPTIONS.USE_TYPE_DEFAULT"] = f"kw:{'TRUE' if flag(use_type_default) else 'FALSE'}"
+    if row_term is not None:
+        opts["FORMAT_OPTIONS.ROW_TERMINATOR"] = f"str:{row_term}"
+    if encoding is not None:
+        opts["FORMAT_OPTIONS.ENCODING"] = f"str:{encoding}"
+    if serde is not None:
+        opts["SERDE_METHOD"] = f"str:{serde}"
+    if compression is not None:
+        opts["DATA_COMPRESSION"] = f"str:{compression}"
+    options = tuple(sorted(opts.items()))
+    obj = ExternalFileFormat(name=name, format_type=fmt, options=options)
+    capture = {
+        "kind": "EXTERNAL_FILE_FORMAT",
+        "format_type": fmt,
+        "options": dict(options),
+    }
+    return obj, capture, []
+
+
+def _external_table(head: tuple[Any, ...], col_rows: Rows) -> _Built:
+    (
+        _,
+        schema,
+        name,
+        data_source,
+        remote_schema,
+        remote_object,
+        location,
+        file_format,
+        reject_type,
+        reject_value,
+        reject_sample,
+    ) = head
+    columns: list[Column] = []
+    capture: dict[str, Any] = {
+        "kind": "EXTERNAL_TABLE",
+        "data_source": str(data_source),
+        "schema_name": str(remote_schema) if remote_schema is not None else None,
+        "object_name": str(remote_object) if remote_object is not None else None,
+        "location": str(location) if location is not None else None,
+        "file_format": str(file_format) if file_format is not None else None,
+    }
+    for row in sorted(col_rows, key=lambda r: int(r[1])):
+        _, _, cname, tschema, tname, udt, asm, max_len, prec, scale, nullable, collation = row
+        type_ = _type_ref(tschema, tname, udt, asm, int(max_len), int(prec), int(scale))
+        columns.append(Column(cname, type_, flag(nullable), collation=collation))
+        capture[f"column {names.quote(cname)}"] = {
+            "type": tname,
+            "type_schema": tschema if flag(udt) else None,
+            "max_length": int(max_len),
+            "precision": int(prec),
+            "scale": int(scale),
+            "is_nullable": flag(nullable),
+            "collation": collation,
+        }
+    capture["columns"] = sorted((c.name for c in columns), key=fold)
+    reject_opts: dict[str, str] = {}
+    if reject_type is not None:
+        reject_opts["REJECT_TYPE"] = str(reject_type).strip().upper()
+    if reject_value is not None:
+        reject_opts["REJECT_VALUE"] = str(reject_value)
+    if reject_sample is not None:
+        reject_opts["REJECT_SAMPLE_VALUE"] = str(reject_sample)
+    if reject_opts:
+        capture["reject_options"] = dict(sorted(reject_opts.items()))
+    obj = ExternalTable(
+        schema=schema,
+        name=name,
+        columns=tuple(columns),
+        data_source=str(data_source),
+        schema_name=str(remote_schema) if remote_schema is not None else None,
+        object_name=str(remote_object) if remote_object is not None else None,
+        location=str(location) if location is not None else None,
+        file_format=str(file_format) if file_format is not None else None,
+        reject_options=tuple(sorted(reject_opts.items())),
+    )
+    return obj, capture, []
+
+
 # ------------------------------------------------------------------ read_model
 def _clashes(
     objects: Iterable[ModelObject], system_named: Iterable[SystemNamed], taken: Collection[tuple[str, str]]
@@ -1207,7 +1640,7 @@ def _clashes(
     """
     owners: Counter[tuple[str, str]] = Counter()
     for obj in objects:
-        if isinstance(obj, Schema | AliasType | TableType):
+        if isinstance(obj, DatabaseObject | AliasType | TableType):
             continue
         owners[fold(obj.schema), fold(obj.name)] += 1
         if isinstance(obj, Table):
@@ -1264,14 +1697,17 @@ def read_model(
     *,
     taken: Collection[tuple[str, str]] = (),
     scope: Scope | None = None,
+    include_extended: bool = False,
 ) -> CatalogRead:
     """The table-class objects of the catalog as a model, with their captures.
 
     keys None: every schema, table, type, sequence and synonym that Microsoft did not ship,
-    outside schema azsqlcd. A schema is in the model when it holds an object of the model or a
-    module, and is not a built-in schema. keys given: the objects of these keys that exist; an
-    asked schema is in the model when it exists and is not built in. The objects come back under
-    the key that the catalog names give; match an asked key with model.fold.
+    outside schema azsqlcd (and when include_extended is True: partition functions, partition
+    schemes, external data sources, external file formats and external tables). A schema is in the
+    model when it holds an object of the model or a module, and is not a built-in schema. keys
+    given: the objects of these keys that exist; an asked schema is in the model when it exists and
+    is not built in. The objects come back under the key that the catalog names give; match an asked
+    key with model.fold.
 
     A history table of a system-versioned table is in `history_tables` with the key of its current
     table and nowhere else: the engine owns it. The schema of the history table of a table of the
@@ -1285,18 +1721,31 @@ def read_model(
 
     scope, with keys None: the [scope] of the read. Only its schemas are read; an object that it
     does not manage (config.out_of_scope) is in no list of the result, and still holds its name in
-    its schema. An external table of its schemas is skipped by its type: in `external_tables`, with
-    no column read. A history table is listed only for a current table in the scope.
+    its schema. An external table of its schemas is skipped by its type when not read via
+    read_external_tables: in `external_tables`, with no column read. A history table is listed only
+    for a current table in the scope.
     """
     found: dict[str, Rows] = defaultdict(list)
-    for part in _scopes(keys, scope if keys is None else None):
-        for name, (build, width) in _QUERIES.items():
+    for part in _scopes(keys, scope if keys is None else None, include_extended=include_extended):
+        for name, (build, width) in (*_QUERIES.items(), *_EXTENDED_QUERIES.items()):
             batch = build(part)
             fetched = [] if batch is None else rows(session, batch)
             if any(len(row) != width for row in fetched):
                 # a row of another shape would be read as an object outside the model; it is a defect
                 raise RuntimeError(f"the catalog query {name} gave a row that has not {width} columns")
             found[name] += fetched
+
+    mixed_oids = sorted({int(r[0]) for r in found["indexes"] if int(r[28] or 0) > 1})
+    part_comp_by_obj: dict[Any, dict[int, Rows]] = defaultdict(lambda: defaultdict(list))
+    if mixed_oids:
+        for chunk in itertools.batched(mixed_oids, KEY_CHUNK):
+            pc_rows = rows(session, _partition_compressions_sql(chunk))
+            if any(len(row) != 4 for row in pc_rows):
+                raise RuntimeError(
+                    "the catalog query partition_compressions gave a row that has not 4 columns"
+                )
+            for row in pc_rows:
+                part_comp_by_obj[row[0]][int(row[1])].append(row)
 
     objects: dict[str, ModelObject] = {}
     captures: dict[str, dict[str, Any]] = {}
@@ -1328,6 +1777,19 @@ def read_model(
         system_named.extend(renames)
         return True
 
+    def add_db_object(kind: str, name: str, build: Callable[[], _Built]) -> bool:
+        key = names.object_key(kind, None, name)
+        try:
+            obj, capture, renames = build()
+        except ValueError as error:
+            unsupported.append(Unsupported(key, UNSUPPORTED, str(error)))
+            return False
+        objects[key], captures[key] = obj, capture
+        system_named.extend(renames)
+        return True
+
+    ext_tables_present = {(fold(r[1]), fold(r[2])) for r in found["external_tables"]}
+
     children: dict[str, dict[Any, Rows]] = {}
     for name in ("columns", "defaults", "checks", "indexes", "index_columns", "foreign_keys"):
         by_parent: dict[Any, Rows] = defaultdict(list)
@@ -1344,13 +1806,21 @@ def read_model(
                     history.append((names.object_key("TABLE", head[2], head[3]), current))
                 outside.add((fold(head[2]), fold(head[3])))  # its name is not free in its schema
             continue
+        if head[1] == "TABLE" and flag(head[9]) and (fold(head[2]), fold(head[3])) in ext_tables_present:
+            continue  # modelled via read_external_tables below
         if managed is not None and head[1] == "TABLE" and flag(head[9]):
             key = names.object_key("TABLE", head[2], head[3])
             if fold(head[2]) != fold(SCHEMA) and managed.has_schema(head[2]):
                 external.append(key)
             outside.add((fold(head[2]), fold(head[3])))
             continue
-        if not add(head[1], head[2], head[3], lambda head=head, child=child: _tabular(head, child)):
+        pc = part_comp_by_obj.get(head[0])
+        if not add(
+            head[1],
+            head[2],
+            head[3],
+            lambda head=head, child=child, pc=pc: _tabular(head, child, pc),
+        ):
             # outside the model, and its constraints still hold their names in the schema
             used = [row[2] for row in child["defaults"]] + [row[1] for row in child["checks"]]
             used += [row[1] for row in child["foreign_keys"]]
@@ -1364,6 +1834,34 @@ def read_model(
     for row in found["synonyms"]:
         add("SYNONYM", row[0], row[1], lambda row=row: _synonym(row))
 
+    pf_groups: dict[str, Rows] = defaultdict(list)
+    for row in found["partition_functions"]:
+        pf_groups[row[0]].append(row)
+    for pf_name, group in pf_groups.items():
+        add_db_object("PARTITION_FUNCTION", pf_name, lambda group=group: _partition_function(group))
+
+    ps_groups: dict[str, Rows] = defaultdict(list)
+    for row in found["partition_schemes"]:
+        ps_groups[row[0]].append(row)
+    for ps_name, group in ps_groups.items():
+        add_db_object("PARTITION_SCHEME", ps_name, lambda group=group: _partition_scheme(group))
+
+    for row in found["external_data_sources"]:
+        add_db_object("EXTERNAL_DATA_SOURCE", row[0], lambda row=row: _external_data_source(row))
+    for row in found["external_file_formats"]:
+        add_db_object("EXTERNAL_FILE_FORMAT", row[0], lambda row=row: _external_file_format(row))
+
+    ext_cols: dict[Any, Rows] = defaultdict(list)
+    for row in found["external_columns"]:
+        ext_cols[row[0]].append(row)
+    for head in found["external_tables"]:
+        add(
+            "EXTERNAL_TABLE",
+            head[1],
+            head[2],
+            lambda head=head, cols=ext_cols[head[0]]: _external_table(head, cols),
+        )
+
     clashes = _clashes(objects.values(), system_named, outside)
     for key in [key for key in objects if fold(key) in clashes]:
         clash = names.quote(clashes[fold(key)])
@@ -1372,7 +1870,7 @@ def read_model(
         del objects[key], captures[key]
     system_named = [item for item in system_named if fold(item.table_key) not in clashes]
 
-    used = {fold(obj.schema) for obj in objects.values() if not isinstance(obj, Schema)}
+    used = {fold(obj.schema) for obj in objects.values() if not isinstance(obj, DatabaseObject)}
     # CREATE TABLE of a temporal table needs the schema of its history table
     used |= {
         fold(obj.temporal.history_schema)
@@ -1447,6 +1945,22 @@ def project_options(live_object: ModelObject, declared_object: ModelObject) -> M
     """
     if isinstance(live_object, Schema) and isinstance(declared_object, Schema):
         return replace(live_object, owner=declared_object.owner and (live_object.owner or "dbo"))
+    if isinstance(live_object, PartitionScheme) and isinstance(declared_object, PartitionScheme):
+        if live_object.all_to is not None and declared_object.filegroups:
+            if all(fold(fg) == fold(live_object.all_to) for fg in declared_object.filegroups):
+                return replace(live_object, all_to=None, filegroups=declared_object.filegroups)
+        elif live_object.filegroups and declared_object.all_to is not None:
+            if all(fold(fg) == fold(declared_object.all_to) for fg in live_object.filegroups):
+                return replace(live_object, all_to=declared_object.all_to, filegroups=())
+        return live_object
+    if isinstance(live_object, ExternalDataSource) and isinstance(declared_object, ExternalDataSource):
+        pushdown = live_object.pushdown
+        if declared_object.pushdown is None and pushdown == "ON":
+            pushdown = None
+        source_type = live_object.source_type
+        if declared_object.source_type is None and source_type is not None:
+            source_type = None
+        return replace(live_object, source_type=source_type, pushdown=pushdown)
     if not isinstance(live_object, Table | TableType) or not isinstance(declared_object, Table | TableType):
         return live_object
 

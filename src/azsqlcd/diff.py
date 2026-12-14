@@ -70,11 +70,18 @@ from azsqlcd.model import (
     AliasType,
     AlterColumn,
     AlterColumnProperty,
+    AlterExternalDataSource,
+    AlterPartitionSchemeNextUsed,
     AlterSequence,
     Check,
     Column,
     Constraint,
+    CreateExternalDataSource,
+    CreateExternalFileFormat,
+    CreateExternalTable,
     CreateIndex,
+    CreatePartitionFunction,
+    CreatePartitionScheme,
     CreateSchema,
     CreateSequence,
     CreateSynonym,
@@ -83,24 +90,37 @@ from azsqlcd.model import (
     DefaultConstraint,
     DropColumn,
     DropConstraint,
+    DropExternalDataSource,
+    DropExternalFileFormat,
+    DropExternalTable,
     DropIndex,
+    DropPartitionFunction,
+    DropPartitionScheme,
     DropSchema,
     DropSequence,
     DropSynonym,
     DropTable,
     DropType,
+    ExternalDataSource,
+    ExternalFileFormat,
+    ExternalTable,
     ForeignKey,
     Index,
     MaskColumn,
+    MergePartitionFunction,
     Model,
     ModelObject,
     Operation,
+    PartitionFunction,
+    PartitionScheme,
     PrimaryKey,
     RebuildTable,
     Rename,
     Schema,
     Sequence,
     SetSystemVersioning,
+    SplitPartitionFunction,
+    SwitchPartition,
     Synonym,
     Table,
     TableType,
@@ -122,8 +142,15 @@ _STEPS = (
     "drop index",
     "drop key",
     "drop column",
+    "drop external table",
     "drop table",
     "create schema",
+    "create partition function",
+    "create partition scheme",
+    "alter partition function",
+    "create external data source",
+    "alter external data source",
+    "create external file format",
     "create alias type",
     "create table type",
     "create sequence",
@@ -138,11 +165,16 @@ _STEPS = (
     "create index",
     "add check or default",
     "add foreign key",
+    "create external table",
     "drop synonym",
     "create synonym",
     "drop sequence",
     "drop table type",
     "drop alias type",
+    "drop partition scheme",
+    "drop partition function",
+    "drop external file format",
+    "drop external data source",
     "drop schema",
 )
 
@@ -178,6 +210,22 @@ REFUSALS: Mapping[str, str] = {
     "SCHEMA_OWNER_CHANGE": (
         "No migration statement changes the owner of a schema. Keep the owner of the base revision in the "
         "file; a database administrator changes the owner."
+    ),
+    "PARTITION_FUNCTION_CHANGE": (
+        "Hand-write the migration: the input type or range side of a partition function cannot be altered "
+        "in place; create a new function and scheme, move tables, then drop the old ones."
+    ),
+    "PARTITION_SCHEME_CHANGE": (
+        "Hand-write the migration: a partition scheme cannot change its function or filegroup map in place; "
+        "create a new scheme or use ALTER PARTITION SCHEME ... NEXT USED."
+    ),
+    "EXTERNAL_SOURCE_CHANGE": (
+        "Hand-write the migration: the TYPE of an external data source cannot be altered in place; drop "
+        "referencing external tables, drop and recreate the data source, then recreate the external tables."
+    ),
+    "EXTERNAL_FORMAT_CHANGE": (
+        "Hand-write the migration: an external file format cannot be altered in place; drop referencing "
+        "external tables, drop and recreate the file format, then recreate the external tables."
     ),
     "ORDER_BLOCKED": (
         "The statements in the fixed order do not apply to the base revision; the message names the one "
@@ -460,6 +508,16 @@ def _drop(obj: ModelObject, gone: Collection[str], changes: Mapping[str, _TableC
     match obj:
         case Schema():
             out.steps["drop schema"].append(DropSchema(obj.name))
+        case PartitionFunction():
+            out.steps["drop partition function"].append(DropPartitionFunction(obj.name))
+        case PartitionScheme():
+            out.steps["drop partition scheme"].append(DropPartitionScheme(obj.name))
+        case ExternalDataSource():
+            out.steps["drop external data source"].append(DropExternalDataSource(obj.name))
+        case ExternalFileFormat():
+            out.steps["drop external file format"].append(DropExternalFileFormat(obj.name))
+        case ExternalTable():
+            out.steps["drop external table"].append(DropExternalTable(obj.schema, obj.name))
         case AliasType():
             out.steps["drop alias type"].append(DropType(obj.schema, obj.name))
         case TableType():
@@ -489,6 +547,16 @@ def _create(obj: ModelObject, out: _Out) -> None:
     match obj:
         case Schema():
             out.steps["create schema"].append(CreateSchema(obj))
+        case PartitionFunction():
+            out.steps["create partition function"].append(CreatePartitionFunction(obj))
+        case PartitionScheme():
+            out.steps["create partition scheme"].append(CreatePartitionScheme(obj))
+        case ExternalDataSource():
+            out.steps["create external data source"].append(CreateExternalDataSource(obj))
+        case ExternalFileFormat():
+            out.steps["create external file format"].append(CreateExternalFileFormat(obj))
+        case ExternalTable():
+            out.steps["create external table"].append(CreateExternalTable(obj))
         case AliasType():
             out.steps["create alias type"].append(CreateType(obj))
         case TableType():
@@ -540,6 +608,32 @@ def _change(old: ModelObject, new: ModelObject, out: _Out) -> None:
             out.steps["create synonym"].append(CreateSynonym(new))
         case Schema():
             out.refuse("SCHEMA_OWNER_CHANGE", new.key, "the owner of the schema differs")
+        case PartitionFunction():
+            assert isinstance(old, PartitionFunction)
+            if old.input_type != new.input_type or old.range_side != new.range_side:
+                out.refuse("PARTITION_FUNCTION_CHANGE", new.key, "the type or range side differs")
+                return
+            for boundary in old.boundaries:
+                if boundary not in new.boundaries:
+                    out.steps["alter partition function"].append(MergePartitionFunction(new.name, boundary))
+            for boundary in new.boundaries:
+                if boundary not in old.boundaries:
+                    out.steps["alter partition function"].append(SplitPartitionFunction(new.name, boundary))
+        case PartitionScheme():
+            out.refuse("PARTITION_SCHEME_CHANGE", new.key, "the partition scheme definition differs")
+        case ExternalDataSource():
+            assert isinstance(old, ExternalDataSource)
+            if old.source_type != new.source_type:
+                out.refuse("EXTERNAL_SOURCE_CHANGE", new.key, "the TYPE of the external data source differs")
+                return
+            out.steps["alter external data source"].append(
+                AlterExternalDataSource(replace(new, source_type=None))
+            )
+        case ExternalFileFormat():
+            out.refuse("EXTERNAL_FORMAT_CHANGE", new.key, "the external file format definition differs")
+        case ExternalTable():
+            out.steps["drop external table"].append(DropExternalTable(new.schema, new.name))
+            out.steps["create external table"].append(CreateExternalTable(new))
         case AliasType() | TableType():
             out.refuse("USER_TYPE_CHANGE", new.key, "the definition of the type differs")
         case Table():
@@ -550,7 +644,11 @@ def _change(old: ModelObject, new: ModelObject, out: _Out) -> None:
 
 # ------------------------------------------------------------------ tables
 def _without_compression[T: PrimaryKey | Unique | Index](item: T) -> T:
-    return replace(item, options=tuple(o for o in item.options if o[0] != "DATA_COMPRESSION"))
+    return replace(
+        item,
+        options=tuple(o for o in item.options if o[0] != "DATA_COMPRESSION"),
+        partition_compressions=(),
+    )
 
 
 def _rebuilt(base: Table, head: Table) -> PrimaryKey | Unique | Index | None:
@@ -663,7 +761,21 @@ def _heap_before(change: _TableChange) -> str | None:
     return stated if stated in TABLE_COMPRESSIONS and not columnstore else None
 
 
-def _heap_compression(change: _TableChange, out: _Out) -> RebuildTable | None:
+def _partition_rebuilds(
+    schema: str,
+    table: str,
+    old_parts: tuple[tuple[int, str], ...],
+    new_parts: tuple[tuple[int, str], ...],
+) -> list[RebuildTable]:
+    old_map = dict(old_parts)
+    return [
+        RebuildTable(schema, table, comp, partition_number=part_num)
+        for part_num, comp in sorted(new_parts)
+        if old_map.get(part_num) != comp
+    ]
+
+
+def _heap_compression(change: _TableChange, out: _Out) -> list[RebuildTable]:
     """What the DATA_COMPRESSION of the table asks for: ALTER TABLE ... REBUILD when the table is a
     heap at the head revision and the heap after the drops has another compression, or when only
     the compression of its clustered key or index changes (_rebuilt); a refusal when a new
@@ -672,16 +784,26 @@ def _heap_compression(change: _TableChange, out: _Out) -> RebuildTable | None:
     # PARTITION = ALL: the form of the statement for a partitioned table
     every = head.on is not None
     if change.rebuilt is not None:
+        old_clustered = change.base.clustered_item()
+        if change.rebuilt.partition_compressions:
+            old_parts = old_clustered.partition_compressions if old_clustered is not None else ()
+            return _partition_rebuilds(
+                head.schema, head.name, old_parts, change.rebuilt.partition_compressions
+            )
         columnstore = isinstance(change.rebuilt, Index) and change.rebuilt.columnstore
         implied = "COLUMNSTORE" if columnstore else "NONE"
         compression = dict(change.rebuilt.options).get("DATA_COMPRESSION", implied)
-        return RebuildTable(head.schema, head.name, compression, all_partitions=every)
+        return [RebuildTable(head.schema, head.name, compression, all_partitions=every)]
     clustered = head.clustered_item()
     if clustered is None:
+        if head.partition_compressions:
+            return _partition_rebuilds(
+                head.schema, head.name, change.base.partition_compressions, head.partition_compressions
+            )
         before = _heap_before(change)
-        if before == head.compression:
-            return None
-        return RebuildTable(head.schema, head.name, head.compression or "NONE", all_partitions=every)
+        if before == head.compression and not change.base.partition_compressions:
+            return []
+        return [RebuildTable(head.schema, head.name, head.compression or "NONE", all_partitions=every)]
     new = any(clustered is item for item in (*change.added, *change.added_indexes))
     columnstore = isinstance(clustered, Index) and clustered.columnstore
     if new and not columnstore and "DATA_COMPRESSION" not in dict(clustered.options):
@@ -693,7 +815,7 @@ def _heap_compression(change: _TableChange, out: _Out) -> RebuildTable | None:
                 f"the clustered key or index {names.quote(clustered.name or '')} states no DATA_COMPRESSION; "
                 f"it is created on a heap with DATA_COMPRESSION = {before}",
             )
-    return None
+    return []
 
 
 def _alter_column(table: Table, old: Column, new: Column, middle: Model, out: _Out) -> AlterColumn | None:
@@ -864,9 +986,7 @@ def _alter_table(change: _TableChange, middle: Model, out: _Out) -> None:
             if new.masked is not None and (alter is not None or old.masked != new.masked):
                 steps["alter column"].append(MaskColumn(schema, table, new.name, new.masked))
             _column_properties(head, old, new, middle, out)
-    rebuild = _heap_compression(change, out)
-    if rebuild is not None:
-        steps["rebuild table"].append(rebuild)
+    steps["rebuild table"] += _heap_compression(change, out)
 
     keys = [c for c in change.added if isinstance(c, PrimaryKey | Unique)]
     steps["add key"] += [AddConstraint(schema, table, c) for c in _clustered_first(keys)]
@@ -1007,8 +1127,24 @@ def classify(op: Operation, base: Model, *, created: Collection[str] = ()) -> li
         return isinstance(base.get(key), Table) and fold(key) not in {fold(k) for k in created}
 
     match op:
-        case DropTable():
+        case DropTable() | DropExternalTable():
             return ["DROP_TABLE"]
+        case SplitPartitionFunction() | MergePartitionFunction() | SwitchPartition():
+            return ["LONG_LOCK"]
+        case (
+            CreatePartitionFunction()
+            | DropPartitionFunction()
+            | CreatePartitionScheme()
+            | DropPartitionScheme()
+            | AlterPartitionSchemeNextUsed()
+            | CreateExternalDataSource()
+            | AlterExternalDataSource()
+            | DropExternalDataSource()
+            | CreateExternalFileFormat()
+            | DropExternalFileFormat()
+            | CreateExternalTable()
+        ):
+            return []
         case DropColumn():
             return ["DROP_COLUMN"]
         case DropSequence():
@@ -1173,6 +1309,31 @@ def touched_objects(ops: Iterable[Operation], model: Model | None = None) -> lis
                 keys = [op.schema.key]
             case DropSchema():
                 keys = [names.object_key("SCHEMA", None, op.name)]
+            case CreatePartitionFunction():
+                keys = [op.function.key]
+            case DropPartitionFunction() | SplitPartitionFunction() | MergePartitionFunction():
+                keys = [names.object_key("PARTITION_FUNCTION", None, op.name)]
+            case CreatePartitionScheme():
+                keys = [op.scheme.key]
+            case DropPartitionScheme() | AlterPartitionSchemeNextUsed():
+                keys = [names.object_key("PARTITION_SCHEME", None, op.name)]
+            case SwitchPartition():
+                keys = [
+                    _table_key(op.source_schema, op.source_table),
+                    _table_key(op.target_schema, op.target_table),
+                ]
+            case CreateExternalDataSource() | AlterExternalDataSource():
+                keys = [op.source.key]
+            case DropExternalDataSource():
+                keys = [names.object_key("EXTERNAL_DATA_SOURCE", None, op.name)]
+            case CreateExternalFileFormat():
+                keys = [op.file_format.key]
+            case DropExternalFileFormat():
+                keys = [names.object_key("EXTERNAL_FILE_FORMAT", None, op.name)]
+            case CreateExternalTable():
+                keys = [op.table.key]
+            case DropExternalTable():
+                keys = [names.object_key("EXTERNAL_TABLE", op.schema, op.name)]
             case CreateType():
                 keys = [op.type.key]
             case DropType():

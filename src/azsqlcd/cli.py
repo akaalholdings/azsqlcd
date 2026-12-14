@@ -293,8 +293,8 @@ def _release(call: _Call) -> tuple[release.Bundle, Config]:
     return bundle, for_env(_config_of(bundle.files, "the release"), call.args.env)
 
 
-def _hooks(bundle: release.Bundle, config: Config) -> tables.Hooks | None:
-    return tables.Hooks(bundle, config) if config.project.table_model else None
+def _hooks(bundle: release.Bundle, config: Config, env: str | None = None) -> tables.Hooks | None:
+    return tables.Hooks(bundle, config, env=env) if config.project.table_model else None
 
 
 def _repo_url() -> str | None:
@@ -802,7 +802,7 @@ def _cmd_plan(call: _Call) -> None:
             repo_url=_repo_url(),
             open_second_session=sessions,
             token_minutes_left=None if token is None else int((token.expires_on - time.time()) // 60),
-            table_hooks=_hooks(bundle, config),
+            table_hooks=_hooks(bundle, config, args.env),
         )
     if out is not None:
         _write(out / "plan.json", _signed(computed, call.auth).to_json())
@@ -916,7 +916,7 @@ def _cmd_deploy(call: _Call) -> None:
             tool_version=__version__,
             tool_digest=release.tool_digest(),
             repo_url=_repo_url(),
-            table_hooks=_hooks(bundle, config),
+            table_hooks=_hooks(bundle, config, args.env),
         ),
         plan_file=args.inline_plan,
     )
@@ -928,7 +928,7 @@ def _cmd_drift(call: _Call) -> None:
     out = _out_dir(call)
     bundle, config = _release(call)
     _, target = resolve_target(config, args.env, args.target)
-    hooks = _hooks(bundle, config)
+    hooks = _hooks(bundle, config, args.env)
     withdrawn_note: str | None = None
     with _read_session(call, config) as db:
         if args.export is not None and out is not None:
@@ -1119,7 +1119,7 @@ def _cmd_baseline(call: _Call) -> None:
         "confirm_database": args.confirm_database,
         "tool_version": __version__,
         "tool_digest": release.tool_digest(),
-        "table_hooks": _hooks(bundle, config),
+        "table_hooks": _hooks(bundle, config, args.env),
         "schema": args.schema,
     }
     done: list[onboard.BaselineResult] = []
@@ -1213,7 +1213,7 @@ def _cmd_resolve(call: _Call) -> None:
         "tool_digest": release.tool_digest(),
     }
     where = (bundle, config, args.env, args.target)
-    hooks = _hooks(bundle, config)
+    hooks = _hooks(bundle, config, args.env)
     bodies: dict[str, Callable[[], runner.Report]] = {
         "mark_applied": lambda: runner.mark_applied(
             *where, subject, table_hooks=hooks, force_no_readback=args.force_no_readback, **common

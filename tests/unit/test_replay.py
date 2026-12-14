@@ -18,6 +18,11 @@ from azsqlcd.model import (
     AddColumn,
     AlterColumn,
     Column,
+    CreateExternalDataSource,
+    CreateExternalFileFormat,
+    CreateExternalTable,
+    CreatePartitionFunction,
+    CreatePartitionScheme,
     CreateSchema,
     CreateSequence,
     CreateSynonym,
@@ -47,6 +52,14 @@ def model_of(*statements: str) -> Model:
             case CreateTable(table=obj) | CreateSchema(schema=obj) | CreateType(type=obj):
                 objects.append(obj)
             case CreateSequence(sequence=obj) | CreateSynonym(synonym=obj):
+                objects.append(obj)
+            case (
+                CreatePartitionFunction(function=obj)
+                | CreatePartitionScheme(scheme=obj)
+                | CreateExternalDataSource(source=obj)
+                | CreateExternalFileFormat(file_format=obj)
+                | CreateExternalTable(table=obj)
+            ):
                 objects.append(obj)
             case other:
                 raise AssertionError(f"not a CREATE of an object: {other!r}")
@@ -152,6 +165,19 @@ WORLD = model_of(
     MASKED,
     WIDE,
     CCI,
+    "CREATE PARTITION FUNCTION [PF_Main] (date) AS RANGE RIGHT FOR VALUES ('2025-01-01', '2026-01-01')",
+    "CREATE PARTITION FUNCTION [PF_Idle] (int) AS RANGE LEFT FOR VALUES (10)",
+    "CREATE PARTITION FUNCTION [PF_Orphan] (int) AS RANGE LEFT FOR VALUES (10)",
+    "CREATE PARTITION SCHEME [PS_Main] AS PARTITION [PF_Main] ALL TO ([PRIMARY])",
+    "CREATE PARTITION SCHEME [PS_Idle] AS PARTITION [PF_Idle] ALL TO ([PRIMARY])",
+    "CREATE EXTERNAL DATA SOURCE [EDS_Main] WITH (TYPE = BLOB_STORAGE, LOCATION = N'https://main.blob.core.windows.net')",
+    "CREATE EXTERNAL DATA SOURCE [EDS_Idle] WITH (TYPE = BLOB_STORAGE, LOCATION = N'https://idle.blob.core.windows.net')",
+    "CREATE EXTERNAL FILE FORMAT [EFF_Main] WITH (FORMAT_TYPE = PARQUET)",
+    "CREATE EXTERNAL FILE FORMAT [EFF_Idle] WITH (FORMAT_TYPE = PARQUET)",
+    "CREATE EXTERNAL TABLE [s].[ExtMain] ([Id] int NOT NULL) "
+    "WITH (DATA_SOURCE = [EDS_Main], LOCATION = N'/main', FILE_FORMAT = [EFF_Main])",
+    "CREATE TABLE [s].[PartStage] ([Id] int NOT NULL, [D] date NOT NULL) ON [PS_Main]([D])",
+    "CREATE TABLE [s].[PartLive] ([Id] int NOT NULL, [D] date NOT NULL) ON [PS_Main]([D])",
 )
 ADD_FK = "ALTER TABLE [s].[U] ADD CONSTRAINT [FK_X] FOREIGN KEY "
 RENAME = "EXEC sys.sp_rename N'[s].{}', N'{}', N'{}'"
@@ -160,6 +186,66 @@ NEW_SEQUENCE = "CREATE SEQUENCE {} AS int START WITH 1 INCREMENT BY 1 MINVALUE 1
 # (statement, object key of the error, a phrase of its message)
 BLOCKED = [
     # ---- column properties, heap compression, columnstore
+    # ---- partitions and external objects
+    (
+        "CREATE PARTITION FUNCTION [PF_Main] (int) AS RANGE RIGHT FOR VALUES (1)",
+        "PARTITION_FUNCTION:[PF_Main]",
+        "exists already",
+    ),
+    (
+        "DROP PARTITION FUNCTION [PF_Main]",
+        "PARTITION_FUNCTION:[PF_Main]",
+        "used by PARTITION_SCHEME:[PS_Main]",
+    ),
+    (
+        "ALTER PARTITION FUNCTION [PF_Main]() SPLIT RANGE ('2026-01-01')",
+        "PARTITION_FUNCTION:[PF_Main]",
+        "boundary value exists already",
+    ),
+    (
+        "ALTER PARTITION FUNCTION [PF_Main]() MERGE RANGE ('2099-01-01')",
+        "PARTITION_FUNCTION:[PF_Main]",
+        "boundary value does not exist",
+    ),
+    (
+        "CREATE PARTITION SCHEME [PS_New] AS PARTITION [PF_Missing] ALL TO ([PRIMARY])",
+        "PARTITION_SCHEME:[PS_New]",
+        "does not exist",
+    ),
+    ("DROP PARTITION SCHEME [PS_Main]", "PARTITION_SCHEME:[PS_Main]", "used by"),
+    (
+        "ALTER PARTITION SCHEME [PS_Missing] NEXT USED [PRIMARY]",
+        "PARTITION_SCHEME:[PS_Missing]",
+        "does not exist",
+    ),
+    (
+        "ALTER TABLE [s].[PartStage] SWITCH PARTITION 1 TO [s].[One] PARTITION 1",
+        "TABLE:[s].[PartStage]",
+        "same column list",
+    ),
+    (
+        "CREATE EXTERNAL DATA SOURCE [EDS_Main] WITH (LOCATION = N'https://dup.example')",
+        "EXTERNAL_DATA_SOURCE:[EDS_Main]",
+        "exists already",
+    ),
+    (
+        "ALTER EXTERNAL DATA SOURCE [EDS_Missing] SET LOCATION = N'https://new.example'",
+        "EXTERNAL_DATA_SOURCE:[EDS_Missing]",
+        "does not exist",
+    ),
+    ("DROP EXTERNAL DATA SOURCE [EDS_Main]", "EXTERNAL_DATA_SOURCE:[EDS_Main]", "used by EXTERNAL_TABLE"),
+    (
+        "CREATE EXTERNAL FILE FORMAT [EFF_Main] WITH (FORMAT_TYPE = PARQUET)",
+        "EXTERNAL_FILE_FORMAT:[EFF_Main]",
+        "exists already",
+    ),
+    ("DROP EXTERNAL FILE FORMAT [EFF_Main]", "EXTERNAL_FILE_FORMAT:[EFF_Main]", "used by EXTERNAL_TABLE"),
+    (
+        "CREATE EXTERNAL TABLE [s].[ExtNew] ([Id] int NOT NULL) WITH (DATA_SOURCE = [EDS_Missing])",
+        "EXTERNAL_TABLE:[s].[ExtNew]",
+        "does not exist",
+    ),
+    ("DROP EXTERNAL TABLE [s].[ExtMissing]", "EXTERNAL_TABLE:[s].[ExtMissing]", "does not exist"),
     (PROPERTY.format("Guid", "ADD ROWGUIDCOL"), "TABLE:[s].[Wide]", "[Guid] is already ROWGUIDCOL"),
     (PROPERTY.format("Other", "ADD ROWGUIDCOL"), "TABLE:[s].[Wide]", "more than one ROWGUIDCOL column"),
     (PROPERTY.format("Num", "ADD ROWGUIDCOL"), "TABLE:[s].[Wide]", "the data type uniqueidentifier"),
@@ -653,6 +739,24 @@ ACCEPTED = [
     RENAME.format("[CK_T]", "CK_T2", "OBJECT"),
     RENAME.format("[DF_T]", "DF_T2", "OBJECT"),
     RENAME.format("[PK_T]", "PK_T2", "OBJECT"),
+    # ---- partitions and external objects
+    "CREATE PARTITION FUNCTION [PF_New] (int) AS RANGE RIGHT FOR VALUES (100)",
+    "DROP PARTITION FUNCTION [PF_Orphan]",
+    "ALTER PARTITION FUNCTION [PF_Main]() SPLIT RANGE ('2027-01-01')",
+    "ALTER PARTITION FUNCTION [PF_Main]() MERGE RANGE ('2025-01-01')",
+    "CREATE PARTITION SCHEME [PS_New] AS PARTITION [PF_Main] ALL TO ([PRIMARY])",
+    "DROP PARTITION SCHEME [PS_Idle]",
+    "ALTER PARTITION SCHEME [PS_Main] NEXT USED [PRIMARY]",
+    "ALTER TABLE [s].[PartStage] SWITCH PARTITION 1 TO [s].[PartLive] PARTITION 1",
+    "CREATE EXTERNAL DATA SOURCE [EDS_New] WITH (TYPE = BLOB_STORAGE, LOCATION = N'https://new.blob.core.windows.net')",
+    "ALTER EXTERNAL DATA SOURCE [EDS_Main] SET LOCATION = N'https://updated.blob.core.windows.net'",
+    "DROP EXTERNAL DATA SOURCE [EDS_Idle]",
+    "CREATE EXTERNAL FILE FORMAT [EFF_New] "
+    "WITH (FORMAT_TYPE = DELIMITEDTEXT, FORMAT_OPTIONS (FIELD_TERMINATOR = N','))",
+    "DROP EXTERNAL FILE FORMAT [EFF_Idle]",
+    "CREATE EXTERNAL TABLE [s].[ExtNew] ([Id] int NOT NULL) "
+    "WITH (DATA_SOURCE = [EDS_Main], LOCATION = N'/new')",
+    "DROP EXTERNAL TABLE [s].[ExtMain]",
 ]
 
 
@@ -672,8 +776,13 @@ def test_a_near_miss_of_a_precondition_replays_and_changes_the_model(statement: 
     before = WORLD.to_canonical_json()
     after = apply(WORLD, parse_statement(statement))
     assert WORLD.to_canonical_json() == before, "apply() returns a new model"
-    # two of the statements change no property: RESTART, and a rename to the same name in other letters
-    same = statement in ("ALTER SEQUENCE [s].[Seq] RESTART", RENAME.format("[T].[Free]", "FREE", "COLUMN"))
+    # statements that intentionally leave the model unchanged (runtime-only ops, RESTART, case-only rename)
+    same = statement in (
+        "ALTER SEQUENCE [s].[Seq] RESTART",
+        RENAME.format("[T].[Free]", "FREE", "COLUMN"),
+        "ALTER PARTITION SCHEME [PS_Main] NEXT USED [PRIMARY]",
+        "ALTER TABLE [s].[PartStage] SWITCH PARTITION 1 TO [s].[PartLive] PARTITION 1",
+    )
     assert (after == WORLD) == same
 
 

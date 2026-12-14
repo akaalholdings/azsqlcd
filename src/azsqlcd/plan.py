@@ -47,6 +47,7 @@ from azsqlcd.config import (
     Scope,
     in_scope,
     out_of_scope,
+    resolve_env_vars,
     resolve_target,
 )
 from azsqlcd.errors import ToolError, locked, refused
@@ -511,7 +512,9 @@ def _schemas_of(keys: Collection[str]) -> list[str]:
     """The schemas of the keys, in the spelling of the first key, in the order of the names without case."""
     found: dict[str, str] = {}
     for key in sorted(keys):
-        found.setdefault(fold(names.schema_of(key)), names.schema_of(key))
+        owner = names.optional_schema_of(key)
+        if owner is not None:
+            found.setdefault(fold(owner), owner)
     return [found[folded] for folded in sorted(found)]
 
 
@@ -871,19 +874,35 @@ def module_files(files: Mapping[str, bytes]) -> dict[str, ModuleFile]:
     return found
 
 
-def step_texts(bundle: Bundle, unit: Unit) -> dict[str, str]:
+def step_texts(
+    bundle: Bundle,
+    unit: Unit,
+    *,
+    env_vars: Mapping[str, str] | None = None,
+    env_name: str = "",
+) -> dict[str, str]:
     """step id -> the exact batch text, for every batch and deploy_module step of the unit."""
     texts: dict[str, str] = {}
     parsed: dict[str, Migration] = {}
     for step in unit.steps:
         path, migration, number = step.path, step.migration, step.batch
         if step.kind == "deploy_module" and path is not None:
-            texts[step.id] = modules.read_module(path, bundle.files[path]).text
+            text = modules.read_module(path, bundle.files[path]).text
+            texts[step.id] = (
+                resolve_env_vars(text, env_vars, env_name=env_name, where=path)
+                if env_vars is not None
+                else text
+            )
         elif step.kind == "batch" and path is not None and migration is not None and number is not None:
             if migration not in parsed:
-                text = _utf8(bundle.files, path, "MIGRATION_INVALID")
-                parsed[migration] = chain.parse_migration(text, migration)
-            texts[step.id] = parsed[migration].batches[number - 1].text
+                raw = _utf8(bundle.files, path, "MIGRATION_INVALID")
+                parsed[migration] = chain.parse_migration(raw, migration)
+            text = parsed[migration].batches[number - 1].text
+            texts[step.id] = (
+                resolve_env_vars(text, env_vars, env_name=env_name, where=path)
+                if env_vars is not None
+                else text
+            )
         elif step.kind in ("batch", "deploy_module"):
             raise ValueError(f"step {step.id} does not name its text")
     return texts
@@ -1562,11 +1581,18 @@ def parse_check(session: Session, texts: Mapping[str, str], *, restore_setting: 
     return failures
 
 
-def _parse_only(open_second_session: Callable[[], Session], bundle: Bundle, units: Sequence[Unit]) -> None:
+def _parse_only(
+    open_second_session: Callable[[], Session],
+    bundle: Bundle,
+    units: Sequence[Unit],
+    *,
+    env_vars: Mapping[str, str] | None = None,
+    env_name: str = "",
+) -> None:
     """Plan step 9: every pending batch and module through parse_check, on a session of its own."""
     pending: dict[str, tuple[Step, str, int | None]] = {}  # step id -> step, text, line of the text
     for unit in units:
-        texts = step_texts(bundle, unit)
+        texts = step_texts(bundle, unit, env_vars=env_vars, env_name=env_name)
         # a module file is one batch, so its text starts at line 1
         pending |= {
             step.id: (step, texts[step.id], step.line if step.kind == "batch" else 1)
@@ -2152,7 +2178,11 @@ def compute_plan(
                 if scope is not None
                 or _baselined_with_tables(recorded)
                 or all(
-                    fold(key) in dropped or fold(names.schema_of(key)) in skipped_schemas
+                    fold(key) in dropped
+                    or (
+                        (owner := names.optional_schema_of(key)) is not None
+                        and fold(owner) in skipped_schemas
+                    )
                     for key in unrecorded
                 )
                 else "run azsqlcd baseline"
@@ -2364,9 +2394,12 @@ def compute_plan(
             notes += [unscoped_note(name) for name in catalog.list_schemas(cached) if not scope.listed(name)]
 
     # step 9
+    env_vars = environment.vars_map
+    for unit in units:
+        step_texts(bundle, unit, env_vars=env_vars, env_name=env)
     syntax_check = None
     if units and open_second_session is not None:
-        _parse_only(open_second_session, bundle, units)
+        _parse_only(open_second_session, bundle, units, env_vars=env_vars, env_name=env)
         syntax_check = SYNTAX_RAN
     elif units and approved_plan is not None and approved_plan.syntax_check == SYNTAX_RAN:
         syntax_check = SYNTAX_RAN  # in the plan job; a warning here would be about a check that ran

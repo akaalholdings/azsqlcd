@@ -51,36 +51,55 @@ from azsqlcd.model import (
     AliasType,
     AlterColumn,
     AlterColumnProperty,
+    AlterExternalDataSource,
+    AlterPartitionSchemeNextUsed,
     AlterSequence,
     Check,
     Column,
     Computed,
     Constraint,
+    CreateExternalDataSource,
+    CreateExternalFileFormat,
+    CreateExternalTable,
     CreateIndex,
+    CreatePartitionFunction,
+    CreatePartitionScheme,
     CreateSchema,
     CreateSequence,
     CreateSynonym,
     CreateTable,
     CreateType,
+    DatabaseObject,
     DefaultConstraint,
     DropColumn,
     DropConstraint,
+    DropExternalDataSource,
+    DropExternalFileFormat,
+    DropExternalTable,
     DropIndex,
+    DropPartitionFunction,
+    DropPartitionScheme,
     DropSchema,
     DropSequence,
     DropSynonym,
     DropTable,
     DropType,
     Expression,
+    ExternalDataSource,
+    ExternalFileFormat,
+    ExternalTable,
     ForeignKey,
     Identity,
     Index,
     KeyColumn,
     MaskColumn,
+    MergePartitionFunction,
     ModelObject,
     Operation,
     Options,
     Partition,
+    PartitionFunction,
+    PartitionScheme,
     Place,
     PrimaryKey,
     RebuildTable,
@@ -88,6 +107,8 @@ from azsqlcd.model import (
     Schema,
     Sequence,
     SetSystemVersioning,
+    SplitPartitionFunction,
+    SwitchPartition,
     Synonym,
     Table,
     TableType,
@@ -157,8 +178,6 @@ _REFUSED_COLUMN_OPTIONS = {
 }
 # first word after CREATE
 _REFUSED_CREATE = {
-    "EXTERNAL": "external tables and other external objects",
-    "PARTITION": "partition functions and partition schemes",
     "XML": "XML indexes",
     "SELECTIVE": "XML indexes",
     "SPATIAL": "spatial indexes",
@@ -206,9 +225,14 @@ _SEQUENCE_CLAUSES = {
 # kind of an object file -> (the operation its first batch must be, the field that holds the object)
 _FILE_STATEMENT: dict[str, tuple[type, str]] = {
     "SCHEMA": (CreateSchema, "schema"),
+    "PARTITION_FUNCTION": (CreatePartitionFunction, "function"),
+    "PARTITION_SCHEME": (CreatePartitionScheme, "scheme"),
+    "EXTERNAL_DATA_SOURCE": (CreateExternalDataSource, "source"),
+    "EXTERNAL_FILE_FORMAT": (CreateExternalFileFormat, "file_format"),
     "TYPE": (CreateType, "type"),
     "SEQUENCE": (CreateSequence, "sequence"),
     "TABLE": (CreateTable, "table"),
+    "EXTERNAL_TABLE": (CreateExternalTable, "table"),
     "SYNONYM": (CreateSynonym, "synonym"),
 }
 _BREAK = re.compile(r"\r\n|\r|\n")
@@ -565,6 +589,39 @@ class _Parser:
         self.op(")")
         return f"MAX_DURATION = {minutes} MINUTES, ABORT_AFTER_WAIT = {action}"
 
+    def partition_range_list(self) -> list[int]:
+        """ON PARTITIONS ( 1, 2 TO 4 ) -> sorted list of positive partition numbers."""
+        self.expect("ON")
+        self.expect("PARTITIONS")
+        self.op("(")
+        parts: list[int] = []
+        while True:
+            tok = self.peek()
+            first = self.integer("a partition number")
+            if first < 1:
+                raise self.error("SYNTAX", "partition number must be at least 1", tok)
+            if self.accept("TO"):
+                end_tok = self.peek()
+                last = self.integer("an ending partition number")
+                if last < first:
+                    raise self.error("SYNTAX", "ON PARTITIONS range end must be >= start", end_tok)
+                if last - first > 15000:
+                    raise self.error("SYNTAX", "ON PARTITIONS range exceeds Azure SQL limit (15000)", end_tok)
+                parts.extend(range(first, last + 1))
+            else:
+                parts.append(first)
+            if self.accept_op(","):
+                continue
+            self.op(")")
+            return parts
+
+    def string_literal(self, expected: str) -> str:
+        tok = self.peek()
+        if tok is None or tok.kind not in ("string", "nstring"):
+            self.fail(expected)
+        self.i += 1
+        return tok.value
+
     def with_options(
         self,
         model: bool,
@@ -574,32 +631,58 @@ class _Parser:
         values: Mapping[str, tuple[str, ...] | None] = INDEX_OPTION_VALUES,
         refused: Mapping[str, str] = _REFUSED_INDEX_OPTIONS,
         statement: str = "ALTER COLUMN",
-    ) -> tuple[Options, Options]:
-        """WITH ( ... ) -> (model options, execution options), each sorted by name.
+        allow_partition_compression: bool = True,
+    ) -> tuple[Options, Options, tuple[tuple[int, str], ...]]:
+        """WITH ( ... ) -> (model options, execution options, per-partition compressions).
 
         low_priority=False: ONLINE = ON takes no (WAIT_AT_LOW_PRIORITY (...)) in this statement.
         """
         if not (self.kw() == "WITH" and self.is_op("(", 1)):
-            return (), ()
+            return (), (), ()
         opening = self.peek()
         self.i += 2
         found: dict[str, str] = {}
         executed: dict[str, str] = {}
+        part_comp: dict[int, str] = {}
         while True:
             tok = self.peek()
             key = self.kw()
             if key in refused:
                 self.unsupported(refused[key], tok)
-            if key in found or key in executed:
+            is_part_dc = key == "DATA_COMPRESSION" and allow_partition_compression
+            if (key in found and not is_part_dc) or key in executed:
                 raise self.error("SYNTAX", f"option {key} is written twice", tok)
             if model and key in values:
                 self.i += 1
                 self.op("=")
-                found[key] = self.option_value(key, values[key])
+                value = self.option_value(key, values[key])
                 if key == "COMPRESSION_DELAY":
                     self.accept("MINUTES")
-                if self.kw() == "ON" and self.kw(1) == "PARTITIONS":
-                    self.unsupported("partitioned tables (ON PARTITIONS)", self.peek())
+                if key == "DATA_COMPRESSION" and self.kw() == "ON" and self.kw(1) == "PARTITIONS":
+                    if not allow_partition_compression:
+                        raise self.error("SYNTAX", "ON PARTITIONS is not valid here", self.peek())
+                    if "DATA_COMPRESSION" in found:
+                        raise self.error(
+                            "SYNTAX",
+                            "cannot combine uniform DATA_COMPRESSION with ON PARTITIONS",
+                            tok,
+                        )
+                    for part_num in self.partition_range_list():
+                        if part_num in part_comp:
+                            raise self.error(
+                                "SYNTAX",
+                                f"partition {part_num} has DATA_COMPRESSION stated more than once",
+                                tok,
+                            )
+                        part_comp[part_num] = value
+                else:
+                    if key == "DATA_COMPRESSION" and (part_comp or "DATA_COMPRESSION" in found):
+                        raise self.error(
+                            "SYNTAX",
+                            "DATA_COMPRESSION is written twice or combined with ON PARTITIONS",
+                            tok,
+                        )
+                    found[key] = value
             elif key in EXECUTION_OPTIONS:
                 if key not in execution:
                     here = ", ".join(sorted(execution)) or "none"
@@ -639,7 +722,11 @@ class _Parser:
                     problem = "MAX_DURATION needs RESUMABLE = ON"
                 if problem is not None:
                     raise self.error("SYNTAX", problem, opening)
-                return tuple(sorted(found.items())), tuple(sorted(executed.items()))
+                return (
+                    tuple(sorted(found.items())),
+                    tuple(sorted(executed.items())),
+                    tuple(sorted(part_comp.items())),
+                )
             self.fail("',' or ')'")
 
     def place(self) -> Place:
@@ -713,15 +800,17 @@ class _Parser:
             columns = (KeyColumn(column),)
         else:
             self.fail("'(' and the key columns")
-        options, exec_options = self.with_options(True, execution)
+        options, exec_options, part_comp = self.with_options(True, execution)
         on = self.storage()
         if in_type:
             if isinstance(on, Partition):
                 raise self.error("SYNTAX", "a table type cannot be on a partition scheme", tok)
+            if part_comp:
+                raise self.error("SYNTAX", "a table type cannot have per-partition compression", tok)
             on = None  # ON [PRIMARY] says nothing there
         cls = PrimaryKey if word == "PRIMARY" else Unique
         try:
-            return cls(name, clustered, columns, options, on), exec_options
+            return cls(name, clustered, columns, options, on, part_comp), exec_options
         except ValueError as e:
             raise self.error("SYNTAX", str(e), tok) from e
 
@@ -772,10 +861,23 @@ class _Parser:
         if self.accept("INCLUDE"):
             included = self.paren_list(lambda: self.ident("an included column"))
         where = self.filter() if self.accept("WHERE") else None
-        options, exec_options = self.with_options(True, execution)
+        options, exec_options, part_comp = self.with_options(True, execution)
         on = self.storage()
         try:
-            return Index(name, unique, clustered, columns, included, where, options, on=on), exec_options
+            return (
+                Index(
+                    name,
+                    unique,
+                    clustered,
+                    columns,
+                    included,
+                    where,
+                    options,
+                    on=on,
+                    partition_compressions=part_comp,
+                ),
+                exec_options,
+            )
         except ValueError as e:
             raise self.error("SYNTAX", str(e), at) from e
 
@@ -802,7 +904,7 @@ class _Parser:
                 raise self.error("SYNTAX", "a clustered columnstore index has no filter", self.peek())
             self.i += 1
             where = self.filter()
-        options, exec_options = self.with_options(
+        options, exec_options, part_comp = self.with_options(
             True,
             execution & _COLUMNSTORE_EXECUTION,
             low_priority=False,
@@ -811,7 +913,10 @@ class _Parser:
         )
         on = self.storage()
         try:
-            return Index(name, False, clustered, order, included, where, options, True, on), exec_options
+            return (
+                Index(name, False, clustered, order, included, where, options, True, on, part_comp),
+                exec_options,
+            )
         except ValueError as e:
             raise self.error("SYNTAX", str(e), at) from e
 
@@ -1077,12 +1182,14 @@ class _Parser:
         creators: dict[str, Callable[[], Operation]] = {
             "TABLE": self.create_table,
             "SCHEMA": self.create_schema,
+            "PARTITION": self.create_partition,
+            "EXTERNAL": self.create_external,
             "TYPE": self.create_type,
             "SEQUENCE": self.create_sequence,
             "SYNONYM": self.create_synonym,
         }
         if word not in creators:
-            self.fail("TABLE, INDEX, SCHEMA, TYPE, SEQUENCE or SYNONYM after CREATE")
+            self.fail("TABLE, INDEX, SCHEMA, PARTITION, EXTERNAL, TYPE, SEQUENCE or SYNONYM after CREATE")
         self.i += 1
         return creators[word]()
 
@@ -1092,6 +1199,7 @@ class _Parser:
         columns, constraints, indexes, period = self.body(in_type=False)
         versioning: _Versioning | None = None
         compression: str | None = None
+        part_comp: tuple[tuple[int, str], ...] = ()
         written: Place | None = None
         seen: set[str] = set()
         while True:
@@ -1102,7 +1210,7 @@ class _Parser:
             if word == "WITH" and self.is_op("(", 1) and word not in seen:
                 seen.add(word)
                 self.i += 2
-                versioning, compression = self.table_options()
+                versioning, compression, part_comp = self.table_options()
                 continue
             if word not in ("ON", "TEXTIMAGE_ON", "FILESTREAM_ON") or word in seen:
                 break
@@ -1131,6 +1239,7 @@ class _Parser:
                 temporal,
                 compression,
                 on,
+                part_comp,
             )
         except ValueError as e:
             raise self.error("SYNTAX", str(e), tok) from e
@@ -1164,41 +1273,64 @@ class _Parser:
             versioning.retention,
         )
 
-    def table_options(self) -> tuple[_Versioning | None, str | None]:
-        """The options of CREATE TABLE after 'WITH (' -> (versioning, compression of the heap).
+    def table_options(self) -> tuple[_Versioning | None, str | None, tuple[tuple[int, str], ...]]:
+        """The options of CREATE TABLE after 'WITH (' -> (versioning, uniform heap compression,
+        per-partition heap compressions).
 
-        DATA_COMPRESSION = NONE | ROW | PAGE and SYSTEM_VERSIONING = ON (...), each at most once.
-        DATA_COMPRESSION = NONE is the same as no option: the result holds None.
+        DATA_COMPRESSION = NONE | ROW | PAGE (uniform or ON PARTITIONS (...)) and
+        SYSTEM_VERSIONING = ON (...).
         """
         versioning: _Versioning | None = None
         compression: str | None = None
+        part_comp: dict[int, str] = {}
         seen: set[str] = set()
         while True:
             tok = self.peek()
             key = self.kw()
-            if key in seen:
+            if key in seen and key != "DATA_COMPRESSION":
                 raise self.error("SYNTAX", f"option {key} is written twice", tok)
             if key == "SYSTEM_VERSIONING":
                 on, history, retention = self.system_versioning(in_alter=False)
                 assert on and history is not None  # CREATE TABLE takes no OFF
                 versioning = _Versioning(history[0], history[1], retention, tok)
+                seen.add(key)
             elif key == "DATA_COMPRESSION":
                 self.i += 1
                 self.op("=")
                 value = self.option_value(key, _TABLE_OPTION_VALUES[key])
                 if self.kw() == "ON" and self.kw(1) == "PARTITIONS":
-                    self.unsupported("partitioned tables (ON PARTITIONS)", self.peek())
-                compression = None if value == "NONE" else value
+                    if "DATA_COMPRESSION_UNIFORM" in seen:
+                        raise self.error(
+                            "SYNTAX",
+                            "cannot combine uniform DATA_COMPRESSION with ON PARTITIONS",
+                            tok,
+                        )
+                    for part_num in self.partition_range_list():
+                        if part_num in part_comp:
+                            raise self.error(
+                                "SYNTAX",
+                                f"partition {part_num} has DATA_COMPRESSION stated more than once",
+                                tok,
+                            )
+                        part_comp[part_num] = value
+                else:
+                    if "DATA_COMPRESSION_UNIFORM" in seen or part_comp:
+                        raise self.error(
+                            "SYNTAX",
+                            "DATA_COMPRESSION is written twice or combined with ON PARTITIONS",
+                            tok,
+                        )
+                    compression = None if value == "NONE" else value
+                    seen.add("DATA_COMPRESSION_UNIFORM")
             else:
                 feature = _REFUSED_TABLE_OPTIONS.get(key)
                 if feature is not None:
                     self.unsupported(feature, tok)
                 self.fail("a table option of the model (DATA_COMPRESSION or SYSTEM_VERSIONING = ON)")
-            seen.add(key)
             if self.accept_op(","):
                 continue
             self.op(")")
-            return versioning, compression
+            return versioning, compression, tuple(sorted(part_comp.items()))
 
     def retention(self) -> _Retention:
         if self.accept("INFINITE"):
@@ -1312,6 +1444,309 @@ class _Parser:
         owner = self.ident("the owner") if self.accept("AUTHORIZATION") else None
         return CreateSchema(Schema(name, owner))
 
+    def _boundary_value(self) -> Expression:
+        tok = self.peek()
+        if tok is None:
+            self.fail("a partition boundary value")
+        start = self.i
+        if tok.kind == "op" and tok.text in ("+", "-"):
+            self.i += 1
+        val = self.peek()
+        if val is None or val.kind not in ("number", "string", "nstring"):
+            self.fail("a literal boundary value (number or string)")
+        self.i += 1
+        return Expression(tuple(t.text for t in self.toks[start : self.i]))
+
+    def create_partition(self) -> Operation:
+        if self.accept("FUNCTION"):
+            return self.create_partition_function()
+        if self.accept("SCHEME"):
+            return self.create_partition_scheme()
+        self.fail("FUNCTION or SCHEME after CREATE PARTITION")
+
+    def create_partition_function(self) -> CreatePartitionFunction:
+        tok = self.peek()
+        name = self.ident("a partition function name")
+        self.op("(")
+        input_type = self.data_type()
+        self.op(")")
+        self.expect("AS")
+        self.expect("RANGE")
+        side_tok = self.peek()
+        side = self.kw()
+        if side not in ("LEFT", "RIGHT"):
+            raise self.error("SYNTAX", "expected LEFT or RIGHT after AS RANGE", side_tok)
+        self.i += 1
+        self.expect("FOR")
+        self.expect("VALUES")
+        self.op("(")
+        boundaries: list[Expression] = []
+        if not self.accept_op(")"):
+            while True:
+                boundaries.append(self._boundary_value())
+                if self.accept_op(","):
+                    continue
+                self.op(")")
+                break
+        try:
+            return CreatePartitionFunction(PartitionFunction(name, input_type, side, tuple(boundaries)))
+        except ValueError as e:
+            raise self.error("SYNTAX", str(e), tok) from e
+
+    def _filegroup_name(self) -> str:
+        if self.accept("PRIMARY"):
+            return "PRIMARY"
+        return self.ident("a filegroup name")
+
+    def create_partition_scheme(self) -> CreatePartitionScheme:
+        tok = self.peek()
+        name = self.ident("a partition scheme name")
+        self.expect("AS")
+        self.expect("PARTITION")
+        function = self.ident("a partition function name")
+        if self.accept("ALL"):
+            self.expect("TO")
+            self.op("(")
+            fg = self._filegroup_name()
+            self.op(")")
+            try:
+                return CreatePartitionScheme(PartitionScheme(name, function, all_to=fg))
+            except ValueError as e:
+                raise self.error("SYNTAX", str(e), tok) from e
+        self.expect("TO")
+        fgs = self.paren_list(self._filegroup_name)
+        try:
+            return CreatePartitionScheme(PartitionScheme(name, function, filegroups=fgs))
+        except ValueError as e:
+            raise self.error("SYNTAX", str(e), tok) from e
+
+    def create_external(self) -> Operation:
+        if self.accept("DATA", "SOURCE"):
+            return self.create_external_data_source()
+        if self.accept("FILE", "FORMAT"):
+            return self.create_external_file_format()
+        if self.accept("TABLE"):
+            return self.create_external_table()
+        self.fail("DATA SOURCE, FILE FORMAT or TABLE after CREATE EXTERNAL")
+
+    def _external_data_source_opts(
+        self, *, require_location: bool, allow_type: bool = True
+    ) -> dict[str, str]:
+        opts: dict[str, str] = {}
+        while True:
+            tok = self.peek()
+            key = self.kw()
+            if key in opts:
+                raise self.error("SYNTAX", f"option {key} is written twice", tok)
+            if key == "TYPE":
+                if not allow_type:
+                    raise self.error("SYNTAX", "TYPE cannot be changed in ALTER EXTERNAL DATA SOURCE", tok)
+                self.i += 1
+                self.op("=")
+                opts["source_type"] = self.option_value(
+                    "TYPE", ("RDBMS", "BLOB_STORAGE", "HADOOP", "SHARD_MAP_MANAGER")
+                )
+            elif key == "LOCATION":
+                self.i += 1
+                self.op("=")
+                opts["location"] = self.string_literal("a LOCATION string literal")
+            elif key == "DATABASE_NAME":
+                self.i += 1
+                self.op("=")
+                opts["database_name"] = self.string_literal("a DATABASE_NAME string literal")
+            elif key == "CREDENTIAL":
+                self.i += 1
+                self.op("=")
+                opts["credential"] = self.ident("a credential name")
+            elif key == "SHARD_MAP_NAME":
+                self.i += 1
+                self.op("=")
+                opts["shard_map_name"] = self.string_literal("a SHARD_MAP_NAME string literal")
+            elif key == "PUSHDOWN":
+                self.i += 1
+                self.op("=")
+                opts["pushdown"] = self.option_value("PUSHDOWN", ("ON", "OFF"))
+            else:
+                self.fail("TYPE, LOCATION, DATABASE_NAME, CREDENTIAL, SHARD_MAP_NAME or PUSHDOWN")
+            if self.accept_op(","):
+                continue
+            break
+        if require_location and "location" not in opts:
+            self.fail("LOCATION in CREATE EXTERNAL DATA SOURCE")
+        return opts
+
+    def create_external_data_source(self) -> CreateExternalDataSource:
+        tok = self.peek()
+        name = self.ident("an external data source name")
+        self.expect("WITH")
+        self.op("(")
+        opts = self._external_data_source_opts(require_location=True)
+        self.op(")")
+        try:
+            return CreateExternalDataSource(ExternalDataSource(name=name, **opts))
+        except ValueError as e:
+            raise self.error("SYNTAX", str(e), tok) from e
+
+    def create_external_file_format(self) -> CreateExternalFileFormat:
+        tok = self.peek()
+        name = self.ident("an external file format name")
+        self.expect("WITH")
+        self.op("(")
+        format_type: str | None = None
+        options: dict[str, str] = {}
+        while True:
+            here = self.peek()
+            key = self.kw()
+            if key == "FORMAT_TYPE":
+                if format_type is not None:
+                    raise self.error("SYNTAX", "FORMAT_TYPE is written twice", here)
+                self.i += 1
+                self.op("=")
+                format_type = self.option_value(
+                    "FORMAT_TYPE", ("DELIMITEDTEXT", "PARQUET", "ORC", "JSON", "DELTA")
+                )
+            elif key == "FORMAT_OPTIONS":
+                self.i += 1
+                self.op("(")
+                while True:
+                    fkey = self.kw()
+                    if not fkey:
+                        self.fail("a FORMAT_OPTIONS key")
+                    full_key = f"FORMAT_OPTIONS.{fkey}"
+                    if full_key in options:
+                        raise self.error("SYNTAX", f"option {fkey} is written twice", self.peek())
+                    self.i += 1
+                    self.op("=")
+                    vtok = self.peek()
+                    if vtok is not None and vtok.kind in ("string", "nstring"):
+                        options[full_key] = f"str:{vtok.value}"
+                        self.i += 1
+                    elif vtok is not None and vtok.kind == "number":
+                        options[full_key] = f"num:{vtok.text}"
+                        self.i += 1
+                    elif self.kw() in ("TRUE", "FALSE", "ON", "OFF"):
+                        options[full_key] = f"kw:{self.kw()}"
+                        self.i += 1
+                    else:
+                        self.fail("a FORMAT_OPTIONS value")
+                    if self.accept_op(","):
+                        continue
+                    self.op(")")
+                    break
+            elif key in ("DATA_COMPRESSION", "SERDE_METHOD"):
+                if key in options:
+                    raise self.error("SYNTAX", f"option {key} is written twice", here)
+                self.i += 1
+                self.op("=")
+                options[key] = f"str:{self.string_literal(f'a {key} string literal')}"
+            else:
+                self.fail("FORMAT_TYPE, FORMAT_OPTIONS, DATA_COMPRESSION or SERDE_METHOD")
+            if self.accept_op(","):
+                continue
+            self.op(")")
+            break
+        if format_type is None:
+            raise self.error("SYNTAX", "CREATE EXTERNAL FILE FORMAT requires FORMAT_TYPE", tok)
+        try:
+            return CreateExternalFileFormat(
+                ExternalFileFormat(name=name, format_type=format_type, options=tuple(sorted(options.items())))
+            )
+        except ValueError as e:
+            raise self.error("SYNTAX", str(e), tok) from e
+
+    def create_external_table(self) -> CreateExternalTable:
+        tok = self.peek()
+        schema, name = self.qualified("the external table name")
+        self.op("(")
+        columns: list[Column] = []
+        while True:
+            col, constraints, indexes, _ = self.column(in_type=False, alter=False)
+            if constraints or indexes or col.default is not None or col.computed is not None:
+                raise self.error(
+                    "SYNTAX",
+                    "an external table column cannot have constraints, defaults or computed expressions",
+                    tok,
+                )
+            columns.append(col)
+            if self.accept_op(","):
+                continue
+            self.op(")")
+            break
+        self.expect("WITH")
+        self.op("(")
+        data_source: str | None = None
+        schema_name: str | None = None
+        object_name: str | None = None
+        location: str | None = None
+        file_format: str | None = None
+        reject_opts: dict[str, str] = {}
+        seen: set[str] = set()
+        while True:
+            here = self.peek()
+            key = self.kw()
+            if key in seen:
+                raise self.error("SYNTAX", f"option {key} is written twice", here)
+            seen.add(key)
+            if key == "DATA_SOURCE":
+                self.i += 1
+                self.op("=")
+                data_source = self.ident("a data source name")
+            elif key == "SCHEMA_NAME":
+                self.i += 1
+                self.op("=")
+                schema_name = self.string_literal("a SCHEMA_NAME string literal")
+            elif key == "OBJECT_NAME":
+                self.i += 1
+                self.op("=")
+                object_name = self.string_literal("an OBJECT_NAME string literal")
+            elif key == "LOCATION":
+                self.i += 1
+                self.op("=")
+                location = self.string_literal("a LOCATION string literal")
+            elif key == "FILE_FORMAT":
+                self.i += 1
+                self.op("=")
+                file_format = self.ident("a file format name")
+            elif key == "REJECT_TYPE":
+                self.i += 1
+                self.op("=")
+                reject_opts[key] = self.option_value(key, ("VALUE", "PERCENTAGE"))
+            elif key in ("REJECT_VALUE", "REJECT_SAMPLE_VALUE"):
+                self.i += 1
+                self.op("=")
+                vtok = self.peek()
+                if vtok is None or vtok.kind != "number":
+                    self.fail(f"a number for {key}")
+                reject_opts[key] = vtok.text
+                self.i += 1
+            else:
+                self.fail(
+                    "DATA_SOURCE, SCHEMA_NAME, OBJECT_NAME, LOCATION, FILE_FORMAT, "
+                    "REJECT_TYPE, REJECT_VALUE or REJECT_SAMPLE_VALUE"
+                )
+            if self.accept_op(","):
+                continue
+            self.op(")")
+            break
+        if data_source is None:
+            raise self.error("SYNTAX", "CREATE EXTERNAL TABLE requires DATA_SOURCE", tok)
+        try:
+            return CreateExternalTable(
+                ExternalTable(
+                    schema=schema,
+                    name=name,
+                    columns=tuple(columns),
+                    data_source=data_source,
+                    schema_name=schema_name,
+                    object_name=object_name,
+                    location=location,
+                    file_format=file_format,
+                    reject_options=tuple(sorted(reject_opts.items())),
+                )
+            )
+        except ValueError as e:
+            raise self.error("SYNTAX", str(e), tok) from e
+
     def create_synonym(self) -> CreateSynonym:
         schema, name = self.qualified("the synonym name")
         self.expect("FOR")
@@ -1411,7 +1846,46 @@ class _Parser:
             if not clauses:
                 self.fail("RESTART, INCREMENT BY, MINVALUE, MAXVALUE, CYCLE, NO CYCLE, CACHE or NO CACHE")
             return AlterSequence(schema, name, **clauses)
-        self.fail("TABLE or SEQUENCE after ALTER")
+        if self.accept("PARTITION"):
+            return self.alter_partition()
+        if self.accept("EXTERNAL"):
+            self.expect("DATA")
+            self.expect("SOURCE")
+            tok = self.peek()
+            name = self.ident("an external data source name")
+            self.expect("SET")
+            opts = self._external_data_source_opts(require_location=True, allow_type=False)
+            try:
+                return AlterExternalDataSource(ExternalDataSource(name=name, **opts))
+            except ValueError as e:
+                raise self.error("SYNTAX", str(e), tok) from e
+        self.fail("TABLE, SEQUENCE, PARTITION or EXTERNAL after ALTER")
+
+    def alter_partition(self) -> Operation:
+        if self.accept("FUNCTION"):
+            name = self.ident("a partition function name")
+            self.op("(")
+            self.op(")")
+            if self.accept("SPLIT"):
+                self.expect("RANGE")
+                self.op("(")
+                boundary = self._boundary_value()
+                self.op(")")
+                return SplitPartitionFunction(name, boundary)
+            if self.accept("MERGE"):
+                self.expect("RANGE")
+                self.op("(")
+                boundary = self._boundary_value()
+                self.op(")")
+                return MergePartitionFunction(name, boundary)
+            self.fail("SPLIT RANGE or MERGE RANGE after ALTER PARTITION FUNCTION")
+        if self.accept("SCHEME"):
+            name = self.ident("a partition scheme name")
+            self.expect("NEXT")
+            self.expect("USED")
+            fg = self._filegroup_name()
+            return AlterPartitionSchemeNextUsed(name, fg)
+        self.fail("FUNCTION or SCHEME after ALTER PARTITION")
 
     def alter_table(self) -> Operation:
         schema, table = self.qualified("the table name")
@@ -1450,8 +1924,24 @@ class _Parser:
             operation = SetSystemVersioning(schema, table, on, history_schema, history_table, retention)
         elif self.kw() == "REBUILD":
             operation = self.rebuild(schema, table)
+        elif self.accept("SWITCH"):
+            src_part: int | None = None
+            if self.accept("PARTITION"):
+                ptok = self.peek()
+                src_part = self.integer("a source partition number")
+                if src_part < 1:
+                    raise self.error("SYNTAX", "partition number must be at least 1", ptok)
+            self.expect("TO")
+            dst_schema, dst_table = self.qualified("the target table name")
+            dst_part: int | None = None
+            if self.accept("PARTITION"):
+                ptok = self.peek()
+                dst_part = self.integer("a target partition number")
+                if dst_part < 1:
+                    raise self.error("SYNTAX", "partition number must be at least 1", ptok)
+            operation = SwitchPartition(schema, table, dst_schema, dst_table, src_part, dst_part)
         else:
-            self.fail("ADD, ALTER COLUMN, DROP, REBUILD or SET (SYSTEM_VERSIONING = ...)")
+            self.fail("ADD, ALTER COLUMN, DROP, REBUILD, SWITCH or SET (SYSTEM_VERSIONING = ...)")
         if self.is_op(","):
             raise self.error("SYNTAX", "one action per statement: write another ALTER TABLE", self.peek())
         return operation
@@ -1492,30 +1982,29 @@ class _Parser:
         return AddColumn(schema, table, column, with_values)
 
     def rebuild(self, schema: str, table: str) -> RebuildTable:
-        """REBUILD [PARTITION = ALL] WITH ( DATA_COMPRESSION = ... [, execution options] ). A rebuild
-        that states no compression is index maintenance: it changes nothing that the model holds.
-        One compression holds for the whole table, so the rebuild of one partition is not read."""
+        """REBUILD [PARTITION = ALL | <n>] WITH ( DATA_COMPRESSION = ... [, execution options] )."""
         tok = self.peek()
         self.expect("REBUILD")
         all_partitions = False
+        partition_number: int | None = None
         if self.kw() == "PARTITION":
-            at = self.peek()
             self.i += 1
             self.op("=")
-            if not self.accept("ALL"):
-                feature = (
-                    "partitioned tables (REBUILD PARTITION = <number>: the model holds one compression for "
-                    "the whole table; write REBUILD PARTITION = ALL)"
-                )
-                self.unsupported(feature, at)
-            all_partitions = True
+            if self.accept("ALL"):
+                all_partitions = True
+            else:
+                ptok = self.peek()
+                partition_number = self.integer("ALL or a partition number")
+                if partition_number < 1:
+                    raise self.error("SYNTAX", "partition number must be at least 1", ptok)
         execution = _REBUILD_EXECUTION if self.migration else frozenset()
-        options, exec_options = self.with_options(
+        options, exec_options, _ = self.with_options(
             True,
             execution,
             values=_REBUILD_OPTION_VALUES,
             refused=_REFUSED_TABLE_OPTIONS,
             statement="REBUILD",
+            allow_partition_compression=False,
         )
         if not options:
             message = (
@@ -1524,7 +2013,9 @@ class _Parser:
                 "statement"
             )
             raise self.error("SYNTAX", message, tok)
-        return RebuildTable(schema, table, dict(options)["DATA_COMPRESSION"], exec_options, all_partitions)
+        return RebuildTable(
+            schema, table, dict(options)["DATA_COMPRESSION"], exec_options, all_partitions, partition_number
+        )
 
     def alter_column(
         self, schema: str, table: str
@@ -1568,14 +2059,38 @@ class _Parser:
             raise self.error("NF001", message, self.peek())
         else:
             self.fail("NULL or NOT NULL (ALTER COLUMN changes type, collation and nullability only)")
-        _, exec_options = self.with_options(False, frozenset({"ONLINE"}), low_priority=False)
+        _, exec_options, _ = self.with_options(
+            False, frozenset({"ONLINE"}), low_priority=False, allow_partition_compression=False
+        )
         return AlterColumn(schema, table, column, type_, nullable, collation, exec_options)
 
     # -------------------------------------------------------------- DROP and sp_rename
     def drop(self) -> Operation:
         word = self.kw()
+        if word == "PARTITION":
+            self.i += 1
+            if self.accept("FUNCTION"):
+                self.no_if_exists()
+                return DropPartitionFunction(self.ident("a partition function name"))
+            if self.accept("SCHEME"):
+                self.no_if_exists()
+                return DropPartitionScheme(self.ident("a partition scheme name"))
+            self.fail("FUNCTION or SCHEME after DROP PARTITION")
+        if word == "EXTERNAL":
+            self.i += 1
+            if self.accept("DATA", "SOURCE"):
+                self.no_if_exists()
+                return DropExternalDataSource(self.ident("an external data source name"))
+            if self.accept("FILE", "FORMAT"):
+                self.no_if_exists()
+                return DropExternalFileFormat(self.ident("an external file format name"))
+            if self.accept("TABLE"):
+                self.no_if_exists()
+                schema, name = self.qualified("the external table name")
+                return DropExternalTable(schema, name)
+            self.fail("DATA SOURCE, FILE FORMAT or TABLE after DROP EXTERNAL")
         if word not in ("TABLE", "INDEX", "SEQUENCE", "SCHEMA", "TYPE", "SYNONYM"):
-            self.fail("TABLE, INDEX, SEQUENCE, SCHEMA, TYPE or SYNONYM after DROP")
+            self.fail("TABLE, INDEX, SEQUENCE, SCHEMA, PARTITION, EXTERNAL, TYPE or SYNONYM after DROP")
         self.i += 1
         self.no_if_exists()
         if word == "SCHEMA":
@@ -1713,7 +2228,9 @@ def parse_object_file(text: str, path: str) -> list[ModelObject]:
             obj = getattr(operation, field)
             assert obj is not None
             try:
-                expected = names.path_for(kind, None if isinstance(obj, Schema) else obj.schema, obj.name)
+                expected = names.path_for(
+                    kind, None if isinstance(obj, DatabaseObject) else obj.schema, obj.name
+                )
             except ValueError as e:
                 raise parser.error("SYNTAX", str(e), first) from e
             if expected != path:

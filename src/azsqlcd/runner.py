@@ -986,7 +986,8 @@ def _refresh(run: _Run, step: Step) -> None:
 def _send_steps(run: _Run, unit: Unit, sent: _Sent) -> None:
     """Design (d): the steps of the unit in the order of the plan, the guard after each one."""
     job = run.job
-    texts = plan.step_texts(job.bundle, unit)
+    env_vars = job.config.env[job.env].vars_map if job.env in job.config.env else {}
+    texts = plan.step_texts(job.bundle, unit, env_vars=env_vars, env_name=job.env)
     for step in unit.steps:
         if step.kind == "readback":
             continue
@@ -1371,7 +1372,9 @@ def _nontx_unit(run: _Run, unit: Unit, hooks: TableHooks | None) -> None:
     if step.kind != "batch" or any(other.kind != "readback" for other in unit.steps[1:]):
         raise RuntimeError("a nontx unit of work is one batch")
     migration = _have(step.migration)
-    text = plan.step_texts(run.job.bundle, unit)[step.id]
+    job = run.job
+    env_vars = job.config.env[job.env].vars_map if job.env in job.config.env else {}
+    text = plan.step_texts(job.bundle, unit, env_vars=env_vars, env_name=job.env)[step.id]
     before = _snapshot_for(run, unit, hooks)
     run.step = step.id
     # a step row exists when resolve marked the migration not applied; a new row would be a duplicate

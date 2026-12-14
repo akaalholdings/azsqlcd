@@ -111,6 +111,7 @@ from azsqlcd.model import (
     ForeignKey,
     Model,
     Partition,
+    PartitionScheme,
     PrimaryKey,
     Rename,
     Schema,
@@ -123,7 +124,12 @@ from azsqlcd.model import (
 from azsqlcd.modules import stored_text
 from azsqlcd.session import ResultSets
 from azsqlcd.sqlerrors import ErrorClass, SqlError, sql_error
-from unit.test_catalog_tables import COLUMNS, rows_from_model
+from unit.test_catalog_tables import (
+    COLUMNS,
+    EXTENDED_COLUMNS,
+    extended_rows_from_model,
+    rows_from_model,
+)
 
 Matcher = str | re.Pattern[str] | Callable[[str], bool]
 Result = ResultSets | Callable[[str], ResultSets]
@@ -739,7 +745,9 @@ class FakeDatabase:
             places = [op.index.on]
         elif isinstance(op, AddConstraint) and isinstance(op.constraint, PrimaryKey | Unique):
             places = [op.constraint.on]
-        existing = {fold(name) for name in self.partition_schemes}
+        existing = {fold(name) for name in self.partition_schemes} | {
+            fold(obj.name) for obj in self.model.values() if isinstance(obj, PartitionScheme)
+        }
         for on in places:
             if isinstance(on, Partition) and fold(on.scheme) not in existing:
                 raise _engine(f"Invalid partition scheme '{on.scheme}' specified.", 1921)
@@ -774,9 +782,45 @@ class FakeDatabase:
 
     # -------------------------------------------------------------- catalog queries (by tag)
     def query(self, tag: str) -> Callable[[list[Tok]], Rows] | None:
-        if tag.startswith("read_") and tag.removeprefix("read_") in COLUMNS:
-            return lambda toks: self._q_read_model(tag.removeprefix("read_"), toks)
+        if tag.startswith("read_"):
+            sub = tag.removeprefix("read_")
+            if sub in COLUMNS:
+                return lambda toks: self._q_read_model(sub, toks)
+            if sub in EXTENDED_COLUMNS or sub == "partition_compressions":
+                return lambda toks: self._q_read_extended(sub, toks)
         return getattr(self, "_q_" + tag.replace(".", "_"), None)
+
+    def _q_read_extended(self, query: str, toks: list[Tok]) -> Rows:
+        ext = extended_rows_from_model(self.model)
+        if query == "partition_compressions":
+            return [tuple(row.values()) for row in ext["partition_compressions"]]
+        if query in (
+            "partition_functions",
+            "partition_schemes",
+            "external_data_sources",
+            "external_file_formats",
+        ):
+            asked = {fold(t.value) for t in toks if t.kind in _LITERAL}
+            if any(_word(t) == "IN" for t in toks) and asked:
+                found = [row for row in ext[query] if fold(row["name"]) in asked]
+            else:
+                found = ext[query]
+            return [tuple(row.values()) for row in found]
+        objects = set(_object_names(toks))
+        visible = _schema_filter(toks)
+        heads = [
+            row
+            for row in ext["external_tables"]
+            if (
+                visible(row["schema_name"])
+                if not objects
+                else (fold(row["schema_name"]), fold(row["name"])) in objects
+            )
+        ]
+        if query == "external_tables":
+            return [tuple(row.values()) for row in heads]
+        parents = {row["object_id"] for row in heads}
+        return [tuple(row.values()) for row in ext["external_columns"] if row["object_id"] in parents]
 
     def _q_fence_facts(self, toks: list[Tok]) -> Rows:
         facts = (self.engine_edition, self.updateability, self.name, self.collation, int(self.case_sensitive))
@@ -916,7 +960,11 @@ class FakeDatabase:
         return []
 
     def _q_partition_schemes(self, toks: list[Tok]) -> Rows:
-        return [(name,) for name in sorted(self.partition_schemes)]
+        names_all = {fold(n): n for n in self.partition_schemes}
+        for obj in self.model.values():
+            if isinstance(obj, PartitionScheme):
+                names_all.setdefault(fold(obj.name), obj.name)
+        return [(name,) for _, name in sorted(names_all.items())]
 
     def _q_history_tables(self, toks: list[Tok]) -> Rows:
         """(history schema, history table, schema, table) of each system-versioned table of the model.

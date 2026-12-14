@@ -523,21 +523,57 @@ def _check_place(on: Place | None, options: Options, kind: str, name: str | None
         )
 
 
+def _check_partition_compressions(
+    compressions: tuple[tuple[int, str], ...],
+    allowed: tuple[str, ...],
+    where: str,
+    *,
+    has_uniform: bool = False,
+) -> None:
+    if not compressions:
+        return
+    if has_uniform:
+        raise ValueError(f"{where}: cannot combine uniform DATA_COMPRESSION with per-partition compression")
+    seen: set[int] = set()
+    for part, value in compressions:
+        if type(part) is not int or part < 1:
+            raise ValueError(f"{where}: partition number must be a positive integer, not {part!r}")
+        if part in seen:
+            raise ValueError(f"{where}: partition {part} has DATA_COMPRESSION stated more than once")
+        seen.add(part)
+        if value not in allowed:
+            raise ValueError(f"{where}: partition {part} DATA_COMPRESSION cannot be {value!r}")
+
+
+_ROWSTORE_COMPRESSIONS = ("NONE", "ROW", "PAGE")
+_COLUMNSTORE_COMPRESSIONS = ("COLUMNSTORE", "COLUMNSTORE_ARCHIVE")
+PARTITION_RANGE_SIDES = ("LEFT", "RIGHT")
+EXTERNAL_DATA_SOURCE_TYPES = ("RDBMS", "BLOB_STORAGE", "HADOOP", "SHARD_MAP_MANAGER")
+EXTERNAL_FILE_FORMAT_TYPES = ("DELIMITEDTEXT", "PARQUET", "ORC", "JSON", "DELTA")
+
+
 @dataclass(frozen=True, eq=False)
 class PrimaryKey(_Node):
-    _unordered: ClassVar[frozenset[str]] = frozenset({"options"})
-    _exact: ClassVar[frozenset[str]] = frozenset({"options", "on"})
-    _sparse: ClassVar[frozenset[str]] = frozenset({"on"})
+    _unordered: ClassVar[frozenset[str]] = frozenset({"options", "partition_compressions"})
+    _exact: ClassVar[frozenset[str]] = frozenset({"options", "on", "partition_compressions"})
+    _sparse: ClassVar[frozenset[str]] = frozenset({"on", "partition_compressions"})
 
     name: str | None  # None only inside a table type
     clustered: bool
     columns: tuple[KeyColumn, ...]
     options: Options = ()  # declared options from INDEX_OPTION_VALUES, sorted by name
     on: Place | None = None  # the module text says what None is
+    partition_compressions: tuple[tuple[int, str], ...] = ()
 
     def __post_init__(self) -> None:
         _check_options(self.options)
         _check_place(self.on, self.options, "PRIMARY KEY", self.name)
+        _check_partition_compressions(
+            self.partition_compressions,
+            _ROWSTORE_COMPRESSIONS,
+            _labelled("PRIMARY KEY", self.name),
+            has_uniform="DATA_COMPRESSION" in dict(self.options),
+        )
 
     def _canonical(self, name: str) -> object:
         return _without_implied(self.options, "NONE") if name == "options" else getattr(self, name)
@@ -545,19 +581,26 @@ class PrimaryKey(_Node):
 
 @dataclass(frozen=True, eq=False)
 class Unique(_Node):
-    _unordered: ClassVar[frozenset[str]] = frozenset({"options"})
-    _exact: ClassVar[frozenset[str]] = frozenset({"options", "on"})
-    _sparse: ClassVar[frozenset[str]] = frozenset({"on"})
+    _unordered: ClassVar[frozenset[str]] = frozenset({"options", "partition_compressions"})
+    _exact: ClassVar[frozenset[str]] = frozenset({"options", "on", "partition_compressions"})
+    _sparse: ClassVar[frozenset[str]] = frozenset({"on", "partition_compressions"})
 
     name: str | None  # None only inside a table type
     clustered: bool
     columns: tuple[KeyColumn, ...]
     options: Options = ()
     on: Place | None = None
+    partition_compressions: tuple[tuple[int, str], ...] = ()
 
     def __post_init__(self) -> None:
         _check_options(self.options)
         _check_place(self.on, self.options, "UNIQUE", self.name)
+        _check_partition_compressions(
+            self.partition_compressions,
+            _ROWSTORE_COMPRESSIONS,
+            _labelled("UNIQUE", self.name),
+            has_uniform="DATA_COMPRESSION" in dict(self.options),
+        )
 
     def _canonical(self, name: str) -> object:
         return _without_implied(self.options, "NONE") if name == "options" else getattr(self, name)
@@ -605,9 +648,9 @@ class Index(_Node):
     included holds the column list of a nonclustered one. A clustered one holds every column of
     the table, so it has no list and no filter. Its options come from COLUMNSTORE_OPTION_VALUES."""
 
-    _unordered: ClassVar[frozenset[str]] = frozenset({"included", "options"})
-    _exact: ClassVar[frozenset[str]] = frozenset({"options", "on"})
-    _sparse: ClassVar[frozenset[str]] = frozenset({"columnstore", "on"})
+    _unordered: ClassVar[frozenset[str]] = frozenset({"included", "options", "partition_compressions"})
+    _exact: ClassVar[frozenset[str]] = frozenset({"options", "on", "partition_compressions"})
+    _sparse: ClassVar[frozenset[str]] = frozenset({"columnstore", "on", "partition_compressions"})
 
     name: str
     unique: bool
@@ -618,14 +661,27 @@ class Index(_Node):
     options: Options = ()  # declared options from INDEX_OPTION_VALUES, sorted by name
     columnstore: bool = False
     on: Place | None = None
+    partition_compressions: tuple[tuple[int, str], ...] = ()
 
     def __post_init__(self) -> None:
         if not self.columnstore:
             _check_options(self.options)
             _check_place(self.on, self.options, "index", self.name)
+            _check_partition_compressions(
+                self.partition_compressions,
+                _ROWSTORE_COMPRESSIONS,
+                _labelled("index", self.name),
+                has_uniform="DATA_COMPRESSION" in dict(self.options),
+            )
             return
         _check_options(self.options, COLUMNSTORE_OPTION_VALUES)
         _check_place(self.on, self.options, "index", self.name)
+        _check_partition_compressions(
+            self.partition_compressions,
+            _COLUMNSTORE_COMPRESSIONS,
+            f"columnstore index {self.name!r}",
+            has_uniform="DATA_COMPRESSION" in dict(self.options),
+        )
         where = f"columnstore index {self.name!r}"
         if self.unique or any(c.descending for c in self.columns):
             raise ValueError(f"{where} cannot be UNIQUE and its ORDER columns cannot be DESC")
@@ -642,15 +698,107 @@ class Index(_Node):
 
 # ------------------------------------------------------------------ objects
 @dataclass(frozen=True, eq=False)
-class Schema(_Node):
-    kind: ClassVar[str] = "SCHEMA"
+class DatabaseObject(_Node):
+    """Base for one-part database-scoped model objects (schemas, partition functions/schemes,
+    external data sources/file formats)."""
+
+    kind: ClassVar[str]
 
     name: str
-    owner: str | None = None  # AUTHORIZATION; None = not declared
 
     @property
     def key(self) -> str:
         return names.object_key(self.kind, None, self.name)
+
+
+@dataclass(frozen=True, eq=False)
+class Schema(DatabaseObject):
+    kind: ClassVar[str] = "SCHEMA"
+
+    owner: str | None = None  # AUTHORIZATION; None = not declared
+
+
+@dataclass(frozen=True, eq=False)
+class PartitionFunction(DatabaseObject):
+    """CREATE PARTITION FUNCTION [name] (type) AS RANGE LEFT | RIGHT FOR VALUES (...)."""
+
+    kind: ClassVar[str] = "PARTITION_FUNCTION"
+    _unordered: ClassVar[frozenset[str]] = frozenset({"boundaries"})
+    _exact: ClassVar[frozenset[str]] = frozenset({"range_side"})
+
+    input_type: TypeRef
+    range_side: str  # LEFT | RIGHT
+    boundaries: tuple[Expression, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.range_side not in PARTITION_RANGE_SIDES:
+            raise ValueError(f"partition function {self.name!r}: RANGE must be LEFT or RIGHT")
+        if self.input_type.schema is not None:
+            raise ValueError(f"partition function {self.name!r}: input type must be a built-in type")
+
+
+@dataclass(frozen=True, eq=False)
+class PartitionScheme(DatabaseObject):
+    """CREATE PARTITION SCHEME [name] AS PARTITION [fn] ALL TO ([PRIMARY]) | TO ([fg1], ...)."""
+
+    kind: ClassVar[str] = "PARTITION_SCHEME"
+    _sparse: ClassVar[frozenset[str]] = frozenset({"all_to", "filegroups"})
+
+    function: str
+    all_to: str | None = None
+    filegroups: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if (self.all_to is None) == (not self.filegroups):
+            raise ValueError(
+                f"partition scheme {self.name!r}: state either ALL TO ([filegroup]) or TO ([fg1], ...)"
+            )
+
+
+@dataclass(frozen=True, eq=False)
+class ExternalDataSource(DatabaseObject):
+    """CREATE EXTERNAL DATA SOURCE [name] WITH (TYPE = ..., LOCATION = '...', ...)."""
+
+    kind: ClassVar[str] = "EXTERNAL_DATA_SOURCE"
+    _exact: ClassVar[frozenset[str]] = frozenset({"source_type", "location", "database_name", "pushdown"})
+    _sparse: ClassVar[frozenset[str]] = frozenset(
+        {"source_type", "database_name", "credential", "shard_map_name", "pushdown"}
+    )
+
+    location: str
+    source_type: str | None = None
+    database_name: str | None = None
+    credential: str | None = None
+    shard_map_name: str | None = None
+    pushdown: str | None = None  # ON | OFF
+
+    def __post_init__(self) -> None:
+        if not self.location:
+            raise ValueError(f"external data source {self.name!r}: LOCATION is required")
+        if self.source_type is not None and self.source_type not in EXTERNAL_DATA_SOURCE_TYPES:
+            raise ValueError(
+                f"external data source {self.name!r}: TYPE must be one of {EXTERNAL_DATA_SOURCE_TYPES}"
+            )
+        if self.pushdown is not None and self.pushdown not in ("ON", "OFF"):
+            raise ValueError(f"external data source {self.name!r}: PUSHDOWN must be ON or OFF")
+
+
+@dataclass(frozen=True, eq=False)
+class ExternalFileFormat(DatabaseObject):
+    """CREATE EXTERNAL FILE FORMAT [name] WITH (FORMAT_TYPE = ..., ...)."""
+
+    kind: ClassVar[str] = "EXTERNAL_FILE_FORMAT"
+    _unordered: ClassVar[frozenset[str]] = frozenset({"options"})
+    _exact: ClassVar[frozenset[str]] = frozenset({"format_type", "options"})
+
+    format_type: str
+    options: Options = ()
+
+    def __post_init__(self) -> None:
+        if self.format_type not in EXTERNAL_FILE_FORMAT_TYPES:
+            raise ValueError(
+                f"external file format {self.name!r}: FORMAT_TYPE must be one of {EXTERNAL_FILE_FORMAT_TYPES}"
+            )
 
 
 @dataclass(frozen=True, eq=False)
@@ -804,8 +952,9 @@ def _check_retention(retention: tuple[int, str] | None) -> None:
 @dataclass(frozen=True, eq=False)
 class Table(_Tabular):
     kind: ClassVar[str] = "TABLE"
-    _exact: ClassVar[frozenset[str]] = frozenset({"compression"})
-    _sparse: ClassVar[frozenset[str]] = frozenset({"temporal", "compression", "on"})
+    _unordered: ClassVar[frozenset[str]] = frozenset({"constraints", "indexes", "partition_compressions"})
+    _exact: ClassVar[frozenset[str]] = frozenset({"compression", "partition_compressions"})
+    _sparse: ClassVar[frozenset[str]] = frozenset({"temporal", "compression", "on", "partition_compressions"})
     _period_needs_versioning: ClassVar[bool] = True
 
     temporal: Temporal | None = None  # None = not system-versioned
@@ -815,6 +964,8 @@ class Table(_Tabular):
     # The partition scheme and the partitioning column of the heap or of the clustered key or
     # index; None = not partitioned.
     on: Partition | None = None
+    # Per-partition DATA_COMPRESSION of a partitioned heap: ((part_num, 'NONE'|'ROW'|'PAGE'), ...).
+    partition_compressions: tuple[tuple[int, str], ...] = ()
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -831,6 +982,19 @@ class Table(_Tabular):
                     f"{where}: DATA_COMPRESSION of the table is the compression of a heap; state it on "
                     f"the clustered key or index {names.quote(clustered.name or '')}"
                 )
+        if self.partition_compressions:
+            clustered = self.clustered_item()
+            if clustered is not None:
+                raise ValueError(
+                    f"{where}: per-partition DATA_COMPRESSION of the table is for a heap; state it on "
+                    f"the clustered key or index {names.quote(clustered.name or '')}"
+                )
+            _check_partition_compressions(
+                self.partition_compressions,
+                _ROWSTORE_COMPRESSIONS,
+                where,
+                has_uniform=self.compression is not None,
+            )
         self._check_places(where)
         generated = [c for c in self.columns if c.generated is not None]
         if self.temporal is None:
@@ -978,7 +1142,49 @@ class TableType(_Tabular):
             raise ValueError(f"{where}: this version has no masked column in a table type")
 
 
-ModelObject = Schema | AliasType | TableType | Sequence | Synonym | Table
+@dataclass(frozen=True, eq=False)
+class ExternalTable(_SchemaObject):
+    """CREATE EXTERNAL TABLE [schema].[name] (...) WITH (DATA_SOURCE = [ds], ...)."""
+
+    kind: ClassVar[str] = "EXTERNAL_TABLE"
+    _unordered: ClassVar[frozenset[str]] = frozenset({"reject_options"})
+    _exact: ClassVar[frozenset[str]] = frozenset({"location", "reject_options"})
+    _sparse: ClassVar[frozenset[str]] = frozenset(
+        {"schema_name", "object_name", "location", "file_format", "reject_options"}
+    )
+
+    columns: tuple[Column, ...]
+    data_source: str
+    schema_name: str | None = None
+    object_name: str | None = None
+    location: str | None = None
+    file_format: str | None = None
+    reject_options: Options = ()
+
+    def __post_init__(self) -> None:
+        where = f"EXTERNAL_TABLE {names.qualified(self.schema, self.name)}"
+        if not self.columns:
+            raise ValueError(f"{where} has no column")
+        dup = _duplicate(c.name for c in self.columns)
+        if dup is not None:
+            raise ValueError(f"{where} has two columns named {names.quote(dup)}")
+        if not self.data_source:
+            raise ValueError(f"{where}: DATA_SOURCE is required")
+
+
+ModelObject = (
+    Schema
+    | PartitionFunction
+    | PartitionScheme
+    | ExternalDataSource
+    | ExternalFileFormat
+    | AliasType
+    | TableType
+    | Sequence
+    | Synonym
+    | Table
+    | ExternalTable
+)
 
 _MODEL_CLASSES: dict[str, type] = {
     cls.__name__: cls
@@ -997,6 +1203,10 @@ _MODEL_CLASSES: dict[str, type] = {
         Check,
         Index,
         Schema,
+        PartitionFunction,
+        PartitionScheme,
+        ExternalDataSource,
+        ExternalFileFormat,
         AliasType,
         Sequence,
         Synonym,
@@ -1004,6 +1214,7 @@ _MODEL_CLASSES: dict[str, type] = {
         Table,
         UnversionedTable,
         TableType,
+        ExternalTable,
     )
 }
 
@@ -1147,7 +1358,7 @@ class Model(Mapping[str, ModelObject]):
         if not isinstance(data, dict):
             raise ValueError("canonical model JSON is an object of object keys")
         objects = [_revive(value) for value in data.values()]
-        if not all(isinstance(obj, Schema | _SchemaObject) for obj in objects):
+        if not all(isinstance(obj, DatabaseObject | _SchemaObject) for obj in objects):
             raise ValueError("canonical model JSON holds something that is not a schema object")
         model = cls(objects)
         if list(model._objects) != sorted(data):
@@ -1202,7 +1413,7 @@ class MutableModel(Model):
         return out
 
     def _obj_names(self, obj: ModelObject) -> list[tuple[tuple[str, str], str]]:
-        if isinstance(obj, Schema | AliasType | TableType):
+        if isinstance(obj, DatabaseObject | AliasType | TableType):
             return []
         schema_f = fold(obj.schema)
         entries: list[tuple[tuple[str, str], str]] = [((schema_f, fold(obj.name)), obj.key)]
@@ -1401,12 +1612,12 @@ class AlterColumnProperty(_Node):
 
 @dataclass(frozen=True, eq=False)
 class RebuildTable(_Node):
-    """ALTER TABLE ... REBUILD [PARTITION = ALL] WITH (DATA_COMPRESSION = NONE | ROW | PAGE), or
-    COLUMNSTORE | COLUMNSTORE_ARCHIVE for a table with a clustered columnstore index."""
+    """ALTER TABLE ... REBUILD [PARTITION = ALL | <n>] WITH (DATA_COMPRESSION = NONE | ROW | PAGE),
+    or COLUMNSTORE | COLUMNSTORE_ARCHIVE for a table with a clustered columnstore index."""
 
     _unordered: ClassVar[frozenset[str]] = frozenset({"exec_options"})
     _exact: ClassVar[frozenset[str]] = frozenset({"compression", "exec_options"})
-    _sparse: ClassVar[frozenset[str]] = frozenset({"all_partitions"})
+    _sparse: ClassVar[frozenset[str]] = frozenset({"all_partitions", "partition_number"})
 
     schema: str
     table: str
@@ -1414,10 +1625,18 @@ class RebuildTable(_Node):
     exec_options: Options = ()  # ONLINE, MAXDOP, SORT_IN_TEMPDB; not part of the model
     # PARTITION = ALL is written: the form for a partitioned table. The model changes the same way.
     all_partitions: bool = False
+    # PARTITION = <n>: updates only partition <n> in partition_compressions.
+    partition_number: int | None = None
 
     def __post_init__(self) -> None:
         if self.compression not in REBUILD_COMPRESSIONS:
             raise ValueError(f"DATA_COMPRESSION of a table cannot be {self.compression!r}")
+        if self.all_partitions and self.partition_number is not None:
+            raise ValueError("REBUILD cannot specify both PARTITION = ALL and a partition number")
+        if self.partition_number is not None and (
+            type(self.partition_number) is not int or self.partition_number < 1
+        ):
+            raise ValueError(f"partition number must be a positive integer, not {self.partition_number!r}")
 
 
 @dataclass(frozen=True, eq=False)
@@ -1544,9 +1763,108 @@ class UnmaskColumn(_Node):
     column: str
 
 
+@dataclass(frozen=True, eq=False)
+class CreatePartitionFunction(_Node):
+    function: PartitionFunction
+
+
+@dataclass(frozen=True, eq=False)
+class DropPartitionFunction(_Node):
+    name: str
+
+
+@dataclass(frozen=True, eq=False)
+class SplitPartitionFunction(_Node):
+    name: str
+    boundary: Expression
+
+
+@dataclass(frozen=True, eq=False)
+class MergePartitionFunction(_Node):
+    name: str
+    boundary: Expression
+
+
+@dataclass(frozen=True, eq=False)
+class CreatePartitionScheme(_Node):
+    scheme: PartitionScheme
+
+
+@dataclass(frozen=True, eq=False)
+class DropPartitionScheme(_Node):
+    name: str
+
+
+@dataclass(frozen=True, eq=False)
+class AlterPartitionSchemeNextUsed(_Node):
+    name: str
+    filegroup: str
+
+
+@dataclass(frozen=True, eq=False)
+class SwitchPartition(_Node):
+    source_schema: str
+    source_table: str
+    target_schema: str
+    target_table: str
+    source_partition: int | None = None
+    target_partition: int | None = None
+
+
+@dataclass(frozen=True, eq=False)
+class CreateExternalDataSource(_Node):
+    source: ExternalDataSource
+
+
+@dataclass(frozen=True, eq=False)
+class AlterExternalDataSource(_Node):
+    source: ExternalDataSource
+
+
+@dataclass(frozen=True, eq=False)
+class DropExternalDataSource(_Node):
+    name: str
+
+
+@dataclass(frozen=True, eq=False)
+class CreateExternalFileFormat(_Node):
+    file_format: ExternalFileFormat
+
+
+@dataclass(frozen=True, eq=False)
+class DropExternalFileFormat(_Node):
+    name: str
+
+
+@dataclass(frozen=True, eq=False)
+class CreateExternalTable(_Node):
+    table: ExternalTable
+
+
+@dataclass(frozen=True, eq=False)
+class DropExternalTable(_Node):
+    schema: str
+    name: str
+
+
 Operation = (
     CreateSchema
     | DropSchema
+    | CreatePartitionFunction
+    | DropPartitionFunction
+    | SplitPartitionFunction
+    | MergePartitionFunction
+    | CreatePartitionScheme
+    | DropPartitionScheme
+    | AlterPartitionSchemeNextUsed
+    | SwitchPartition
+    | CreateExternalDataSource
+    | AlterExternalDataSource
+    | DropExternalDataSource
+    | CreateExternalFileFormat
+    | DropExternalFileFormat
+    | CreateExternalTable
+    | DropExternalTable
     | CreateType
     | DropType
     | CreateSequence

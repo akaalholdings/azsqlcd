@@ -142,6 +142,68 @@ def _inline_cases() -> list[tuple[str, dict[str, bytes], list[str], set[str]]]:
             [],
             {"TREE_INVALID"},
         ),
+        (
+            "env_var_missing_broken",
+            with_config(
+                {
+                    "schema/external_data_sources/ed_lake.sql": (
+                        b"CREATE EXTERNAL DATA SOURCE [ed_lake]\n"
+                        b"WITH (TYPE = BLOB_STORAGE, LOCATION = N'${AZSQLCD_VAR_LAKE_URL}');\n"
+                    )
+                }
+            ),
+            ["ENV_VAR_MISSING schema/external_data_sources/ed_lake.sql:1"],
+            set(),
+        ),
+        (
+            "env_var_missing_near_miss",
+            {
+                "azsqlcd.toml": DEFAULT_CONFIG
+                + b'\n[env.dev.vars]\nLAKE_URL = "https://devlake.blob.core.windows.net"\n',
+                "schema/external_data_sources/ed_lake.sql": (
+                    b"CREATE EXTERNAL DATA SOURCE [ed_lake]\n"
+                    b"WITH (TYPE = BLOB_STORAGE, LOCATION = N'${AZSQLCD_VAR_LAKE_URL}');\n"
+                ),
+            },
+            [],
+            {"ENV_VAR_MISSING"},
+        ),
+        (
+            "env_var_mismatch_broken",
+            {
+                "azsqlcd.toml": DEFAULT_CONFIG
+                + b'\n[env.dev.vars]\nLAKE_URL = "https://devlake.blob.core.windows.net"\n'
+                + b'\n[env.prod]\nplan_identity = "plan"\ndeploy_identity = "deploy"\n'
+                + b'drift = "report"\nlock_timeout_ms = 5000\napplock_wait_s = 10\njob_timeout_minutes = 60\n'
+                + b'targets = [{ id = "sales-prod", server = "sql-sales-prod.database.windows.net", '
+                + b'database = "sales" }]\n'
+                + b'[env.prod.vars]\nLAKE_URL = "https://dev-lake.blob.core.windows.net"\n',
+                "schema/external_data_sources/ed_lake.sql": (
+                    b"CREATE EXTERNAL DATA SOURCE [ed_lake]\n"
+                    b"WITH (TYPE = BLOB_STORAGE, LOCATION = N'${AZSQLCD_VAR_LAKE_URL}');\n"
+                ),
+            },
+            ["ENV_VAR_MISMATCH azsqlcd.toml:1"],
+            set(),
+        ),
+        (
+            "env_var_mismatch_near_miss",
+            {
+                "azsqlcd.toml": DEFAULT_CONFIG
+                + b'\n[env.dev.vars]\nLAKE_URL = "https://devlake.blob.core.windows.net"\n'
+                + b'\n[env.prod]\nplan_identity = "plan"\ndeploy_identity = "deploy"\n'
+                + b'drift = "report"\nlock_timeout_ms = 5000\napplock_wait_s = 10\njob_timeout_minutes = 60\n'
+                + b'targets = [{ id = "sales-prod", server = "sql-sales-prod.database.windows.net", '
+                + b'database = "sales" }]\n'
+                + b'[env.prod.vars]\nLAKE_URL = "https://prodlake.blob.core.windows.net"\n',
+                "schema/external_data_sources/ed_lake.sql": (
+                    b"CREATE EXTERNAL DATA SOURCE [ed_lake]\n"
+                    b"WITH (TYPE = BLOB_STORAGE, LOCATION = N'${AZSQLCD_VAR_LAKE_URL}');\n"
+                ),
+            },
+            [],
+            {"ENV_VAR_MISMATCH"},
+        ),
     ]
 
 
@@ -186,6 +248,7 @@ def test_the_severity_of_a_finding_is_the_severity_of_its_code():
         "DRP003",
         "DIR002",
         "MODULE_CASE",
+        "ENV_VAR_MISMATCH",
     }
     assert set(CODES.values()) == {"error", "warning"}
     for case in CASES:

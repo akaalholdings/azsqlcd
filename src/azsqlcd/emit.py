@@ -36,11 +36,18 @@ from azsqlcd.model import (
     AliasType,
     AlterColumn,
     AlterColumnProperty,
+    AlterExternalDataSource,
+    AlterPartitionSchemeNextUsed,
     AlterSequence,
     Check,
     Column,
     Constraint,
+    CreateExternalDataSource,
+    CreateExternalFileFormat,
+    CreateExternalTable,
     CreateIndex,
+    CreatePartitionFunction,
+    CreatePartitionScheme,
     CreateSchema,
     CreateSequence,
     CreateSynonym,
@@ -49,22 +56,33 @@ from azsqlcd.model import (
     DefaultConstraint,
     DropColumn,
     DropConstraint,
+    DropExternalDataSource,
+    DropExternalFileFormat,
+    DropExternalTable,
     DropIndex,
+    DropPartitionFunction,
+    DropPartitionScheme,
     DropSchema,
     DropSequence,
     DropSynonym,
     DropTable,
     DropType,
     Expression,
+    ExternalDataSource,
+    ExternalFileFormat,
+    ExternalTable,
     ForeignKey,
     Index,
     KeyColumn,
     MaskColumn,
+    MergePartitionFunction,
     Model,
     ModelObject,
     Operation,
     Options,
     Partition,
+    PartitionFunction,
+    PartitionScheme,
     Place,
     PrimaryKey,
     RebuildTable,
@@ -72,6 +90,8 @@ from azsqlcd.model import (
     Schema,
     Sequence,
     SetSystemVersioning,
+    SplitPartitionFunction,
+    SwitchPartition,
     Synonym,
     Table,
     TableType,
@@ -185,9 +205,40 @@ def _name_list(names: Iterable[str]) -> str:
     return "(" + ", ".join(quote(name) for name in names) + ")"
 
 
-def _with(options: Options, exec_options: Options = ()) -> str:
-    """' WITH (...)' with the model options, then the execution options, each in name order."""
+def _partition_ranges(numbers: Iterable[int]) -> str:
+    ordered = sorted(numbers)
+    ranges: list[str] = []
+    start = prev = ordered[0]
+    for num in ordered[1:]:
+        if num == prev + 1:
+            prev = num
+        else:
+            ranges.append(f"{start} TO {prev}" if prev > start else str(start))
+            start = prev = num
+    ranges.append(f"{start} TO {prev}" if prev > start else str(start))
+    return ", ".join(ranges)
+
+
+def _partition_compression_items(compressions: tuple[tuple[int, str], ...]) -> list[str]:
+    if not compressions:
+        return []
+    by_val: dict[str, list[int]] = {}
+    for part_num, comp in sorted(compressions):
+        by_val.setdefault(comp, []).append(part_num)
+    return [
+        f"DATA_COMPRESSION = {comp} ON PARTITIONS ({_partition_ranges(parts)})"
+        for comp, parts in sorted(by_val.items(), key=lambda pair: (min(pair[1]), pair[0]))
+    ]
+
+
+def _with(
+    options: Options,
+    exec_options: Options = (),
+    partition_compressions: tuple[tuple[int, str], ...] = (),
+) -> str:
+    """' WITH (...)' with the model options, per-partition compressions, then execution options."""
     items = [f"{name} = {value}" for name, value in sorted(options)]
+    items += _partition_compression_items(partition_compressions)
     execution = dict(exec_options)
     if len(execution) != len(exec_options):
         raise ValueError("an execution option is given twice")
@@ -276,7 +327,7 @@ def _constraint(constraint: Constraint, in_type: bool, exec_options: Options = (
     if isinstance(constraint, PrimaryKey | Unique):
         kind = "PRIMARY KEY" if isinstance(constraint, PrimaryKey) else "UNIQUE"
         clustering = "CLUSTERED" if constraint.clustered else "NONCLUSTERED"
-        options = _with(constraint.options, exec_options)
+        options = _with(constraint.options, exec_options, constraint.partition_compressions)
         place = f" {_on(constraint.on)}" if constraint.on is not None else ""
         return f"{named}{kind} {clustering} {_key_columns(constraint.columns)}{options}{place}"
     if exec_options:
@@ -320,7 +371,7 @@ def _index_clauses(index: Index, exec_options: Options) -> list[str]:
         clauses.append(f"INCLUDE {_name_list(index.included)}")
     if index.filter is not None:
         clauses.append(f"WHERE {_expression(index.filter)}")
-    options = _with(index.options, exec_options)
+    options = _with(index.options, exec_options, index.partition_compressions)
     if options:
         clauses.append(options.strip())
     if index.on is not None:
@@ -382,9 +433,14 @@ def _versioning_on(history_schema: str, history_table: str, retention: tuple[int
     return f"SYSTEM_VERSIONING = ON (HISTORY_TABLE = {history}{_retention(retention)})"
 
 
-def _table_options(temporal: Temporal | None, compression: str | None) -> str:
+def _table_options(
+    temporal: Temporal | None,
+    compression: str | None,
+    partition_compressions: tuple[tuple[int, str], ...] = (),
+) -> str:
     """'\nWITH (...)': the compression of the heap, then the versioning; '' when there is neither."""
     options = [] if compression is None else [f"DATA_COMPRESSION = {compression}"]
+    options += _partition_compression_items(partition_compressions)
     if temporal is not None:
         options.append(_versioning_on(temporal.history_schema, temporal.history_table, temporal.retention))
     return f"\nWITH ({', '.join(options)})" if options else ""
@@ -396,12 +452,85 @@ def _cache(cached: bool, size: int | None) -> str:
     return "NO CACHE" if not cached else "CACHE" if size is None else f"CACHE {_int(size)}"
 
 
+def _external_data_source_opts(obj: ExternalDataSource, *, include_type: bool = True) -> str:
+    parts: list[str] = []
+    if include_type and obj.source_type is not None:
+        parts.append(f"TYPE = {obj.source_type}")
+    parts.append(f"LOCATION = {sql_literal(obj.location)}")
+    if obj.database_name is not None:
+        parts.append(f"DATABASE_NAME = {sql_literal(obj.database_name)}")
+    if obj.credential is not None:
+        parts.append(f"CREDENTIAL = {quote(obj.credential)}")
+    if obj.shard_map_name is not None:
+        parts.append(f"SHARD_MAP_NAME = {sql_literal(obj.shard_map_name)}")
+    if obj.pushdown is not None:
+        parts.append(f"PUSHDOWN = {obj.pushdown}")
+    return ", ".join(parts)
+
+
+def _external_file_format_opts(obj: ExternalFileFormat) -> str:
+    parts = [f"FORMAT_TYPE = {obj.format_type}"]
+    fmt_opts: list[str] = []
+    top_opts: list[str] = []
+    for k, v in sorted(obj.options):
+        if k.startswith("FORMAT_OPTIONS."):
+            sub = k.removeprefix("FORMAT_OPTIONS.")
+            if v.startswith("str:"):
+                fmt_opts.append(f"{sub} = {sql_literal(v[4:])}")
+            elif v.startswith("num:"):
+                fmt_opts.append(f"{sub} = {v[4:]}")
+            elif v.startswith("kw:"):
+                fmt_opts.append(f"{sub} = {v[3:]}")
+            else:
+                raise ValueError(f"cannot write format option {k} = {v!r}")
+        else:
+            val = v[4:] if v.startswith("str:") else v
+            top_opts.append(f"{k} = {sql_literal(val)}")
+    if fmt_opts:
+        parts.append(f"FORMAT_OPTIONS ({', '.join(fmt_opts)})")
+    parts.extend(top_opts)
+    return ", ".join(parts)
+
+
 def _create(obj: ModelObject) -> str:
     """The CREATE statement of an object, without ';'. A table carries its indexes inline."""
     match obj:
         case Schema():
             owner = "" if obj.owner is None else f" AUTHORIZATION {quote(obj.owner)}"
             return f"CREATE SCHEMA {quote(obj.name)}{owner}"
+        case PartitionFunction():
+            vals = ", ".join(_expression(b) for b in obj.boundaries)
+            return (
+                f"CREATE PARTITION FUNCTION {quote(obj.name)} ({_type(obj.input_type)})\n"
+                f"AS RANGE {obj.range_side} FOR VALUES ({vals})"
+            )
+        case PartitionScheme():
+            if obj.all_to is not None:
+                target = f"ALL TO ({quote(obj.all_to)})"
+            else:
+                target = f"TO ({', '.join(quote(fg) for fg in obj.filegroups)})"
+            return f"CREATE PARTITION SCHEME {quote(obj.name)}\nAS PARTITION {quote(obj.function)}\n{target}"
+        case ExternalDataSource():
+            return f"CREATE EXTERNAL DATA SOURCE {quote(obj.name)}\nWITH ({_external_data_source_opts(obj)})"
+        case ExternalFileFormat():
+            return f"CREATE EXTERNAL FILE FORMAT {quote(obj.name)}\nWITH ({_external_file_format_opts(obj)})"
+        case ExternalTable():
+            cols = ",\n".join(_INDENT + _column(c, False) for c in obj.columns)
+            wparts = [f"DATA_SOURCE = {quote(obj.data_source)}"]
+            if obj.schema_name is not None:
+                wparts.append(f"SCHEMA_NAME = {sql_literal(obj.schema_name)}")
+            if obj.object_name is not None:
+                wparts.append(f"OBJECT_NAME = {sql_literal(obj.object_name)}")
+            if obj.location is not None:
+                wparts.append(f"LOCATION = {sql_literal(obj.location)}")
+            if obj.file_format is not None:
+                wparts.append(f"FILE_FORMAT = {quote(obj.file_format)}")
+            for rk, rv in sorted(obj.reject_options):
+                wparts.append(f"{rk} = {rv}")
+            return (
+                f"CREATE EXTERNAL TABLE {qualified(obj.schema, obj.name)} (\n{cols}\n)\n"
+                f"WITH ({', '.join(wparts)})"
+            )
         case AliasType():
             name = qualified(obj.schema, obj.name)
             return f"CREATE TYPE {name} FROM {_type(obj.base)} {_nullability(obj.nullable)}"
@@ -424,7 +553,7 @@ def _create(obj: ModelObject) -> str:
                     f"{obj.key} has period columns and versioning is off: it has no CREATE TABLE"
                 )
             place = f"\n{_on(obj.on)}" if obj.on is not None else ""
-            options = _table_options(obj.temporal, obj.compression)
+            options = _table_options(obj.temporal, obj.compression, obj.partition_compressions)
             return f"CREATE TABLE {qualified(obj.schema, obj.name)} {_body(obj)}{place}{options}"
         case _:
             assert_never(obj)
@@ -472,6 +601,44 @@ def _statement(op: Operation) -> str:
     match op:
         case CreateSchema():
             return _create(op.schema)
+        case CreatePartitionFunction():
+            return _create(op.function)
+        case DropPartitionFunction():
+            return f"DROP PARTITION FUNCTION {quote(op.name)}"
+        case SplitPartitionFunction():
+            return f"ALTER PARTITION FUNCTION {quote(op.name)}() SPLIT RANGE ({_expression(op.boundary)})"
+        case MergePartitionFunction():
+            return f"ALTER PARTITION FUNCTION {quote(op.name)}() MERGE RANGE ({_expression(op.boundary)})"
+        case CreatePartitionScheme():
+            return _create(op.scheme)
+        case DropPartitionScheme():
+            return f"DROP PARTITION SCHEME {quote(op.name)}"
+        case AlterPartitionSchemeNextUsed():
+            return f"ALTER PARTITION SCHEME {quote(op.name)} NEXT USED {quote(op.filegroup)}"
+        case SwitchPartition():
+            src_p = "" if op.source_partition is None else f" PARTITION {_int(op.source_partition)}"
+            dst_p = "" if op.target_partition is None else f" PARTITION {_int(op.target_partition)}"
+            return (
+                f"ALTER TABLE {qualified(op.source_schema, op.source_table)} SWITCH{src_p} "
+                f"TO {qualified(op.target_schema, op.target_table)}{dst_p}"
+            )
+        case CreateExternalDataSource():
+            return _create(op.source)
+        case AlterExternalDataSource():
+            return (
+                f"ALTER EXTERNAL DATA SOURCE {quote(op.source.name)} "
+                f"SET {_external_data_source_opts(op.source, include_type=False)}"
+            )
+        case DropExternalDataSource():
+            return f"DROP EXTERNAL DATA SOURCE {quote(op.name)}"
+        case CreateExternalFileFormat():
+            return _create(op.file_format)
+        case DropExternalFileFormat():
+            return f"DROP EXTERNAL FILE FORMAT {quote(op.name)}"
+        case CreateExternalTable():
+            return _create(op.table)
+        case DropExternalTable():
+            return f"DROP EXTERNAL TABLE {qualified(op.schema, op.name)}"
         case CreateType():
             return _create(op.type)
         case CreateSequence():
@@ -516,7 +683,12 @@ def _statement(op: Operation) -> str:
             if any(name not in allowed for name, _ in op.exec_options):
                 raise ValueError("REBUILD takes the execution options ONLINE, MAXDOP and SORT_IN_TEMPDB only")
             options = _with((("DATA_COMPRESSION", op.compression),), op.exec_options)
-            partitions = " PARTITION = ALL" if op.all_partitions else ""
+            if op.all_partitions:
+                partitions = " PARTITION = ALL"
+            elif op.partition_number is not None:
+                partitions = f" PARTITION = {_int(op.partition_number)}"
+            else:
+                partitions = ""
             return f"ALTER TABLE {qualified(op.schema, op.table)} REBUILD{partitions}{options}"
         case DropColumn():
             return f"ALTER TABLE {qualified(op.schema, op.table)} DROP COLUMN {quote(op.column)}"
@@ -603,12 +775,17 @@ def emit_create_script(model: Model) -> list[str]:
     tables = of(Table)
     operations: list[Operation] = [
         *(CreateSchema(schema) for schema in of(Schema)),
+        *(CreatePartitionFunction(pf) for pf in of(PartitionFunction)),
+        *(CreatePartitionScheme(ps) for ps in of(PartitionScheme)),
+        *(CreateExternalDataSource(ds) for ds in of(ExternalDataSource)),
+        *(CreateExternalFileFormat(ff) for ff in of(ExternalFileFormat)),
         *(CreateType(alias) for alias in of(AliasType)),
         *(CreateType(table_type) for table_type in of(TableType)),
         *(CreateSequence(sequence) for sequence in of(Sequence)),
         *(CreateTable(alone(table)) for table in tables),
         *(CreateIndex(t.schema, t.name, index) for t in tables for index in _ordered_indexes(t.indexes)),
         *(AddConstraint(t.schema, t.name, key) for t in tables for key in foreign_keys(t)),
+        *(CreateExternalTable(et) for et in of(ExternalTable)),
         *(CreateSynonym(synonym) for synonym in of(Synonym)),
     ]
     return [emit_operation(op) for op in operations]

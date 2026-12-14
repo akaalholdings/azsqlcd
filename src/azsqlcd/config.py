@@ -19,7 +19,7 @@ from __future__ import annotations
 import functools
 import re
 import tomllib
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -170,10 +170,14 @@ class Product:
 
 def out_of_scope(scope: Scope | None, key: str) -> str | None:
     """Why the object of a key is not managed under the scope; None when it is. With no [scope]
-    every object is in scope. The key of a schema is in scope when the schema is managed."""
+    every object is in scope. Database-scoped objects (partition functions/schemes, external data
+    sources/file formats) have no schema and remain in scope. The key of a schema is in scope when
+    the schema is managed."""
     if scope is None:
         return None
-    _, schema, name = names.parse_object_key(key)
+    kind, schema, name = names.parse_object_key(key)
+    if kind in names.DATABASE_SCOPED_KINDS:
+        return None
     owner = name if schema is None else schema
     if fold(owner) in {fold(item) for item in scope.exclude}:
         return f"the schema {names.quote(owner)} is in [scope] exclude"
@@ -235,6 +239,13 @@ class Environment:
     auth: str = AUTH_OIDC
     # patterns schema.name of objects that this environment does not manage (for_env)
     not_managed: tuple[str, ...] = ()
+    # non-secret per-environment placeholder values ([env.<name>.vars]) for external data sources
+    # and environment-specific security principals, referenced as ${AZSQLCD_VAR_<NAME>}.
+    vars: tuple[tuple[str, str], ...] = ()
+
+    @property
+    def vars_map(self) -> dict[str, str]:
+        return dict(self.vars)
 
 
 @dataclass(frozen=True)
@@ -346,6 +357,59 @@ def _reject_secret_keys(value: object, path: str) -> None:
             _reject_secret_keys(inner, f"{path}[{i}]")
 
 
+_ENV_VAR_NAME = re.compile(r"[A-Z][A-Z0-9_]*")
+_ENV_VAR_REF = re.compile(r"\$\{AZSQLCD_VAR_([A-Z][A-Z0-9_]*)\}")
+_NONPROD_TOKEN = re.compile(r"(?:^|[^a-z0-9])(dev|test|sandbox|uat)(?:$|[^a-z0-9])", re.IGNORECASE)
+
+
+def find_env_var_refs(text: str) -> list[str]:
+    """Unique ${AZSQLCD_VAR_<NAME>} placeholder names referenced in text, in first-seen order."""
+    return list(dict.fromkeys(_ENV_VAR_REF.findall(text)))
+
+
+def resolve_env_vars(
+    text: str, env_vars: Mapping[str, str] | tuple[tuple[str, str], ...], env_name: str, *, where: str = ""
+) -> str:
+    """Substitute ${AZSQLCD_VAR_<NAME>} placeholders using env_vars; refuse if any is undefined."""
+    mapping = dict(env_vars) if not isinstance(env_vars, dict) else env_vars
+    missing = [name for name in find_env_var_refs(text) if name not in mapping]
+    if missing:
+        prefix = f"{where}: " if where else ""
+        raise refused(
+            "ENV_VAR_MISSING",
+            f"{prefix}[env.{env_name}.vars] does not define {', '.join(missing)}",
+            environment=env_name,
+            missing=missing,
+        )
+    return _ENV_VAR_REF.sub(lambda m: mapping[m.group(1)], text)
+
+
+def prod_env_var_warnings(env_vars: dict[str, str] | tuple[tuple[str, str], ...]) -> list[tuple[str, str]]:
+    """(var_name, token) pairs where a prod env var value looks like a lower-environment name."""
+    mapping = dict(env_vars) if not isinstance(env_vars, dict) else env_vars
+    found: list[tuple[str, str]] = []
+    for name, value in sorted(mapping.items()):
+        match = _NONPROD_TOKEN.search(value)
+        if match:
+            found.append((name, match.group(1).lower()))
+    return found
+
+
+def _env_vars(raw: object, path: str) -> tuple[tuple[str, str], ...]:
+    if raw is None:
+        return ()
+    table = _dict(raw, path)
+    out: list[tuple[str, str]] = []
+    for key, value in sorted(table.items()):
+        kpath = f"{path}.{key}"
+        if not _ENV_VAR_NAME.fullmatch(key):
+            raise _fail(kpath, "variable names must match [A-Z][A-Z0-9_]*")
+        if not isinstance(value, str) or not value or not value.isprintable():
+            raise _fail(kpath, "must be a non-empty printable string")
+        out.append((key, value))
+    return tuple(out)
+
+
 def _environment(
     name: str, raw: object, identities: dict[str, str], seen_ids: set[str], suffixes: tuple[str, ...]
 ) -> Environment:
@@ -359,7 +423,7 @@ def _environment(
         "job_timeout_minutes",
         "targets",
     )
-    table = _table(raw, path, required, ("gated", "auth", "not_managed"))
+    table = _table(raw, path, required, ("gated", "auth", "not_managed", "vars"))
     for key in ("plan_identity", "deploy_identity"):
         if _str(table, key, path) not in identities:
             raise _fail(f"{path}.{key}", "names an identity that is not in [identities]")
@@ -404,6 +468,7 @@ def _environment(
         targets=tuple(targets),
         auth=auth,
         not_managed=_patterns(table, "not_managed", path),
+        vars=_env_vars(table.get("vars"), f"{path}.vars"),
     )
 
 
