@@ -52,11 +52,20 @@ from azsqlcd import (
     products,
     release,
     runner,
+    security,
     state,
     tables,
     trace,
 )
-from azsqlcd.config import ENVIRONMENTS, Config, for_env, load_config, resolve_target, targets_matrix
+from azsqlcd.config import (
+    ENVIRONMENTS,
+    Config,
+    for_env,
+    load_config,
+    resolve_target,
+    security_client_id,
+    targets_matrix,
+)
 from azsqlcd.errors import Exit, ToolError, refused, retry_safe, unknown
 from azsqlcd.session import (
     AUTH_SQL,
@@ -658,7 +667,32 @@ def _cmd_products(call: _Call) -> None:
 
 
 def _cmd_setup_sql(call: _Call) -> None:
-    call.say(state.setup_sql(_root_config(call.args.root), call.args.env, call.args.target))
+    cfg = _root_config(call.args.root)
+    if call.args.security:
+        if not cfg.security.enabled:
+            raise refused(
+                "SECURITY_DISABLED",
+                "[security] enabled is false in azsqlcd.toml; set enabled = true under [security] "
+                "before generating the security setup script",
+            )
+        resolve_target(cfg, call.args.env, call.args.target)
+        client_id = security_client_id(cfg, call.args.env)
+        if client_id is None:
+            raise refused(
+                "CONFIG_INVALID",
+                f"no security_identity is configured for environment {call.args.env!r}",
+                key=f"env.{call.args.env}.security_identity",
+            )
+        call.say(
+            security.setup_security_sql(
+                cfg.project.name,
+                call.args.env,
+                client_id,
+                mode=cfg.security.mode,
+            )
+        )
+        return
+    call.say(state.setup_sql(cfg, call.args.env, call.args.target))
 
 
 # ------------------------------------------------------------------ plan and deploy
@@ -967,8 +1001,26 @@ def _cmd_deploy(call: _Call) -> None:
     args = call.args
     out = _out_dir(call)
     bundle, config = _release(call)
-    expected = None if args.inline_plan else _expected_plan(args.expect_plan_file)
     sessions = _sessions(call, config)
+    if args.security:
+        _run(
+            call,
+            out,
+            lambda: runner.deploy_security(
+                bundle,
+                config,
+                args.env,
+                args.target,
+                session_factory=sessions,
+                token_provider=_token_provider(call),
+                audit=_audit(call),
+                tool_version=__version__,
+                tool_digest=release.tool_digest(),
+            ),
+            plan_file=False,
+        )
+        return
+    expected = None if args.inline_plan else _expected_plan(args.expect_plan_file)
     _run(
         call,
         out,
@@ -1561,6 +1613,11 @@ def parsers() -> tuple[argparse.ArgumentParser, dict[str, argparse.ArgumentParse
     setup = add("setup-sql", _cmd_setup_sql, root, help="print the script that an administrator runs once")
     setup.add_argument("--env", required=True, metavar="E", help="environment of azsqlcd.toml")
     setup.add_argument("--target", required=True, metavar="T", help="target id of azsqlcd.toml")
+    setup.add_argument(
+        "--security",
+        action="store_true",
+        help="print the opt-in least-privilege security setup script ([security] enabled = true)",
+    )
 
     planned = add("plan", _cmd_plan, root, target, help="read-only plan of a release for a target")
     planned.add_argument(
@@ -1582,9 +1639,14 @@ def parsers() -> tuple[argparse.ArgumentParser, dict[str, argparse.ArgumentParse
     )
 
     deploy = add("deploy", _cmd_deploy, bundle, target, help="apply a release to a target")
-    which = deploy.add_mutually_exclusive_group(required=True)
+    which = deploy.add_mutually_exclusive_group(required=False)
     which.add_argument("--expect-plan-file", metavar="FILE", help="plan.json of the plan job")
     which.add_argument("--inline-plan", action="store_true", help="plan under the lock (not gated only)")
+    deploy.add_argument(
+        "--security",
+        action="store_true",
+        help="apply declarative security files under schema/security/ using the security identity",
+    )
     deploy.add_argument("--out", required=True, metavar="DIR", help="directory for report.json")
     deploy.add_argument(
         "--approved-by", metavar="LOGINS", help="who approved the run, for the run row (audit)"
@@ -1728,6 +1790,12 @@ def parse(argv: Sequence[str] | None = None) -> argparse.Namespace:
                 commands["plan"].error(f"the following arguments are required: --{flag}")
     if args.command == "plan" and args.connect_only and (args.bundle is None) != (args.digest is None):
         commands["plan"].error("--bundle and --digest are given together")
+    if args.command == "deploy" and not args.security:
+        if args.expect_plan_file is None and not args.inline_plan:
+            commands["deploy"].error(
+                "one of the arguments --expect-plan-file --inline-plan is required "
+                "(unless --security is given)"
+            )
     return args
 
 

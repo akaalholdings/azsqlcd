@@ -15,7 +15,7 @@ import re
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 
-from azsqlcd import chain, config, lex, modules, names, release
+from azsqlcd import chain, config, lex, modules, names, release, security
 from azsqlcd.errors import ToolError, refused
 from azsqlcd.lex import Tok
 
@@ -117,7 +117,13 @@ CODES: dict[str, str] = {
     "OUT_OF_SCOPE": ERROR,  # an object file for an object that [scope] of azsqlcd.toml does not manage
     "PRODUCT_OVERLAP": ERROR,  # an object file that the patterns of two [products.<name>] match
     "ENV_VAR_MISSING": ERROR,  # ${AZSQLCD_VAR_<NAME>} referenced in SQL but missing from an [env.<e>.vars]
+    "ENV_VAR_INVALID": ERROR,  # malformed ${...} placeholder or control characters in [env.<e>.vars]
     "ENV_VAR_MISMATCH": WARNING,  # [env.prod.vars] value holds a lower-environment name token
+    "SEC000": ERROR,  # schema/security/ files exist while [security] enabled = false
+    "SEC001": ERROR,  # invalid declarative security file syntax or layout
+    "SEC002": ERROR,  # duplicate or conflicting declarative security declarations
+    "SECURITY_PASSWORD_FORBIDDEN": ERROR,  # SQL password / WITHOUT LOGIN / FOR LOGIN in schema/security/
+    "SECURITY_ESCALATION_FORBIDDEN": ERROR,  # forbidden high-privilege role or permission in schema/security/
     "DIR001": ERROR,
     "DIR002": WARNING,
     "TMB002": ERROR,
@@ -1882,7 +1888,12 @@ def _path_findings(files: Mapping[str, bytes], table_file_check: TableFileCheck 
             )
             continue
         kind = _kind(path)
-        known = path in (chain.SUM_PATH, chain.TOMBSTONES_PATH) or _is_migration(path) or kind is not None
+        known = (
+            path in (chain.SUM_PATH, chain.TOMBSTONES_PATH)
+            or _is_migration(path)
+            or kind is not None
+            or security.is_security_path(path)
+        )
         if root in ("schema", "migrations") and not known:
             out.append(
                 _finding(
@@ -2284,6 +2295,8 @@ def _env_var_findings(files: Mapping[str, bytes], cfg: config.Config | None) -> 
                 )
             )
     for path in sorted(files):
+        if security.is_security_path(path):
+            continue
         if not (path.startswith("schema/") or path.startswith("migrations/")):
             continue
         if not path.endswith(".sql"):
@@ -2348,7 +2361,20 @@ def lint_repo(
     out += _scope_findings(files, parsed, None if found is None else found.scope)
     out += _product_findings(files, parsed, found)
     out += _env_var_findings(files, found)
+    sec_enabled = found is not None and found.security.enabled
+    env_vars_by_env = (
+        {e_name: e_obj.vars_map for e_name, e_obj in found.env.items()} if found is not None else {}
+    )
+    for sf in security.lint_security(files, enabled=sec_enabled, env_vars_by_env=env_vars_by_env):
+        # Avoid duplicating ENV_VAR_MISMATCH already emitted by _env_var_findings for azsqlcd.toml
+        if sf.code == "ENV_VAR_MISMATCH" and any(
+            f.code == "ENV_VAR_MISMATCH" and f.path == _CONFIG_PATH for f in out
+        ):
+            continue
+        out.append(Finding(sf.code, sf.severity, sf.path, sf.line, sf.message))
     for path in files:
+        if security.is_security_path(path) and sec_enabled:
+            continue  # security.lint_security already checks SECRET_LITERAL / SECURITY_PASSWORD_FORBIDDEN
         out += secret_findings(path, files[path])
     out += _path_findings(files, table_file_check)
     out += _chain_findings(files, parsed)

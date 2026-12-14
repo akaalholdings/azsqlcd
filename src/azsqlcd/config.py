@@ -56,6 +56,11 @@ AUTH_OIDC, AUTH_MANAGED_IDENTITY = "oidc", "managed-identity"
 SCHEMA_OWNER_DEPLOY_USER, SCHEMA_OWNER_DBA_PRECREATED = "deploy_user", "dba_precreated"
 SCHEMA_OWNER_POLICIES = (SCHEMA_OWNER_DEPLOY_USER, SCHEMA_OWNER_DBA_PRECREATED)
 
+# [security] mode: separate_identity uses a dedicated security identity (least privilege);
+# shared_deploy_identity applies security DDL with the deploy identity.
+SECURITY_MODE_SEPARATE, SECURITY_MODE_SHARED = "separate_identity", "shared_deploy_identity"
+SECURITY_MODES = (SECURITY_MODE_SEPARATE, SECURITY_MODE_SHARED)
+
 _EXAMPLE_TARGETS = (
     'targets = [{ id = "example-dev", server = "sql-example-dev.database.windows.net", '
     'database = "example" }]'
@@ -245,10 +250,21 @@ class Environment:
     # non-secret per-environment placeholder values ([env.<name>.vars]) for external data sources
     # and environment-specific security principals, referenced as ${AZSQLCD_VAR_<NAME>}.
     vars: tuple[tuple[str, str], ...] = ()
+    # optional per-environment identity name in [identities] for security deploys
+    security_identity: str | None = None
 
     @property
     def vars_map(self) -> dict[str, str]:
         return dict(self.vars)
+
+
+@dataclass(frozen=True)
+class SecurityConfig:
+    """Opt-in [security] table of azsqlcd.toml."""
+
+    enabled: bool = False
+    mode: str = SECURITY_MODE_SEPARATE
+    security_identity: str | None = None
 
 
 @dataclass(frozen=True)
@@ -260,6 +276,7 @@ class Config:
     unmanaged_dependants: tuple[str, ...]  # [ack] unmanaged_dependants, text as written
     scope: Scope | None = None  # None: no [scope] table, every schema is managed
     products: tuple[Product, ...] = ()  # in name order; () without [products]
+    security: SecurityConfig = SecurityConfig()
 
 
 def _fail(path: str, problem: str) -> ToolError:
@@ -426,10 +443,15 @@ def _environment(
         "job_timeout_minutes",
         "targets",
     )
-    table = _table(raw, path, required, ("gated", "auth", "not_managed", "vars"))
+    table = _table(raw, path, required, ("gated", "auth", "not_managed", "vars", "security_identity"))
     for key in ("plan_identity", "deploy_identity"):
         if _str(table, key, path) not in identities:
             raise _fail(f"{path}.{key}", "names an identity that is not in [identities]")
+    security_identity: str | None = None
+    if "security_identity" in table:
+        security_identity = _str(table, "security_identity", path)
+        if security_identity not in identities:
+            raise _fail(f"{path}.security_identity", "names an identity that is not in [identities]")
     if _str(table, "drift", path) not in ("report", "block"):
         raise _fail(f"{path}.drift", "must be 'report' or 'block'")
     auth = table.get("auth", AUTH_OIDC)
@@ -472,6 +494,7 @@ def _environment(
         auth=auth,
         not_managed=_patterns(table, "not_managed", path),
         vars=_env_vars(table.get("vars"), f"{path}.vars"),
+        security_identity=security_identity,
     )
 
 
@@ -483,7 +506,7 @@ def load_config(text: str) -> Config:
     except tomllib.TOMLDecodeError as e:
         raise refused("CONFIG_INVALID", f"azsqlcd.toml is not valid TOML: {e}") from None
     _reject_secret_keys(doc, "")
-    _table(doc, "", ("project", "identities", "env"), ("unmanaged", "ack", "scope", "products"))
+    _table(doc, "", ("project", "identities", "env"), ("unmanaged", "ack", "scope", "products", "security"))
 
     p = _table(
         doc["project"],
@@ -556,6 +579,30 @@ def load_config(text: str) -> Config:
             raise _fail(f"unmanaged.objects[{i}]", "is listed more than once")
     ack = _table(doc.get("ack", {}), "ack", (), ("unmanaged_dependants",))
     scope = _scope(doc["scope"]) if "scope" in doc else None
+    sec_cfg = SecurityConfig()
+    if "security" in doc:
+        s = _table(doc["security"], "security", (), ("enabled", "mode", "security_identity"))
+        s_enabled = _bool(s, "enabled", "security") if "enabled" in s else False
+        s_mode = _str(s, "mode", "security") if "mode" in s else SECURITY_MODE_SEPARATE
+        if s_mode not in SECURITY_MODES:
+            raise _fail(
+                "security.mode",
+                f"must be '{SECURITY_MODE_SEPARATE}' or '{SECURITY_MODE_SHARED}'",
+            )
+        s_identity: str | None = None
+        if "security_identity" in s:
+            s_identity = _str(s, "security_identity", "security")
+            if s_identity not in identities:
+                raise _fail("security.security_identity", "names an identity that is not in [identities]")
+        if s_enabled and s_mode == SECURITY_MODE_SEPARATE:
+            for env_name, environment in env.items():
+                if environment.security_identity is None and s_identity is None:
+                    raise _fail(
+                        f"env.{env_name}.security_identity",
+                        "is required when [security] enabled = true and mode = 'separate_identity' "
+                        "(or set security_identity under [security])",
+                    )
+        sec_cfg = SecurityConfig(enabled=s_enabled, mode=s_mode, security_identity=s_identity)
     for name, environment in env.items():
         if scope is not None:
             _check_pattern_schemas(scope, environment.not_managed, f"env.{name}.not_managed")
@@ -567,6 +614,7 @@ def load_config(text: str) -> Config:
         unmanaged_dependants=_strings(ack, "unmanaged_dependants", "ack"),
         scope=scope,
         products=_products(doc["products"], scope) if "products" in doc else (),
+        security=sec_cfg,
     )
 
 
@@ -737,12 +785,36 @@ def resolve_target(config: Config, env: str, target_id: str) -> tuple[Environmen
     return environment, target
 
 
+def security_client_id(config: Config, env: str) -> str | None:
+    """Resolved client id for security deploys in env; None when [security] enabled is false."""
+    if not config.security.enabled:
+        return None
+    environment = config.env.get(env)
+    if environment is None:
+        raise refused("ENV_NOT_CONFIGURED", f"azsqlcd.toml has no [env.{env}]", environment=env)
+    name = environment.security_identity or config.security.security_identity
+    if name is None:
+        if config.security.mode == SECURITY_MODE_SHARED:
+            name = environment.deploy_identity
+        else:
+            return None
+    return config.identities[name]
+
+
 def targets_matrix(config: Config, env: str) -> list[dict[str, str | bool]]:
     """One row per target of the environment, for the workflow matrix. Client ids are resolved.
     auth: how the jobs of the row sign in (oidc or managed-identity), with the same identities."""
     environment = config.env.get(env)
     if environment is None:
         raise refused("ENV_NOT_CONFIGURED", f"azsqlcd.toml has no [env.{env}]", environment=env)
+    sec_extra: dict[str, str | bool] = {}
+    if config.security.enabled:
+        sec_cid = security_client_id(config, env)
+        sec_extra = {
+            "security_enabled": True,
+            "security_mode": config.security.mode,
+            **({"security_client_id": sec_cid} if sec_cid is not None else {}),
+        }
     return [
         {
             "id": target.id,
@@ -753,6 +825,7 @@ def targets_matrix(config: Config, env: str) -> list[dict[str, str | bool]]:
             "tenant_id": config.project.tenant_id,
             "gated": environment.gated,
             "auth": environment.auth,
+            **sec_extra,
         }
         for target in environment.targets
     ]

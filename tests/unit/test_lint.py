@@ -262,6 +262,88 @@ def _inline_cases() -> list[tuple[str, dict[str, bytes], list[str], set[str]]]:
             [f"DDL_DML_FORBIDDEN {MIGRATION}:5"],
             set(),
         ),
+        (
+            "sec000_broken",
+            with_config({"schema/security/roles/app_reader.sql": b"CREATE ROLE [app_reader];\n"}),
+            ["SEC000 schema/security/roles/app_reader.sql:1"],
+            set(),
+        ),
+        (
+            "sec_valid_near_miss",
+            {
+                "azsqlcd.toml": DEFAULT_CONFIG
+                + b'\n[security]\nenabled = true\nmode = "shared_deploy_identity"\n',
+                "schema/security/roles/app_reader.sql": b"CREATE ROLE [app_reader];\n",
+                "schema/security/users/app_mi.sql": b"CREATE USER [app_mi] FROM EXTERNAL PROVIDER;\n",
+                "schema/security/grants/app.toml": (
+                    b'[[role_member]]\nrole = "app_reader"\nmember = "app_mi"\n\n'
+                    b'[[grant]]\npermission = "SELECT"\n'
+                    b'scope = "schema"\ntarget = "[sales]"\nprincipal = "app_reader"\n'
+                ),
+            },
+            [],
+            {
+                "SEC000",
+                "SEC001",
+                "SEC002",
+                "SECURITY_PASSWORD_FORBIDDEN",
+                "SECURITY_ESCALATION_FORBIDDEN",
+                "ENV_VAR_INVALID",
+            },
+        ),
+        (
+            "sec001_broken",
+            {
+                "azsqlcd.toml": DEFAULT_CONFIG
+                + b'\n[security]\nenabled = true\nmode = "shared_deploy_identity"\n',
+                "schema/security/roles/bad.sql": b"SELECT 1;\n",
+            },
+            ["SEC001 schema/security/roles/bad.sql:1"],
+            set(),
+        ),
+        (
+            "sec002_broken",
+            {
+                "azsqlcd.toml": DEFAULT_CONFIG
+                + b'\n[security]\nenabled = true\nmode = "shared_deploy_identity"\n',
+                "schema/security/roles/a.sql": b"CREATE ROLE [app_reader];\n",
+                "schema/security/roles/b.sql": b"CREATE ROLE [app_reader];\n",
+            },
+            ["SEC002 schema/security/roles/b.sql:1"],
+            set(),
+        ),
+        (
+            "security_password_forbidden_broken",
+            {
+                "azsqlcd.toml": DEFAULT_CONFIG
+                + b'\n[security]\nenabled = true\nmode = "shared_deploy_identity"\n',
+                "schema/security/users/sql_u.sql": b"CREATE USER [sql_u] WITHOUT LOGIN;\n",
+            },
+            ["SECURITY_PASSWORD_FORBIDDEN schema/security/users/sql_u.sql:1"],
+            set(),
+        ),
+        (
+            "security_escalation_forbidden_broken",
+            {
+                "azsqlcd.toml": DEFAULT_CONFIG
+                + b'\n[security]\nenabled = true\nmode = "shared_deploy_identity"\n',
+                "schema/security/grants/esc.toml": (
+                    b'[[role_member]]\nrole = "db_owner"\nmember = "app_mi"\n'
+                ),
+            },
+            ["SECURITY_ESCALATION_FORBIDDEN schema/security/grants/esc.toml:1"],
+            set(),
+        ),
+        (
+            "env_var_invalid_broken",
+            {
+                "azsqlcd.toml": DEFAULT_CONFIG
+                + b'\n[security]\nenabled = true\nmode = "shared_deploy_identity"\n',
+                "schema/security/users/bad_var.sql": b"CREATE USER [${BAD_VAR}] FROM EXTERNAL PROVIDER;\n",
+            },
+            ["ENV_VAR_INVALID schema/security/users/bad_var.sql:1"],
+            set(),
+        ),
     ]
 
 

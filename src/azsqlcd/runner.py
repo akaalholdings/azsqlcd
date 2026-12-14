@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import hashlib
 import json
 import time
 from collections.abc import Callable, Collection
@@ -35,9 +36,9 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Protocol
 
-from azsqlcd import catalog, chain, lex, lint, modules, names, plan, release, set_aside, state
+from azsqlcd import catalog, chain, lex, lint, modules, names, plan, release, security, set_aside, state
 from azsqlcd.catalog import Difference
-from azsqlcd.config import Config, out_of_scope, resolve_target
+from azsqlcd.config import SECURITY_MODE_SHARED, Config, out_of_scope, resolve_target
 from azsqlcd.errors import Exit, ToolError, failed, locked, refused, retry_safe, unknown
 from azsqlcd.model import fold
 from azsqlcd.modules import ModuleFile
@@ -1435,6 +1436,61 @@ def _nontx_unit(run: _Run, unit: Unit, hooks: TableHooks | None) -> None:
     _applied(run, sent)
 
 
+def _load_security_spec(bundle: Bundle, config: Config, env: str) -> security.SecuritySpec:
+    env_vars = config.env[env].vars_map if env in config.env else {}
+    spec, findings = security.read_security_files(bundle.files, env_vars=env_vars, env_name=env)
+    errors = [f for f in findings if f.severity == security.ERROR]
+    if errors:
+        first = errors[0]
+        raise refused(
+            first.code,
+            f"{first.path} line {first.line}: {first.message}",
+            path=first.path,
+            line=first.line,
+        )
+    return spec
+
+
+def _security_unit(run: _Run, bundle: Bundle, config: Config, env: str) -> list[str]:
+    """Apply declarative security batches inside one transaction with post-apply read-back."""
+    spec = _load_security_spec(bundle, config, env)
+    live = security.read_live_security(run.db)
+    batches = security.plan_security_batches(spec, live)
+    if not batches:
+        return []
+    step_ids: list[str] = []
+    try:
+        _begin(run)
+        for idx, batch in enumerate(batches, start=1):
+            step_id = f"security:{idx}:{batch.kind}:{batch.target}"
+            run.step = step_id
+            _send(run, step_id, batch.sql)
+            _guard(run)
+            step_ids.append(step_id)
+        remaining = security.plan_security_batches(spec, security.read_live_security(run.db))
+        if remaining:
+            raise failed(
+                "READBACK_MISMATCH",
+                f"security read-back still has {len(remaining)} pending action(s) "
+                f"(first: {remaining[0].kind} {remaining[0].target})",
+                objects=[f"{b.kind}:{b.target}" for b in remaining],
+            )
+        run.db.execute(
+            state.insert_step(
+                run_id=run.id,
+                kind="resolve",
+                status="ok",
+                note=f"security r{bundle.manifest.release_seq}: {len(batches)} batch(es)",
+            )
+        )
+        _guard(run)
+        _commit(run)
+    except Exception as error:
+        raise _tx_failure(run, error) from error
+    run.steps_applied += step_ids
+    return step_ids
+
+
 # ------------------------------------------------------------------ deploy
 def deploy(
     bundle: Bundle,
@@ -1566,12 +1622,104 @@ def deploy(
         for unit in computed.units:  # none for the outcome record (A6): the run row is the record
             if unit.kind == "nontx":
                 _nontx_unit(run, unit, table_hooks)
+            elif unit.kind == "security":
+                if config.security.mode != SECURITY_MODE_SHARED:
+                    raise refused(
+                        "SECURITY_MODE_MISMATCH",
+                        "security unit cannot run in normal deploy when [security] mode is not "
+                        "'shared_deploy_identity'; use azsqlcd deploy --security",
+                    )
+                _security_unit(run, bundle, config, env)
             else:
                 _tx_unit(run, unit, table_hooks)
         _close_run(run)
         run.message = (
             f"release r{seq} is recorded as run {run.run_id}: {len(run.steps_applied)} plan step(s) applied, "
             f"{len(run.modules_deployed)} module(s) deployed, {len(run.modules_dropped)} dropped"
+        )
+
+    return _command(run, body)
+
+
+def deploy_security(
+    bundle: Bundle,
+    config: Config,
+    env: str,
+    target_id: str,
+    *,
+    session_factory: SessionFactory,
+    token_provider: Credential,
+    audit: Audit,
+    tool_version: str,
+    tool_digest: str,
+    now: Callable[[], float] = time.time,
+) -> Report:
+    """Apply declarative security files under schema/security/ with the security identity.
+
+    Uses command 'resolve' in azsqlcd.run so STATE_VERSION=1 constraints are respected and
+    recorded_release_seq is never advanced ahead of schema/migration deploys.
+    """
+    job = _Job(
+        "resolve",
+        bundle,
+        config,
+        env,
+        target_id,
+        session_factory,
+        token_provider,
+        audit,
+        tool_version,
+        tool_digest,
+        now,
+    )
+    run = _Run(job)
+
+    def body() -> None:
+        if not config.security.enabled:
+            raise refused(
+                "SECURITY_DISABLED",
+                "[security] enabled is false in azsqlcd.toml; enable [security] before running "
+                "deploy --security",
+            )
+        environment, _ = resolve_target(config, env, target_id)
+        spec = _load_security_spec(bundle, config, env)
+        _open(run)
+        _lock(run, environment.applock_wait_s)
+        recorded = _read_state(run)
+        run.recorded = recorded
+        if (recorded.meta.project, recorded.meta.environment) != (config.project.name, env):
+            raise refused(
+                "FENCE_META_MISMATCH",
+                f"this database is bound to project {recorded.meta.project!r}, environment "
+                f"{recorded.meta.environment!r}; this deploy is for {config.project.name!r}, {env!r}",
+                project=recorded.meta.project,
+                environment=recorded.meta.environment,
+            )
+        batches = security.plan_security_batches(spec, security.read_live_security(run.db))
+        if not batches:
+            run.message = (
+                f"security for r{bundle.manifest.release_seq} already matches declared files; "
+                "nothing was sent"
+            )
+            _unlock(run)
+            return
+        sec_plan_sha = hashlib.sha256(
+            "\n".join(f"{b.kind}:{b.target}:{b.sql}" for b in batches).encode("utf-8")
+        ).hexdigest()
+        _insert_run(
+            run,
+            release_seq=recorded.recorded_release_seq,
+            git_sha=recorded.recorded_git_sha or bundle.manifest.commit,
+            manifest_sha256=release.digest(bundle.manifest),
+            plan_sha256=sec_plan_sha,
+            previous_git_sha=recorded.recorded_git_sha,
+            note=f"security deploy r{bundle.manifest.release_seq}",
+        )
+        applied = _security_unit(run, bundle, config, env)
+        _close_run(run)
+        run.message = (
+            f"security for r{bundle.manifest.release_seq} applied in run {run.run_id}: "
+            f"{len(applied)} batch(es) executed and verified"
         )
 
     return _command(run, body)

@@ -26,7 +26,7 @@ MANIFEST_NAME = "manifest.json"
 CONFIG_PATH = "azsqlcd.toml"
 _ROOTS = ("schema", "migrations", "onboarding")
 _TOP_NAMES = (CONFIG_PATH, *_ROOTS)
-_SCHEMA_ENTRIES = (*names.DIR_KINDS, "_tombstones.toml")
+_SCHEMA_ENTRIES = (*names.DIR_KINDS, "_tombstones.toml", "security")
 # OS file-explorer metadata files skipped when checking working trees (N4-14).
 OS_JUNK_FILES = frozenset({".ds_store", "thumbs.db", "desktop.ini"})
 # The ref that says what main is. A full name: git resolves the short name origin/main to

@@ -41,6 +41,7 @@ from azsqlcd import (
     plan,
     products,
     runner,
+    security,
     set_aside,
     state,
     tables,
@@ -1354,6 +1355,22 @@ def drift(
             for name in catalog.list_schemas(session)
             if not scope.listed(name)
         ]
+    if config.security.enabled:
+        env_obj = config.env.get(env)
+        env_vars = env_obj.vars_map if env_obj is not None else {}
+        sec_spec, sec_findings = security.read_security_files(bundle.files, env_vars=env_vars, env_name=env)
+        if not any(f.severity == security.ERROR for f in sec_findings):
+            live_sec = security.read_live_security(session)
+            for item in security.security_drift(sec_spec, live_sec):
+                items.append(
+                    DriftItem(
+                        f"SECURITY:{item.kind}:{item.name}",
+                        item.status,
+                        None,
+                        None,
+                        MANAGED,
+                    )
+                )
     renames = [
         rename
         for key, differences in differing.items()

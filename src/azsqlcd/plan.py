@@ -36,6 +36,7 @@ from azsqlcd import (
     not_managed,
     products,
     release,
+    security,
     set_aside,
     state,
 )
@@ -43,6 +44,7 @@ from azsqlcd.catalog import Difference, FenceFacts
 from azsqlcd.chain import Chain, ChainEntry, Migration
 from azsqlcd.config import (
     SCHEMA_OWNER_DBA_PRECREATED,
+    SECURITY_MODE_SHARED,
     Config,
     Scope,
     in_scope,
@@ -1608,6 +1610,8 @@ def _parse_only(
     """Plan step 9: every pending batch and module through parse_check, on a session of its own."""
     pending: dict[str, tuple[Step, str, int | None]] = {}  # batch key -> step, text, line of the text
     for unit in units:
+        if unit.kind == "security":
+            continue
         by_step = step_batches(bundle, unit, env_vars=env_vars, env_name=env_name)
         for step in unit.steps:
             if step.id not in by_step:
@@ -1617,6 +1621,8 @@ def _parse_only(
             pending[step.id] = (step, parts[0], line)
             for idx, extra in enumerate(parts[1:], start=1):
                 pending[f"{step.id}:extra:{idx}"] = (step, extra, line)
+    if not pending:
+        return
     for step, text, line in pending.values():
         if names_parseonly(text):
             raise refused(
@@ -2454,8 +2460,47 @@ def compute_plan(
 
     # step 9
     env_vars = environment.vars_map
+    if work.drops:
+        dropped_grants = security.read_module_grants(cached, work.drops)
+        for mod_key, items in dropped_grants.items():
+            detail = "; ".join(
+                f"{item['action']} {item['permission']} TO {names.quote(item['principal'])}" for item in items
+            )
+            notes.append(
+                f"DROPPED_MODULE_GRANTS: {mod_key} holds live grants that DROP will remove: {detail}"
+            )
+    if config.security.enabled:
+        sec_spec, sec_findings = security.read_security_files(bundle.files, env_vars=env_vars, env_name=env)
+        sec_errors = [f for f in sec_findings if f.severity == security.ERROR]
+        if sec_errors:
+            first_sec = sec_errors[0]
+            raise refused(
+                first_sec.code,
+                f"{first_sec.path} line {first_sec.line}: {first_sec.message}",
+                path=first_sec.path,
+                line=first_sec.line,
+            )
+        live_sec = security.read_live_security(cached)
+        sec_batches = security.plan_security_batches(sec_spec, live_sec)
+        if sec_batches:
+            if config.security.mode == SECURITY_MODE_SHARED:
+                sec_steps = tuple(
+                    Step(
+                        id=f"security:{idx}:{b.kind}:{b.target}",
+                        kind="security",
+                        object_key=b.target,
+                    )
+                    for idx, b in enumerate(sec_batches, start=1)
+                )
+                units = (*units, Unit("security", sec_steps))
+            else:
+                notes.append(
+                    f"SECURITY_PENDING: {len(sec_batches)} security action(s) pending; "
+                    "run azsqlcd deploy --security with the security identity"
+                )
     for unit in units:
-        step_texts(bundle, unit, env_vars=env_vars, env_name=env)
+        if unit.kind != "security":
+            step_texts(bundle, unit, env_vars=env_vars, env_name=env)
     syntax_check = None
     if units and open_second_session is not None:
         _parse_only(open_second_session, bundle, units, env_vars=env_vars, env_name=env)
