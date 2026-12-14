@@ -15,7 +15,7 @@ import re
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 
-from azsqlcd import chain, config, lex, modules, names
+from azsqlcd import chain, config, lex, modules, names, release
 from azsqlcd.errors import ToolError, refused
 from azsqlcd.lex import Tok
 
@@ -82,6 +82,7 @@ CODES: dict[str, str] = {
     "DATA000": ERROR,
     "DATA_DDL": ERROR,
     "DATA_FORBIDDEN": ERROR,
+    "SCHEMA_CREATE_FORBIDDEN": ERROR,
     "MODEL_STATEMENT": ERROR,
     "STATEMENT_UNREADABLE": ERROR,
     "DROP_INDEX": WARNING,
@@ -94,6 +95,7 @@ CODES: dict[str, str] = {
     # files of one revision
     "SECRET_LITERAL": ERROR,
     "UNKNOWN_PATH": ERROR,
+    "TREE_INVALID": ERROR,
     "FILE_INVALID": ERROR,
     "MODULE_INVALID": ERROR,
     "MIGRATION_INVALID": ERROR,
@@ -331,8 +333,8 @@ class BatchFacts:
     findings: tuple[Finding, ...]  # errors and warnings that no allow line removes
     creates_tables: tuple[str, ...]  # '[schema].[name]' of each table that the batch creates
     # tables whose allow LONG_LOCK the batch may carry and lint cannot ask for: DROP INDEX and DROP
-    # CONSTRAINT of a clustered index or key write every row again, and only the model knows which
-    # item is clustered (the proof asks for the line, gen writes it)
+    # CONSTRAINT of a clustered index or key write every row again (the proof decides which item is
+    # clustered), and a type-changing ALTER COLUMN rewrites the table under a long lock
     may_lock: tuple[str, ...] = ()
 
 
@@ -901,7 +903,8 @@ class _Classifier:
             self.item("LONG_LOCK", _show(table), 0)
 
     def maybe_long_lock(self, table: tuple[str, ...], mode: str, created: Collection[str]) -> None:
-        """A drop of an index or a key: LONG_LOCK when it is the clustered one, which the proof decides."""
+        """A statement that may carry allow LONG_LOCK without lint requiring it: DROP INDEX / DROP
+        CONSTRAINT (clustered drop, decided by the proof) and type-changing ALTER COLUMN."""
         if table and mode == "tx" and not any(_same(_show(table), other) for other in created):
             self.may_lock.append(_show(table))
 
@@ -934,6 +937,7 @@ class _Classifier:
                 self.property(table, j, mode, created)
             else:
                 self.item("ALTER_COLUMN_LOSSY", _show((*table, self.sig[j + 2].value)), 0)
+                self.maybe_long_lock(table, mode, created)
         elif action == "DROP":
             self.drop_list(table, j + 1, mode, created)
         elif action == "REBUILD":
@@ -1480,6 +1484,8 @@ def _parse(files: Mapping[str, bytes]) -> _Parsed:
     migrations: dict[str, chain.Migration] = {}
     mods: list[modules.ModuleFile] = []
     for path in sorted(files):
+        if release.is_os_junk_file(path):
+            continue
         if _is_migration(path):
             migration = read(path, _read_migration, path, files[path])
             if migration is not None:
@@ -1572,11 +1578,59 @@ def secret_findings(path: str, data: bytes) -> list[Finding]:
     return [_finding("SECRET_LITERAL", path, line, message) for line in lines]
 
 
+def working_tree_findings(root: release.StrPath) -> list[Finding]:
+    """N4-03: case-mismatched layout names on disk (e.g. Schema/, Migrations/, schema/Tables/)."""
+    return _sorted(
+        [
+            _finding("TREE_INVALID", path, 1, problem)
+            for path, problem in release.working_tree_case_problems(root)
+        ]
+    )
+
+
+def create_schema_line(batch: chain.MigrationBatch) -> int | None:
+    """The 1-based file line of CREATE SCHEMA in a migration batch, or None."""
+    sig = lex.significant(lex.tokens(batch.text))
+    for i in range(len(sig) - 1):
+        if _word(sig[i]) == "CREATE" and _word(sig[i + 1]) == "SCHEMA":
+            return batch.first_line - 1 + sig[i].line
+    return None
+
+
 def _path_findings(files: Mapping[str, bytes], table_file_check: TableFileCheck | None) -> list[Finding]:
-    """Unknown paths under schema/ and migrations/; the table-class files."""
+    """Unknown paths under schema/ and migrations/; case-mismatched layout names; table-class files."""
     out: list[Finding] = []
     for path in sorted(files):
-        root = path.split("/", 1)[0]
+        if release.is_os_junk_file(path):
+            continue
+        parts = path.split("/")
+        root = parts[0]
+        case = release.root_case_problem(root)
+        if case is not None:
+            out.append(_finding("TREE_INVALID", path, 1, case))
+            continue
+        if root == "schema" and len(parts) >= 2:
+            sub_case = release.schema_dir_case_problem(parts[1])
+            if sub_case is not None:
+                out.append(_finding("TREE_INVALID", path, 1, sub_case))
+                continue
+        if (
+            root == "migrations"
+            and len(parts) == 2
+            and parts[1] != "migrations.sum"
+            and (parts[1].casefold() == "migrations.sum" or parts[1].upper() == "MIGRATIONS.SUM")
+        ):
+            out.append(
+                _finding(
+                    "TREE_INVALID",
+                    path,
+                    1,
+                    f"the name {parts[1]!r} under migrations/ must be 'migrations.sum', in lower case: "
+                    "a file system without letter case reads it as 'migrations.sum', and a release does "
+                    "not hold it",
+                )
+            )
+            continue
         kind = _kind(path)
         known = path in (chain.SUM_PATH, chain.TOMBSTONES_PATH) or _is_migration(path) or kind is not None
         if root in ("schema", "migrations") and not known:
@@ -1664,14 +1718,20 @@ def _data_line(batch: chain.MigrationBatch) -> int:
 
 
 def _migration_findings(
-    path: str, migration: chain.Migration, data_batches: bool, withdrawn: bool = False
+    path: str,
+    migration: chain.Migration,
+    data_batches: bool,
+    withdrawn: bool = False,
+    *,
+    schema_owner_policy: str = config.SCHEMA_OWNER_DEPLOY_USER,
 ) -> list[Finding]:
     """data_batches: [project] data_batches of azsqlcd.toml. When it is false, a data batch is one
     DATA000 finding and no other rule reads the batch.
 
-    withdrawn: the chain line of the migration says `withdrawn`. Then PAR001 is not reported: the
-    file is merged and can never change (CHN004), no database that did not run it is sent it, and
-    the finding would stop the pull request of the withdrawal and every later one."""
+    withdrawn: the chain line of the migration says `withdrawn`. Then PAR001 and
+    SCHEMA_CREATE_FORBIDDEN are not reported: the file is merged and can never change (CHN004),
+    no database that did not run it is sent it, and the finding would stop the pull request of the
+    withdrawal and every later one."""
     out: list[Finding] = []
     if migration.mode == "nontx" and migration.expected_minutes is None:
         out.append(
@@ -1704,6 +1764,23 @@ def _migration_findings(
         facts = classify_batch(batch, migration.mode, created, path=path)
         out += [f for f in facts.findings if not (withdrawn and f.code == "PAR001")]
         out += _allow_findings(path, batch, facts)
+        if (
+            schema_owner_policy == config.SCHEMA_OWNER_DBA_PRECREATED
+            and not withdrawn
+            and batch.kind in ("model", "raw")
+        ):
+            line = create_schema_line(batch)
+            if line is not None:
+                out.append(
+                    _finding(
+                        "SCHEMA_CREATE_FORBIDDEN",
+                        path,
+                        line,
+                        "CREATE SCHEMA is forbidden when [project] schema_owner_policy = "
+                        "'dba_precreated' in azsqlcd.toml; an administrator must pre-create the "
+                        "schema (for example CREATE SCHEMA [name] AUTHORIZATION [dbo])",
+                    )
+                )
         created.update(facts.creates_tables)
     return out
 
@@ -1941,6 +2018,7 @@ def lint_repo(
     *,
     table_file_check: TableFileCheck | None = None,
     parsed: _Parsed | None = None,
+    root: release.StrPath | None = None,
 ) -> list[Finding]:
     """The rules that need one revision. files: path -> file bytes, as release.read_tree returns.
 
@@ -1952,14 +2030,21 @@ def lint_repo(
     for that batch; true gives the data rules.
 
     parsed: parse_revision(files) when the caller has it already; else the files are read here.
+    root: optional working-tree directory; when given, on-disk directory casing is checked (N4-03).
     """
+    files = {path: data for path, data in files.items() if not release.is_os_junk_file(path)}
     if parsed is None:
         parsed = _parse(files)
     out = list(parsed.findings)
+    if root is not None:
+        out += working_tree_findings(root)
     found, problem = _read_config(files)
     if problem is not None:
         out.append(_finding("CONFIG_INVALID", _CONFIG_PATH, 1, problem))
     data_batches = found is not None and found.project.data_batches
+    schema_owner_policy = (
+        found.project.schema_owner_policy if found is not None else config.SCHEMA_OWNER_DEPLOY_USER
+    )
     out += _scope_findings(files, parsed, None if found is None else found.scope)
     out += _product_findings(files, parsed, found)
     for path in files:
@@ -1969,7 +2054,13 @@ def lint_repo(
     withdrawn = {entry.file for entry in parsed.chain.entries if entry.withdrawn} if parsed.chain else set()
     for migration in parsed.migrations.values():
         path = f"migrations/{migration.file}"
-        out += _migration_findings(path, migration, data_batches, migration.file in withdrawn)
+        out += _migration_findings(
+            path,
+            migration,
+            data_batches,
+            migration.file in withdrawn,
+            schema_owner_policy=schema_owner_policy,
+        )
     out += _module_findings(parsed.modules)
     out += _tombstone_findings(files, parsed)
     return _sorted(out)
@@ -2079,6 +2170,8 @@ def lint_change(
 
     parsed: parse_revision(head_files) when the caller has it already; else the files are read here.
     """
+    base_files = {path: data for path, data in base_files.items() if not release.is_os_junk_file(path)}
+    head_files = {path: data for path, data in head_files.items() if not release.is_os_junk_file(path)}
     base_chain = _read_sum(base_files)
     base_tombstones = {t.object_key for t in _read_tombstones(base_files)}
     head = parsed if parsed is not None else _parse(head_files)

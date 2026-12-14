@@ -524,10 +524,10 @@ def _unlock(run: _Run) -> None:
         run.db.execute(_RELEASE_LOCK)
 
 
-def _read_state(run: _Run, *, check_environment: bool = True) -> State:
+def _read_state(run: _Run, *, check_environment: bool = True, session: Session | None = None) -> State:
     """The recorded state, read under the lock, of a database that is bound to this project."""
     job = run.job
-    recorded = state.read_state(run.db)
+    recorded = state.read_state(run.db if session is None else session)
     meta = recorded.meta
     if meta.project != job.config.project.name or (check_environment and meta.environment != job.env):
         raise refused(
@@ -540,12 +540,15 @@ def _read_state(run: _Run, *, check_environment: bool = True) -> State:
     return recorded
 
 
-def _reconcile(run: _Run, recorded: State) -> None:
-    """A4: this session holds the lock, so every run row with the status running is a dead run."""
+def _reconcile(run: _Run, recorded: State) -> bool:
+    """A4: this session holds the lock, so every run row with the status running is a dead run.
+    Returns True when at least one dead run was reconciled in the database."""
     unresolved: list[state.StepRow] = []
+    reconciled = False
     for dead in recorded.open_runs:
         if dead.status != "running":
             continue
+        reconciled = True
         started = [
             step
             for step in recorded.steps
@@ -569,6 +572,7 @@ def _reconcile(run: _Run, recorded: State) -> None:
                 for step in unresolved
             ],
         )
+    return reconciled
 
 
 def _insert_run(run: _Run, **fields: Any) -> None:
@@ -1465,14 +1469,16 @@ def deploy(
             )
         _open(run)
         _lock(run, environment.applock_wait_s)
-        run.recorded = _read_state(run)
-        _reconcile(run, run.recorded)
+        plan_session = plan.ReadCache(run.db)
+        run.recorded = _read_state(run, session=plan_session)
+        if _reconcile(run, run.recorded):
+            plan_session.clear()
         computed = run.plan = plan.compute_plan(
             bundle,
             config,
             env,
             target_id,
-            run.db,
+            plan_session,
             tool_version=tool_version,
             tool_digest=tool_digest,
             repo_url=repo_url,
@@ -1769,7 +1775,9 @@ def mark_applied(
 
     For a nontx step with the status started or unknown: the step becomes ok. When its batch is
     the one statement of an index or key build, the catalog must show the index and no open
-    resumable build of it (RESOLVE_NOT_APPLICABLE otherwise). For the next
+    resumable build of it (RESOLVE_NOT_APPLICABLE otherwise). With table_hooks (table_model = true),
+    the tables touched by the migration are also read back against the model after it and their
+    captures are updated unless force_no_readback is True (A16). For the next
     pending transactional migration of the bundle: a step row is written. Then table_hooks reads
     the tables of the migration back against the model after it and their captures are recorded;
     without table_hooks, or to skip the read-back, force_no_readback is required (READBACK_REQUIRED).
@@ -1814,8 +1822,34 @@ def mark_applied(
                         index_rows=present,
                         resumable_rows=resumable,
                     )
+            nontx_captures: Captures = {}
+            if table_hooks is not None and not force_no_readback:
+                data = bundle.files.get(f"migrations/{migration}")
+                if data is None:
+                    raise refused(
+                        "READBACK_NOT_COMPUTABLE",
+                        f"this release does not hold migrations/{migration}, so the tool cannot read back "
+                        "its table captures. Use the release that holds the migration, or check the "
+                        "database by hand and give --force-no-readback",
+                        migration=migration,
+                    )
+                try:
+                    text = data.decode("utf-8")
+                except UnicodeDecodeError:
+                    raise refused(
+                        "MIGRATION_INVALID",
+                        f"migrations/{migration} is not UTF-8",
+                        path=f"migrations/{migration}",
+                    ) from None
+                parsed = chain.parse_migration(text, migration)
+                only = plan.Work(outcome=plan.WORK, applied=(), pending=(parsed,))
+                keys = sorted(table_hooks.touched_table_objects(only))
+                if keys:
+                    nontx_captures = table_hooks.read_back(session, bundle, keys, migration)
+            suffix = ", no read-back" if force_no_readback else ""
             return lambda run_id: [
-                state.set_step_status(migration, "ok", note=f"marked applied by run {run_id}")
+                *_object_writes(recorded, nontx_captures, {}, run_id),
+                state.set_step_status(migration, "ok", note=f"marked applied by run {run_id}{suffix}"),
             ]
         # a migration that later ones ran past while it was parked is no hole; one still parked is not
         # pending: --unpark it first
@@ -1933,11 +1967,13 @@ def mark_not_applied(
     audit: Audit,
     tool_version: str,
     tool_digest: str,
+    force_no_readback: bool = False,
     now: Callable[[], float] = time.time,
 ) -> Report:
     """resolve --mark-not-applied: a nontx step with the status started or unknown becomes not_applied.
 
-    Only when the catalog proves it: the index that the migration builds is absent, and
+    Unless force_no_readback is True (with mandatory reason after manual DBA inspection), the
+    catalog must prove absence: the index that the migration builds is absent, and
     sys.index_resumable_operations holds no row for it (NOT_PROVEN_ABSENT otherwise, also for a
     batch whose target the tool cannot read, and for every batch that is not the one statement
     of an index build: a raw or data batch, or a batch with a second statement). The next deploy
@@ -1962,30 +1998,35 @@ def mark_not_applied(
             raise _not_applicable(
                 f"{migration} is not a nontx step with the status started or unknown", migration=migration
             )
-        target = _built_sub_object(bundle, migration)
-        if target is None:
-            raise refused(
-                "NOT_PROVEN_ABSENT",
-                f"the tool cannot read which index {migration} builds (this release must hold the "
-                "file, and its batch must be CREATE INDEX or ADD CONSTRAINT ... PRIMARY KEY | UNIQUE), "
-                "so it cannot prove that nothing of it remains",
-                migration=migration,
-            )
-        schema, table, name = target
-        present, resumable = _sub_object_rows(session, target)
-        if (present, resumable) != (0, 0):
-            sub_object = f"{names.qualified(schema, table)}.{names.quote(name)}"
-            raise refused(
-                "NOT_PROVEN_ABSENT",
-                f"{sub_object} exists, or sys.index_resumable_operations holds a build of it "
-                f"(index rows {present}, resumable rows {resumable}). Finish or abort the build by hand; "
-                "when the index exists use --mark-applied",
-                object=sub_object,
-                index_rows=present,
-                resumable_rows=resumable,
-            )
+        if not force_no_readback:
+            target = _built_sub_object(bundle, migration)
+            if target is None:
+                raise refused(
+                    "NOT_PROVEN_ABSENT",
+                    f"the tool cannot read which index {migration} builds (this release must hold the "
+                    "file, and its batch must be CREATE INDEX or ADD CONSTRAINT ... PRIMARY KEY | UNIQUE), "
+                    "so it cannot prove that nothing of it remains. Inspect the database by hand, then "
+                    "give --force-no-readback if nothing of it remains",
+                    migration=migration,
+                )
+            schema, table, name = target
+            present, resumable = _sub_object_rows(session, target)
+            if (present, resumable) != (0, 0):
+                sub_object = f"{names.qualified(schema, table)}.{names.quote(name)}"
+                raise refused(
+                    "NOT_PROVEN_ABSENT",
+                    f"{sub_object} exists, or sys.index_resumable_operations holds a build of it "
+                    f"(index rows {present}, resumable rows {resumable}). Finish or abort the build by hand; "
+                    "when the index exists use --mark-applied",
+                    object=sub_object,
+                    index_rows=present,
+                    resumable_rows=resumable,
+                )
+        suffix = ", no read-back" if force_no_readback else ""
         return lambda run_id: [
-            state.set_step_status(migration, "not_applied", note=f"marked not applied by run {run_id}")
+            state.set_step_status(
+                migration, "not_applied", note=f"marked not applied by run {run_id}{suffix}"
+            )
         ]
 
     return _resolve(job, "mark-not-applied", migration, confirm_database, reason, prepare)

@@ -43,6 +43,7 @@ from azsqlcd.model import (
     Expression,
     Model,
     ModelObject,
+    MutableModel,
     Operation,
     Rename,
     Schema,
@@ -423,7 +424,7 @@ def validate_model(model: Model) -> list[Finding]:
         ops = [parse_statement(statement) for statement in emit.emit_create_script(model)]
     except ValueError as e:  # also ParseError: the model holds a value that has no SQL spelling
         return [Finding("MDL001", ERROR, "schema", 1, f"the model cannot be written as SQL: {e}")]
-    state = Model()
+    state: Model = MutableModel.from_model(Model())
     # the schema with no file first: its finding names the file to add, and the replay error of the
     # same object ("the schema does not exist") is then an echo
     found: dict[str, Finding] = dict(_missing_schemas(model))
@@ -720,18 +721,19 @@ def _replay(
     that only the model decides are checked (SET_NOT_NULL, LONG_LOCK of a clustered drop)."""
     findings: list[Finding] = []
     created: list[str] = []  # keys of the tables that the steps created so far
+    working: Model = MutableModel.from_model(state)
     for step in steps:
         if check_allows is not None:
-            findings += _not_null_findings(step, state, path)
-            findings += _clustered_drop_findings(step, state, path, check_allows, created)
+            findings += _not_null_findings(step, working, path)
+            findings += _clustered_drop_findings(step, working, path, check_allows, created)
         if isinstance(step.op, CreateTable):
             created.append(step.op.table.key)
         try:
-            state = replay.apply(state, step.op)
+            working = replay.apply(working, step.op)
         except replay.ReplayError as e:
             message = f"the model does not accept this statement: {e.object_key}: {e.message}"
             return None, [*findings, Finding(code, ERROR, path, step.line, message)]
-    return state, findings
+    return (working.freeze() if isinstance(working, MutableModel) else working), findings
 
 
 def _new_migrations(
@@ -1105,7 +1107,7 @@ def _draft(
     functions = {m.key: m for m in _module_files(head_files, ("FUNCTION",))}
     refusals: list[diff.GenRefusal] = []
     batches: list[str] = []
-    state = start
+    state: Model = MutableModel.from_model(start)
     created: set[str] = set()  # '[schema].[table]' of each CREATE TABLE so far, as lint.py reads it
     deployed: set[str] = set()
     blocked: set[str] = set()  # keys of the tables that a schema-bound module can block
@@ -1473,15 +1475,34 @@ def resum(root: release.StrPath, base_ref: str) -> ResumResult:
 
 
 def write_resum(root: release.StrPath, result: ResumResult) -> list[str]:
-    """Apply resum(): rename the migration files and write migrations/migrations.sum. Returns the
-    paths written."""
+    """Apply resum(): stage temporary files, atomically replace targets, then remove obsolete old
+    names (N4-13: a lock or write failure never leaves the repository without its old migrations).
+    Returns the paths written."""
     folder = Path(root, "migrations")
     folder.mkdir(parents=True, exist_ok=True)
-    for renumbered in result.renames:  # every old name first: a new name can be an old name
-        (folder / renumbered.old).unlink()
+    pid = os.getpid()
+    staged: list[tuple[Path, Path]] = []
+    sum_target = Path(root, chain.SUM_PATH)
+    sum_tmp = folder / f".azsqlcd-resum-{pid}-sum.tmp"
+    try:
+        for idx, renumbered in enumerate(result.renames):
+            tmp = folder / f".azsqlcd-resum-{pid}-{idx}.tmp"
+            tmp.write_bytes(renumbered.text.encode("utf-8"))
+            staged.append((tmp, folder / renumbered.new))
+        sum_tmp.write_bytes(result.sum_text.encode("utf-8"))
+        for tmp, target in staged:
+            os.replace(tmp, target)
+        os.replace(sum_tmp, sum_target)
+    except BaseException:
+        for tmp, _ in staged:
+            if tmp.exists():
+                tmp.unlink(missing_ok=True)
+        sum_tmp.unlink(missing_ok=True)
+        raise
+    new_names = {renumbered.new for renumbered in result.renames}
     for renumbered in result.renames:
-        (folder / renumbered.new).write_bytes(renumbered.text.encode("utf-8"))
-    Path(root, chain.SUM_PATH).write_bytes(result.sum_text.encode("utf-8"))
+        if renumbered.old not in new_names:
+            (folder / renumbered.old).unlink(missing_ok=True)
     return [*(f"migrations/{renumbered.new}" for renumbered in result.renames), chain.SUM_PATH]
 
 

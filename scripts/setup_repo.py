@@ -78,6 +78,8 @@ def gh(method: str, path: str, body: Mapping[str, Any] | None = None) -> Any:
         input=None if body is None else json.dumps(body),
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )
     if done.returncode != 0:

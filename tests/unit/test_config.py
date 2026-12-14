@@ -846,3 +846,17 @@ def test_a_product_pattern_for_a_schema_outside_the_scope_is_refused_and_one_ins
     assert e.value.detail["key"] == "products.legacy.objects[0]" and "never match" in e.value.message
     kept = load_config(VALID + scope + '\n[products.balance]\nobjects = ["sales.Balance*", "*.bal_*"]\n')
     assert kept.products[0].objects == ("sales.Balance*", "*.bal_*")
+
+
+def test_schema_owner_policy_defaults_to_deploy_user_and_accepts_dba_precreated():
+    """N3-F2: [project] schema_owner_policy is optional and defaults to 'deploy_user'."""
+    assert load_config(VALID).project.schema_owner_policy == "deploy_user"
+    explicit = VALID.replace(
+        "table_model = false", 'table_model = false\nschema_owner_policy = "deploy_user"'
+    )
+    assert load_config(explicit).project.schema_owner_policy == "deploy_user"
+    dba = VALID.replace("table_model = false", 'table_model = false\nschema_owner_policy = "dba_precreated"')
+    assert load_config(dba).project.schema_owner_policy == "dba_precreated"
+    for bad_value in ('"dbo"', '""', '"DBA_PRECREATED"', "true", "1"):
+        bad = VALID.replace("table_model = false", f"table_model = false\nschema_owner_policy = {bad_value}")
+        assert refused_key(bad) == "project.schema_owner_policy"

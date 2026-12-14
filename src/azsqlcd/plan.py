@@ -30,6 +30,7 @@ from azsqlcd import (
     catalog_tables,
     chain,
     lex,
+    lint,
     modules,
     names,
     not_managed,
@@ -40,7 +41,14 @@ from azsqlcd import (
 )
 from azsqlcd.catalog import Difference, FenceFacts
 from azsqlcd.chain import Chain, ChainEntry, Migration
-from azsqlcd.config import Config, Scope, in_scope, out_of_scope, resolve_target
+from azsqlcd.config import (
+    SCHEMA_OWNER_DBA_PRECREATED,
+    Config,
+    Scope,
+    in_scope,
+    out_of_scope,
+    resolve_target,
+)
 from azsqlcd.errors import ToolError, locked, refused
 from azsqlcd.model import Model, fold
 from azsqlcd.modules import ModuleFile
@@ -66,6 +74,35 @@ _CANARY_MUST_NOT_PARSE = "SELECT FROM;"
 _PARSEONLY_IS_OFF = "/* azsqlcd:parseonly_off */ SELECT @@SPID;"
 _NOT_IN_DEPLOY = ", and the deploy of an approved plan does not run the check"
 EXTERNAL_TABLE_TYPE = "ET"  # sys.objects.type of an external table: skipped by type under [scope]
+
+
+class ReadCache:
+    """Read-only SELECT cache for one plan computation (N1-F4, N5-06, A36).
+
+    compute_plan sends only SELECT batches on its main session. Caching identical batch results
+    for the lifetime of one plan avoids repeating state.read_state across compute_plan and
+    TableHooks, repeated catalog_tables.read_model reads, and repeated dependant_closure reads
+    for the same roots. Errors are never cached.
+    """
+
+    def __init__(self, inner: Session) -> None:
+        self._inner = inner
+        self._cache: dict[str, list[list[tuple[Any, ...]]]] = {}
+
+    @property
+    def closed(self) -> bool:
+        return self._inner.closed
+
+    def execute(self, batch: str) -> list[list[tuple[Any, ...]]]:
+        if batch not in self._cache:
+            self._cache[batch] = self._inner.execute(batch)
+        return [list(rs) for rs in self._cache[batch]]
+
+    def close(self) -> None:
+        self._inner.close()
+
+    def clear(self) -> None:
+        self._cache.clear()
 
 
 # ------------------------------------------------------------------ data
@@ -681,6 +718,7 @@ def _refuse_catch_up(
     recorded_seq: int,
     manifest: Manifest,
     first_deploy: bool,
+    dependant_broken: Collection[int] = (),
 ) -> list[str]:
     """A7: a release applies only the migrations that it added. Returns notes for the approver.
 
@@ -692,6 +730,11 @@ def _refuse_catch_up(
     promoted to this database: it would run W. So while the database records a release before
     W's, the pending migrations that W's release and the later releases added run with this
     release. An earlier release is still caught up first.
+
+    dependant_broken: release numbers (> recorded_seq) whose deploy rolled back on this database
+    with DEPENDANT_BROKEN (N2-F1). A later release that fixes or drops the broken module may carry
+    the rolled-back migration(s) from that release onward without withdrawing the migration, while
+    earlier releases are still caught up first.
 
     The record decides, not the missing step, because W never gets a step here. A database that
     records W's release or a later one has no pending migration of those releases: it applied W,
@@ -713,10 +756,14 @@ def _refuse_catch_up(
         ]
     never_applied = [entry for entry in withdrawn_unapplied if recorded_seq < added_in(entry)]
     first_withdrawn = min((added_in(entry) for entry in never_applied), default=None)
+    broken_set = {seq for seq in dependant_broken if recorded_seq < seq < manifest.release_seq}
+    first_broken = min((seq for seq in broken_set if seq in added.values()), default=None)
+    exempt_candidates = [seq for seq in (first_withdrawn, first_broken) if seq is not None]
+    exempt_from = min(exempt_candidates) if exempt_candidates else None
     behind = {
         file: release_seq
         for file, release_seq in added.items()
-        if release_seq != manifest.release_seq and (first_withdrawn is None or release_seq < first_withdrawn)
+        if release_seq != manifest.release_seq and (exempt_from is None or release_seq < exempt_from)
     }
     if behind:
         first = min(behind.values())
@@ -746,12 +793,18 @@ def _refuse_catch_up(
         )
     if not carried:
         return []
-    withdrawn = ", ".join(entry.file for entry in never_applied)
+    if first_withdrawn is not None and (first_broken is None or first_withdrawn <= first_broken):
+        withdrawn = ", ".join(entry.file for entry in never_applied)
+        return [
+            f"catch-up in one release: {', '.join(carried)} {_came(carried)} "
+            f"r{manifest.release_seq}, because this database records r{recorded_seq} and never applied the "
+            f"withdrawn {withdrawn}; the releases from r{first_withdrawn} to the withdrawal cannot be "
+            "promoted here"
+        ]
     return [
-        f"catch-up in one release: {', '.join(carried)} {_came(carried)} "
-        f"r{manifest.release_seq}, because this database records r{recorded_seq} and never applied the "
-        f"withdrawn {withdrawn}; the releases from r{first_withdrawn} to the withdrawal cannot be promoted "
-        "here"
+        f"catch-up after DEPENDANT_BROKEN: {', '.join(carried)} {_came(carried)} "
+        f"r{manifest.release_seq}, because r{first_broken} failed here with DEPENDANT_BROKEN and "
+        "cannot be deployed without the module fix"
     ]
 
 
@@ -1053,6 +1106,7 @@ def pending_work(
     model: Model | None = None,
     hold: Hold | None = None,
     scope: Scope | None = None,
+    dependant_broken: Collection[int] = (),
 ) -> Work:
     """What a deploy of this release does to a database with this recorded state. Pure.
 
@@ -1130,7 +1184,9 @@ def pending_work(
     if past:
         catch_up_notes = _catch_up_past(entries, parks, manifest)
     else:
-        catch_up_notes = _refuse_catch_up(entries, withdrawn_unapplied, recorded_seq, manifest, first_deploy)
+        catch_up_notes = _refuse_catch_up(
+            entries, withdrawn_unapplied, recorded_seq, manifest, first_deploy, dependant_broken
+        )
     pending = tuple(_read_migration(files, entry) for entry in entries)
     if past and scope is not None:
         late = [
@@ -1187,6 +1243,14 @@ def pending_work(
         )
     # E5: recorded as managed and tombstoned
     drops = [key for key in tombstones if key in managed and key not in held_modules]
+    if (
+        not past
+        and any(note.startswith("catch-up after DEPENDANT_BROKEN:") for note in catch_up_notes)
+        and not need
+        and not drops
+    ):
+        # N2-F1 recovery applies only when the follow-up release actually changes or drops a module
+        _refuse_catch_up(entries, withdrawn_unapplied, recorded_seq, manifest, first_deploy)
     if hold is not None:
         # a held module in need: this database lacks it, or holds another text than its file
         changed = [key for key in held_modules if key in in_release]
@@ -1700,6 +1764,156 @@ def _baselined_with_tables(recorded: State) -> bool:
     )
 
 
+def has_withdrawn_without_replacement(bundle: Bundle) -> bool:
+    """True when the bundle's chain has at least one withdrawn migration with no replacement."""
+    if chain.SUM_PATH not in bundle.files:
+        return False
+    ch = chain.parse_sum(_utf8(bundle.files, chain.SUM_PATH, "CHAIN_INVALID"))
+    replaced = {entry.replaces for entry in ch.entries if entry.replaces is not None}
+    return any(entry.withdrawn and entry.file not in replaced for entry in ch.entries)
+
+
+def withdrawn_applied_drift(
+    session: Session,
+    bundle: Bundle,
+    recorded: State,
+    table_hooks: TableHooks | None,
+    pending: Sequence[Migration] | None = None,
+    set_aside_migrations: Sequence[Migration] = (),
+) -> tuple[list[str], list[dict[str, Any]]]:
+    """N2-F5: detect when this database applied a migration that was later withdrawn without
+    replacement and still holds differences against the release model.
+
+    Returns (withdrawn_files, mismatch_objects). When table_hooks is given, mismatch_objects holds
+    the READBACK_MISMATCH object dicts (object, properties, expected_sha256, live_sha256) for
+    managed table-class objects touched by the withdrawn migration(s) that are not touched by
+    pending or set-aside migrations. Once repaired to match the model, returns ([], []).
+    """
+    if chain.SUM_PATH not in bundle.files:
+        return [], []
+    ch = chain.parse_sum(_utf8(bundle.files, chain.SUM_PATH, "CHAIN_INVALID"))
+    replaced = {entry.replaces for entry in ch.entries if entry.replaces is not None}
+    applied_ok = {step.migration_id for step in recorded.steps if step.migration_id and step.status == "ok"}
+    withdrawn = [
+        entry
+        for entry in ch.entries
+        if entry.withdrawn and entry.file in applied_ok and entry.file not in replaced
+    ]
+    if not withdrawn:
+        return [], []
+    withdrawn_files = [entry.file for entry in withdrawn]
+    if table_hooks is None:
+        return withdrawn_files, []
+    parsed = tuple(
+        _read_migration(bundle.files, entry)
+        for entry in withdrawn
+        if (_MIGRATIONS_DIR + entry.file) in bundle.files
+    )
+    if not parsed:
+        return withdrawn_files, []
+    if pending is None:
+        by_file = {entry.file: entry for entry in ch.entries}
+
+        def satisfied(entry: ChainEntry) -> bool:
+            while entry.file not in applied_ok:
+                if entry.replaces is None:
+                    return False
+                entry = by_file[entry.replaces]
+            return True
+
+        pending = tuple(
+            _read_migration(bundle.files, entry)
+            for entry in chain.effective_order(ch)
+            if not entry.withdrawn and not satisfied(entry) and (_MIGRATIONS_DIR + entry.file) in bundle.files
+        )
+    skip = (
+        {
+            fold(key)
+            for key in table_hooks.touched_table_objects(
+                Work(outcome=WORK, applied=(), pending=(*pending, *set_aside_migrations))
+            )
+        }
+        if (pending or set_aside_migrations)
+        else set()
+    )
+    managed_tables = {
+        fold(key): key
+        for key, row in recorded.objects.items()
+        if row.status == "managed" and not _is_module(key)
+    }
+    keys = sorted(
+        {
+            managed_tables[fold(key)]
+            for key in table_hooks.touched_table_objects(Work(outcome=WORK, applied=(), pending=parsed))
+            if fold(key) in managed_tables and fold(key) not in skip
+        }
+    )
+    if not keys:
+        return [], []
+    try:
+        table_hooks.read_back(session, bundle, keys, None)
+    except ToolError as error:
+        if error.reason_code != "READBACK_MISMATCH":
+            raise
+        return withdrawn_files, list(error.detail.get("objects", []))
+    return [], []
+
+
+def _refuse_policy_batches(work: Work, config: Config) -> None:
+    """Enforce [project] data_batches and [project] schema_owner_policy at plan and deploy time."""
+    for migration in work.pending:
+        for number, batch in enumerate(migration.batches, start=1):
+            if batch.kind == "data" and not config.project.data_batches:
+                raise refused(
+                    "DATA_BATCH_FORBIDDEN",
+                    f"{migration.file} batch {number} (line {batch.first_line}) is a data batch "
+                    "('-- azsqlcd:data'), and [project] data_batches is false in azsqlcd.toml. "
+                    "Set data_batches = true in azsqlcd.toml to run data batches",
+                    migration=migration.file,
+                    batch=number,
+                    line=batch.first_line,
+                )
+            if config.project.schema_owner_policy == SCHEMA_OWNER_DBA_PRECREATED:
+                line = lint.create_schema_line(batch)
+                if line is not None:
+                    raise refused(
+                        "SCHEMA_CREATE_FORBIDDEN",
+                        f"{migration.file} batch {number} (line {line}) runs CREATE SCHEMA, and "
+                        "[project] schema_owner_policy is 'dba_precreated' in azsqlcd.toml. "
+                        "An administrator must pre-create the schema (for example CREATE SCHEMA "
+                        "[name] AUTHORIZATION [dbo]) outside the migration",
+                        migration=migration.file,
+                        batch=number,
+                        line=line,
+                    )
+
+
+def _has_module_work(bundle: Bundle, recorded: State, scope: Scope | None) -> bool:
+    """True when the bundle changes or drops at least one module relative to recorded state.
+
+    Pure: checked before querying azsqlcd.run (read_failed_runs) for N2-F1 recovery so a release
+    that does not touch modules never sends read_failed_runs when A7 refuses it.
+    """
+    managed_bundle = _managed_files(bundle, scope)
+    try:
+        in_release = module_files(managed_bundle.files)
+        tombstones = (
+            {
+                t.object_key: t
+                for t in chain.parse_tombstones(
+                    _utf8(managed_bundle.files, chain.TOMBSTONES_PATH, "TOMBSTONE_INVALID")
+                )
+            }
+            if chain.TOMBSTONES_PATH in managed_bundle.files
+            else {}
+        )
+    except ToolError:
+        return False
+    written = {fold(key): key for key in (*tombstones, *in_release)}
+    managed = {written.get(fold(key), key): row for key, row in _managed_modules(recorded).items()}
+    return bool(_module_changes(in_release, managed)) or any(key in managed for key in tombstones)
+
+
 def environment_work(
     bundle: Bundle,
     config: Config,
@@ -1707,6 +1921,8 @@ def environment_work(
     recorded: State,
     aside: Aside,
     table_hooks: TableHooks | None,
+    *,
+    dependant_broken: Collection[int] = (),
 ) -> tuple[Work, Aside, Hold | None, dict[str, tuple[ChainEntry, set_aside.SetAside]], list[str]]:
     """pending_work for one environment, as the plan computes it: with the holds of its products
     ([products]), the migrations that it skips as not managed ([env.<name>] not_managed) and its scope.
@@ -1727,6 +1943,7 @@ def environment_work(
         table_hooks.model if table_hooks is not None and held_here else None,
         hold,
         scope,
+        dependant_broken=dependant_broken,
     )
     return work, aside, hold, skips, skipped
 
@@ -1769,8 +1986,9 @@ def compute_plan(
     # acceptance: read_state ended as lock timeout 1222 behind the ALTER TABLE of a deploy).
     if not lock_held and not catalog.applock_test(session):
         raise locked("RUN_LIVE", "a deploy or a resolve runs on this database now; plan again when it ended")
-    check_fence(catalog.fence_facts(session), target.database)
-    recorded = state.read_state(session)
+    cached = session if isinstance(session, ReadCache) else ReadCache(session)
+    check_fence(catalog.fence_facts(cached), target.database)
+    recorded = state.read_state(cached)
     if (recorded.meta.project, recorded.meta.environment) != (config.project.name, env):
         raise refused(
             "FENCE_META_MISMATCH",
@@ -1791,8 +2009,26 @@ def compute_plan(
             if run.status == "running"
         ]
 
-    aside = set_aside.read(session, config, recorded)
-    work, aside, hold, skips, skipped = environment_work(bundle, config, env, recorded, aside, table_hooks)
+    aside = set_aside.read(cached, config, recorded)
+    try:
+        work, aside, hold, skips, skipped = environment_work(
+            bundle, config, env, recorded, aside, table_hooks
+        )
+    except ToolError as error:
+        if error.reason_code != "CATCHUP_REQUIRED" or not _has_module_work(bundle, recorded, scope):
+            raise
+        broken = {
+            run.release_seq
+            for run in state.read_failed_runs(cached)
+            if run.status == "failed"
+            and run.reason_code == "DEPENDANT_BROKEN"
+            and run.release_seq > recorded.recorded_release_seq
+        }
+        if not broken:
+            raise
+        work, aside, hold, skips, skipped = environment_work(
+            bundle, config, env, recorded, aside, table_hooks, dependant_broken=broken
+        )
     manifest = bundle.manifest
     recorded_sha = recorded.recorded_git_sha
     repo = repo_url.rstrip("/") if repo_url else None
@@ -1832,6 +2068,7 @@ def compute_plan(
             "sent; older module text is never deployed again"
         )
         return sealed()
+    _refuse_policy_batches(work, config)
     notes += work.warnings
 
     # keys as the state holds them. The release can spell a key in another letter case: where a key
@@ -1839,7 +2076,7 @@ def compute_plan(
     managed = {key: row for key, row in recorded.objects.items() if row.status == "managed"}
     managed_modules = _managed_modules(recorded)
     rows = {fold(key): row for key, row in managed.items()}
-    user_objects = catalog.list_user_objects(session, scope)
+    user_objects = catalog.list_user_objects(cached, scope)
 
     # step 5: a create must not take over an object that the tool did not make
     taken = {_fold(found.schema, found.name) for found in user_objects}
@@ -1869,7 +2106,7 @@ def compute_plan(
         )
 
     # step 6: drift
-    captured = catalog.capture_modules(session, list(managed_modules))
+    captured = catalog.capture_modules(cached, list(managed_modules))
     live = {fold(key): capture for key, capture in captured.items()}
     absent = {fold(key) for key in managed_modules if key not in captured}
     tombstoned = {fold(key) for key in work.drops}
@@ -1930,12 +2167,12 @@ def compute_plan(
         if work.pending:
             table_keys = set(table_hooks.touched_table_objects(work))
             touched |= table_keys
-        differing |= table_hooks.table_drift(session, recorded, sorted(set(managed) - set(managed_modules)))
+        differing |= table_hooks.table_drift(cached, recorded, sorted(set(managed) - set(managed_modules)))
     touched_folded = {fold(key) for key in touched}
     drifted = sorted(key for key in differing if fold(key) in touched_folded)
     if drifted:
         by_hand = (
-            None if table_hooks is None else _applied_by_hand(table_hooks, session, bundle, work, drifted)
+            None if table_hooks is None else _applied_by_hand(table_hooks, cached, bundle, work, drifted)
         )
         raise _drift("DRIFT_TOUCHED", "this release changes it", drifted, differing, absent, by_hand)
     if differing and environment.drift == "block":
@@ -1944,12 +2181,28 @@ def compute_plan(
     if table_hooks is not None and scope is not None:
         _refuse_stale_rows(
             table_hooks,
-            session,
+            cached,
             bundle,
             work,
             sorted(set(managed) - set(managed_modules)),
             {*touched_folded, *(fold(key) for key in differing)},
         )
+    if has_withdrawn_without_replacement(bundle):
+        w_files, w_objects = withdrawn_applied_drift(
+            cached, bundle, recorded, table_hooks, work.pending, work.set_aside
+        )
+        if w_objects:
+            details = ", ".join(f"{item['object']} ({', '.join(item['properties'])})" for item in w_objects)
+            notes.append(
+                f"WITHDRAWN_APPLIED: {', '.join(w_files)} was withdrawn with no replacement after "
+                f"this database applied it; {details} still differs from the model of this release. "
+                "Compare with the table files, repair by hand, and run azsqlcd resolve --accept-drift"
+            )
+        elif w_files:
+            notes.append(
+                f"WITHDRAWN_APPLIED: {', '.join(w_files)} was withdrawn with no replacement after "
+                "this database applied it; compare this database with the files and repair by hand"
+            )
 
     # step 7: CREATE OR ALTER would store the module with the flags of the session
     legacy = sorted(
@@ -1977,7 +2230,11 @@ def compute_plan(
         for key in {*(c.key for c in work.module_changes if c.action != "create"), *work.unbinds}
         if names.parse_object_key(key)[0] == "VIEW"
     )
-    indexed = [key for key in altered_views if catalog.has_index(session, key)]
+    if len(altered_views) > 1:
+        with_index = {fold(key) for key in catalog.indexed_views(cached)}
+        indexed = [key for key in altered_views if fold(key) in with_index]
+    else:
+        indexed = [key for key in altered_views if catalog.has_index(cached, key)]
     if indexed:
         raise refused(
             "INDEXED_VIEW",
@@ -2007,7 +2264,7 @@ def compute_plan(
         # Without it the unit would fail at the statement that names it, after the batches before it
         missing = [
             names.quote(name)
-            for name in (table_hooks.missing_partition_schemes(session, work) if work.pending else [])
+            for name in (table_hooks.missing_partition_schemes(cached, work) if work.pending else [])
         ]
         if missing:
             raise refused(
@@ -2020,8 +2277,8 @@ def compute_plan(
                 schemes=missing,
             )
         # A12: the dependants are read now, while the old names of the tables still resolve
-        dependants = tuple(sorted(table_hooks.dependants_to_check(session, work)))
-        findings = table_hooks.blockers_and_dependants(session, work, config)
+        dependants = tuple(sorted(table_hooks.dependants_to_check(cached, work)))
+        findings = table_hooks.blockers_and_dependants(cached, work, config)
         if findings.blockers:
             raise refused(
                 "TABLE_BLOCKER",
@@ -2032,11 +2289,11 @@ def compute_plan(
         # A12: what the engine says of each dependant now. The runner fails one only for a finding
         # that is not here. A key with no answer is a defect of the hooks: it is never read as sound
         before = {
-            fold(key): found for key, found in table_hooks.dependant_findings(session, dependants).items()
+            fold(key): found for key, found in table_hooks.dependant_findings(cached, dependants).items()
         }
         dependant_findings = {key: tuple(sorted(before[fold(key)])) for key in dependants}
         pre_broken = tuple(key for key in dependants if dependant_findings[key])
-        collisions = table_hooks.sub_object_collisions(session, work, recorded) if work.pending else []
+        collisions = table_hooks.sub_object_collisions(cached, work, recorded) if work.pending else []
         if collisions:
             raise refused(
                 "NAME_COLLISION",
@@ -2045,7 +2302,7 @@ def compute_plan(
                 "--mark-applied <migration>; else rename one of the two",
                 objects=collisions,
             )
-        refresh = [] if units[0].kind == "nontx" else table_hooks.refresh_set(session, work)
+        refresh = [] if units[0].kind == "nontx" else table_hooks.refresh_set(cached, work)
         units = (_with_table_steps(units[0], refresh, table_keys),)
 
     if leaving or skips:
@@ -2078,7 +2335,7 @@ def compute_plan(
     # The history table of a system-versioned table is a row of sys.objects that the engine owns:
     # it has no file and no managed row, and it is not an unmanaged object. Without a table model
     # no table is listed, so the catalog is not asked.
-    history = {} if table_hooks is None else catalog_tables.history_tables(session)
+    history = {} if table_hooks is None else catalog_tables.history_tables(cached)
     owned_by_engine = {fold(key) for key in history}
     unmanaged = sorted(
         key
@@ -2090,7 +2347,7 @@ def compute_plan(
         and in_scope(scope, key)
     )
     # a trigger follows its table out of the scope
-    kept = catalog.triggers_in_scope(session, scope, unmanaged)
+    kept = catalog.triggers_in_scope(cached, scope, unmanaged)
     unmanaged = [key for key in unmanaged if names.parse_object_key(key)[0] != "TRIGGER" or key in kept]
     notes += _temporal_notes(work.destructive, history)
     if scope is not None:
@@ -2104,7 +2361,7 @@ def compute_plan(
                 "and not listed"
             )
         if not scope.every_schema:
-            notes += [unscoped_note(name) for name in catalog.list_schemas(session) if not scope.listed(name)]
+            notes += [unscoped_note(name) for name in catalog.list_schemas(cached) if not scope.listed(name)]
 
     # step 9
     syntax_check = None
@@ -2125,7 +2382,7 @@ def compute_plan(
 
     # step 10: facts for the approver
     tables = sorted(key for key in table_keys if key.startswith("TABLE:"))
-    facts = catalog.table_facts(session, tables)
+    facts = catalog.table_facts(cached, tables)
     return sealed(
         outcome=WORK if units else plan.outcome,
         touched=tuple(
@@ -2142,6 +2399,6 @@ def compute_plan(
         table_facts=tuple(
             TableFact(key, facts[key].rows, facts[key].reserved_pages) for key in sorted(facts)
         ),
-        service_objective=catalog.service_objective(session),
+        service_objective=catalog.service_objective(cached),
         syntax_check=syntax_check,
     )

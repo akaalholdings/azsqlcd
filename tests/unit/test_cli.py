@@ -33,7 +33,7 @@ from azsqlcd.session import AccessToken
 from azsqlcd.sqlerrors import ErrorClass, SqlError, sql_error
 from support.fake_session import FakeSession
 from unit import test_onboard as onboard_db
-from unit.test_resolve import ACTIONS, REASON
+from unit.test_resolve import ACTIONS, REASON, nontx_step
 from unit.test_runner import (
     ADD_C,
     BUILD_INDEX,
@@ -340,7 +340,8 @@ def test_the_stage_workflow_gives_a_deploy_exactly_one_plan_flag_in_each_mode():
 
 def test_the_composite_action_passes_the_args_block_and_no_argument_of_its_own():
     script = "\n".join(
-        str(node.get("run", "")) for node in walk(yaml.safe_load(WORKFLOW_FILES[0].read_text()))
+        str(node.get("run", ""))
+        for node in walk(yaml.safe_load(WORKFLOW_FILES[0].read_text(encoding="utf-8")))
     )
     # -P is a flag of the interpreter: the checkout that the tool reads is not on its module path
     assert 'python -P -m azsqlcd "${ARGS[@]}"' in script
@@ -535,12 +536,12 @@ def test_a_run_error_gives_its_exit_code_and_writes_its_report(stage, exit_code,
     code, _ = call(argv, db, parse_only_session())
 
     assert code == exit_code
-    report = json.loads((tmp_path / "report" / "report.json").read_text())
+    report = json.loads((tmp_path / "report" / "report.json").read_text(encoding="utf-8"))
     assert (report["exit_code"], report["reason_code"]) == (exit_code, reason_code)
     outputs = ci.outputs()
     assert (outputs["exit_code"], outputs["reason_code"]) == (str(exit_code), reason_code)
     if exit_code != 25:  # the plan was computed under the lock: the hash and plan.json are there
-        plan_doc = json.loads((tmp_path / "report" / "plan.json").read_text())
+        plan_doc = json.loads((tmp_path / "report" / "plan.json").read_text(encoding="utf-8"))
         assert outputs["plan_sha256"] == report["plan_sha256"] == plan_doc["plan_sha256"]
 
 
@@ -601,7 +602,7 @@ def test_a_connection_that_dies_in_a_read_is_exit_24(tmp_path, ci):
 def test_an_error_that_the_tool_does_not_know_is_22_tool_defect_and_its_text_is_told_before_a_session(
     tmp_path, ci, capsys
 ):
-    (tmp_path / "file").write_text("not a directory")
+    (tmp_path / "file").write_text("not a directory", encoding="utf-8")
     argv, db = a_plan(tmp_path)
     argv[argv.index("--out") + 1] = str(tmp_path / "file" / "plan")
 
@@ -703,7 +704,7 @@ def test_plan_writes_pending_and_the_hash_of_the_plan_file(tmp_path, ci, capsys)
     code, sessions = call(argv, db, second)
 
     outputs = ci.outputs()
-    plan_doc = json.loads((tmp_path / "plan" / "plan.json").read_text())
+    plan_doc = json.loads((tmp_path / "plan" / "plan.json").read_text(encoding="utf-8"))
     assert code == 0 and set(outputs) == {"pending", "plan_sha256", "exit_code", "reason_code"}
     assert (outputs["pending"], outputs["plan_sha256"]) == ("true", plan_doc["plan_sha256"])
     assert plan_doc["token_minutes_left"] in (58, 59) and plan_doc["units"][0]["kind"] == "tx"
@@ -732,7 +733,7 @@ def test_the_plan_links_each_step_to_its_file_at_the_commit_of_the_release(tmp_p
 
     call(argv, db, parse_only_session())
 
-    step = json.loads((tmp_path / "plan" / "plan.json").read_text())["units"][0]["steps"][0]
+    step = json.loads((tmp_path / "plan" / "plan.json").read_text(encoding="utf-8"))["units"][0]["steps"][0]
     assert step["url"] == f"https://github.example/akaal/db-sales/blob/{'c' * 40}/migrations/{M1}#L1"
     assert f"]({step['url']})" in ci.text()
 
@@ -763,7 +764,7 @@ def test_no_token_batch_text_or_definition_text_reaches_what_a_failing_deploy_pr
 
     assert code == 21 and db.sent(BATCH) != []
     printed = capsys.readouterr()
-    written = "".join(path.read_text() for path in (tmp_path / "report").iterdir())
+    written = "".join(path.read_text(encoding="utf-8") for path in (tmp_path / "report").iterdir())
     everything = printed.out + printed.err + ci.text() + written
     for never in (TOKEN, "batch_marker", "definition-marker", "engine_marker", "Server="):
         assert never not in everything
@@ -787,7 +788,7 @@ def test_a_value_in_the_name_place_of_an_engine_message_reaches_no_output(tmp_pa
     assert (
         "BATCH_FAILED: step 0001__a.sql#1 failed: [OTHER 207] Invalid column name <redacted>." in printed.err
     )
-    report = (tmp_path / "report" / "report.json").read_text()
+    report = (tmp_path / "report" / "report.json").read_text(encoding="utf-8")
     [log] = log_dir.glob("azsqlcd-*-deploy.jsonl")
     (status,) = db.sent("UPDATE [azsqlcd].[run] SET [status] = N'failed'")  # azsqlcd.run.error_text
     assert "Invalid column name <redacted>." in report and "Invalid column name <redacted>." in status
@@ -804,7 +805,7 @@ def test_show_error_text_prints_the_engine_message_in_full_on_stderr_only(tmp_pa
 
     printed = capsys.readouterr()
     assert code == 21 and f"(--show-error-text): {ENGINE_MESSAGE}" in printed.err
-    written = "".join(path.read_text() for path in (tmp_path / "report").iterdir())
+    written = "".join(path.read_text(encoding="utf-8") for path in (tmp_path / "report").iterdir())
     assert "engine_marker" not in printed.out + ci.text() + written
     assert TOKEN not in printed.err and "batch_marker" not in printed.err
 
@@ -939,7 +940,7 @@ def test_gen_needs_a_table_model_and_resum_does_not(tmp_path, capsys):
     header = "-- azsqlcd:migration 0001__by_hand\n-- azsqlcd:mode tx\n"
     write(repo, "migrations/0001__by_hand.sql", header + "CREATE SCHEMA [sales];\nGO\n")
     assert cli.main(["gen", "--base", base, "--resum", "--root", str(repo)]) == 0
-    assert "0001__by_hand.sql sha256:" in (repo / "migrations" / "migrations.sum").read_text()
+    assert "0001__by_hand.sql sha256:" in (repo / "migrations" / "migrations.sum").read_text(encoding="utf-8")
     assert "wrote migrations/migrations.sum" in capsys.readouterr().out
     assert cli.main(["lint", "--root", str(repo)]) == 0
 
@@ -953,7 +954,9 @@ def test_gen_writes_the_migration_of_a_model_change_and_says_when_there_is_none(
     write(repo, "schema/schemas/sales.sql", "CREATE SCHEMA [sales];\n")
     assert cli.main(["gen", "--base", base, "--name", "add_schema", "--root", str(repo)]) == 0
     assert "wrote migrations/0001__add_schema.sql" in capsys.readouterr().out
-    assert "CREATE SCHEMA [sales];" in (repo / "migrations" / "0001__add_schema.sql").read_text()
+    assert "CREATE SCHEMA [sales];" in (repo / "migrations" / "0001__add_schema.sql").read_text(
+        encoding="utf-8"
+    )
 
 
 def test_gen_prints_code_object_and_hint_of_each_change_that_it_does_not_write(tmp_path, capsys):
@@ -1031,7 +1034,7 @@ def test_report_json_of_a_deploy_of_an_approved_plan_does_not_warn_of_a_syntax_c
     argv, plan_db = a_plan(tmp_path)
     assert call(argv, plan_db, parse_only_session())[0] == 0
     plan_file = tmp_path / "plan" / "plan.json"
-    assert json.loads(plan_file.read_text())["syntax_check"] == "ran"
+    assert json.loads(plan_file.read_text(encoding="utf-8"))["syntax_check"] == "ran"
     b = release.read_bundle(tmp_path / "release", argv[argv.index("--digest") + 1])
     deploy = ["deploy", *argv[1:5], *target(), "--expect-plan-file", str(plan_file)]
     deploy += ["--out", str(tmp_path / "report"), "--approved-by", "dba-1", "--approved-utc"]
@@ -1039,16 +1042,16 @@ def test_report_json_of_a_deploy_of_an_approved_plan_does_not_warn_of_a_syntax_c
 
     code, sessions = call(deploy, Db(Bundle(b.manifest, {}), recorded()))
 
-    report = json.loads((tmp_path / "report" / "report.json").read_text())
+    report = json.loads((tmp_path / "report" / "report.json").read_text(encoding="utf-8"))
     assert (code, len(sessions.opened), report["steps_applied"]) == (0, 1, [f"{M1}#1"])
     assert [note for note in report["warnings"] if "syntax check" in note] == []
 
     # a plan file that does not record the check (an older tool wrote it): the deploy runs and warns
-    doc = json.loads(plan_file.read_text())
+    doc = json.loads(plan_file.read_text(encoding="utf-8"))
     del doc["syntax_check"]
     plan_file.write_text(json.dumps(doc))
     code, _ = call(deploy, Db(Bundle(b.manifest, {}), recorded()))
-    report = json.loads((tmp_path / "report" / "report.json").read_text())
+    report = json.loads((tmp_path / "report" / "report.json").read_text(encoding="utf-8"))
     assert code == 0 and len([note for note in report["warnings"] if "is not proven" in note]) == 1
 
 
@@ -1057,7 +1060,9 @@ def test_a_plan_file_that_was_changed_or_that_is_absent_is_refused_and_no_sessio
     call(argv, plan_db, parse_only_session())
     plan_file = tmp_path / "plan" / "plan.json"
     deploy = ["deploy", *argv[1:5], *target(), "--out", str(tmp_path / "report"), "--ci", "github"]
-    plan_file.write_text(plan_file.read_text().replace('"database": "sales"', '"database": "other"'))
+    plan_file.write_text(
+        plan_file.read_text(encoding="utf-8").replace('"database": "sales"', '"database": "other"')
+    )
     for path in (plan_file, tmp_path / "plan" / "absent.json"):
         code, sessions = call([*deploy, "--expect-plan-file", str(path)])
         assert code == 22 and sessions.opened == []
@@ -1129,7 +1134,10 @@ def test_drift_export_writes_the_live_text_of_one_module_as_its_object_file(tmp_
 
     assert code == 0
     written = tmp_path / "tree" / "schema" / "procedures" / "sales.usp_changed.sql"
-    assert written.read_text() == "CREATE OR ALTER PROCEDURE [sales].[usp_changed] AS SELECT 'hot-fix';"
+    assert (
+        written.read_text(encoding="utf-8")
+        == "CREATE OR ALTER PROCEDURE [sales].[usp_changed] AS SELECT 'hot-fix';"
+    )
     assert "hot-fix" not in capsys.readouterr().out + ci.text()
     db.assert_order("azsqlcd:fence_facts", "azsqlcd:capture_modules")
 
@@ -1160,7 +1168,7 @@ def test_each_resolve_flag_runs_its_action_and_writes_the_report(scenario, tmp_p
         f"N'{run_note}: {REASON}'" in run_insert and "N'resolve'" in run_insert and "N'dba-9'" in run_insert
     )
     db.assert_order("BEGIN TRANSACTION", change, f"N'{step_note}'", "COMMIT TRANSACTION;")
-    report = json.loads((tmp_path / "report" / "report.json").read_text())
+    report = json.loads((tmp_path / "report" / "report.json").read_text(encoding="utf-8"))
     assert (report["command"], report["exit_code"], report["run_id"]) == ("resolve", 0, RUN_ID)
 
 
@@ -1193,6 +1201,48 @@ def test_force_no_readback_reaches_mark_applied(tmp_path, ci):
     assert accepted == 0 and ci.outputs()["reason_code"] == "OK"
 
 
+def test_force_no_readback_reaches_mark_not_applied(tmp_path, ci):
+    """A16: --force-no-readback is allowed for --mark-not-applied on non-index nontx steps."""
+    batch = "ALTER INDEX [IX_Order_c] ON [sales].[Order] REBUILD WITH (ONLINE = ON);"
+    b = bundle(mig(M1, batch, mode="nontx"))
+    st = nontx_step(b, "unknown")
+    argv = ["resolve", *on_disk(tmp_path, b), *target(), "--confirm-database", "sales", "--reason", REASON]
+
+    refused_code, _ = call([*argv, "--mark-not-applied", M1, "--ci", "github"], Db(b, st))
+    assert refused_code == 22 and ci.outputs()["reason_code"] == "NOT_PROVEN_ABSENT"
+
+    accepted_code, _ = call(
+        [*argv, "--mark-not-applied", M1, "--force-no-readback", "--ci", "github"], Db(b, st)
+    )
+    assert accepted_code == 0 and ci.outputs()["reason_code"] == "OK"
+
+
+def test_lint_command_skips_os_junk_and_refuses_case_mismatched_dirs(tmp_path, capsys):
+    """N4-14 & N4-03 through the CLI."""
+    repo_dir = tmp_path / "good"
+    (repo_dir / "schema" / "tables").mkdir(parents=True)
+    (repo_dir / "migrations").mkdir(parents=True)
+    (repo_dir / "azsqlcd.toml").write_text(TOML, encoding="utf-8")
+    (repo_dir / "migrations" / "migrations.sum").write_text("azsqlcd-sum 1\n", encoding="utf-8")
+    (repo_dir / "schema" / ".DS_Store").write_bytes(b"junk")
+    (repo_dir / "schema" / "tables" / "Thumbs.db").write_bytes(b"junk")
+    (repo_dir / "migrations" / "desktop.ini").write_bytes(b"junk")
+
+    code, _ = call(["lint", "--root", str(repo_dir)])
+    assert code == 0, capsys.readouterr()
+    capsys.readouterr()
+
+    bad_dir = tmp_path / "bad"
+    (bad_dir / "Schema" / "tables").mkdir(parents=True)
+    (bad_dir / "migrations").mkdir(parents=True)
+    (bad_dir / "azsqlcd.toml").write_text(TOML, encoding="utf-8")
+    (bad_dir / "migrations" / "migrations.sum").write_text("azsqlcd-sum 1\n", encoding="utf-8")
+
+    bad_code, _ = call(["lint", "--root", str(bad_dir)])
+    io = capsys.readouterr()
+    assert bad_code == 22 and "TREE_INVALID" in io.out and "Schema" in io.out
+
+
 def test_a_refused_resolve_action_writes_the_report_of_the_refusal(tmp_path, ci):
     b = bundle(mig(M1))
     argv = ["resolve", *on_disk(tmp_path, b), *target(), "--confirm-database", "other", "--reason", REASON]
@@ -1200,7 +1250,10 @@ def test_a_refused_resolve_action_writes_the_report_of_the_refusal(tmp_path, ci)
         [*argv, "--clear-run", "9", "--out", str(tmp_path / "report"), "--ci", "github"], Db(b, recorded())
     )
     assert code == 22 and ci.outputs()["reason_code"] == "CONFIRM_MISMATCH"
-    assert json.loads((tmp_path / "report" / "report.json").read_text())["reason_code"] == "CONFIRM_MISMATCH"
+    assert (
+        json.loads((tmp_path / "report" / "report.json").read_text(encoding="utf-8"))["reason_code"]
+        == "CONFIRM_MISMATCH"
+    )
 
 
 # ------------------------------------------------------------------ onboarding: where the files go
@@ -1227,10 +1280,10 @@ def test_a_baseline_report_goes_to_onboarding_env_of_the_working_directory_and_w
     assert code == 0 and ci.outputs() == {"exit_code": "0", "reason_code": "OK"}
     folder = tmp_path / "onboarding" / "dev"
     assert sorted(path.name for path in folder.iterdir()) == ["baseline-diff.md", "modules"]
-    report = (folder / "baseline-diff.md").read_text()
+    report = (folder / "baseline-diff.md").read_text(encoding="utf-8")
     assert "Report only. Nothing was written." in report and "usp_changed" in report
     # the live text of the module that differs is a file for the review, and it is in no log
-    assert "SELECT 'live';" in (folder / "modules" / "sales.usp_changed.sql").read_text()
+    assert "SELECT 'live';" in (folder / "modules" / "sales.usp_changed.sql").read_text(encoding="utf-8")
     assert "'live'" not in capsys.readouterr().out + ci.text()
     assert db.batches[0].startswith("SET XACT_ABORT ON;") and sessions.opened[0].closed
     assert all(batch.startswith(("SET ", "/* azsqlcd:")) for batch in db.batches)
@@ -1243,9 +1296,11 @@ def test_a_baseline_that_writes_records_the_run_and_writes_its_report_under_out(
     code, sessions = call(["baseline", *where, "--out", str(tmp_path / "report"), "--ci", "github"], db)
 
     assert code == 0 and ci.outputs() == {"exit_code": "0", "reason_code": "OK"}
-    report = json.loads((tmp_path / "report" / "report.json").read_text())
+    report = json.loads((tmp_path / "report" / "report.json").read_text(encoding="utf-8"))
     assert (report["command"], report["exit_code"], report["run_id"]) == ("baseline", 0, RUN_ID)
-    assert f"Recorded as run {RUN_ID}" in (tmp_path / "onboarding" / "dev" / "baseline-diff.md").read_text()
+    assert f"Recorded as run {RUN_ID}" in (tmp_path / "onboarding" / "dev" / "baseline-diff.md").read_text(
+        encoding="utf-8"
+    )
     db.assert_order(
         "sp_getapplock", "BEGIN TRANSACTION", "N'baseline', NULL, NULL, N'ok'", "COMMIT TRANSACTION;"
     )
@@ -1259,7 +1314,7 @@ def test_a_refused_baseline_writes_the_report_of_the_refusal_and_no_diff(tmp_pat
     code, sessions = call(["baseline", *where, "--out", str(tmp_path / "report"), "--ci", "github"], db)
 
     assert code == 22 and ci.outputs() == {"exit_code": "22", "reason_code": "BASELINE_ACK_REQUIRED"}
-    report = json.loads((tmp_path / "report" / "report.json").read_text())
+    report = json.loads((tmp_path / "report" / "report.json").read_text(encoding="utf-8"))
     assert (report["exit_code"], report["reason_code"]) == (22, "BASELINE_ACK_REQUIRED")
     assert not (tmp_path / "onboarding").exists() and sessions.opened[0].closed
 
@@ -1285,9 +1340,11 @@ def test_export_writes_the_object_files_under_out_and_its_reports_under_onboardi
         "onboarding/dev/snapshot.json",
         "schema/procedures/sales.usp_x.sql",
     ]
-    module = (tmp_path / "export" / "schema" / "procedures" / "sales.usp_x.sql").read_text()
+    module = (tmp_path / "export" / "schema" / "procedures" / "sales.usp_x.sql").read_text(encoding="utf-8")
     assert module.startswith("CREATE OR ALTER PROCEDURE [sales].[usp_x] AS\nSELECT 'live';")
-    snapshot = json.loads((tmp_path / "export" / "onboarding" / "dev" / "snapshot.json").read_text())
+    snapshot = json.loads(
+        (tmp_path / "export" / "onboarding" / "dev" / "snapshot.json").read_text(encoding="utf-8")
+    )
     assert snapshot == {"format": 1, "captures": {}, "column_order": {}}
     assert "'live'" not in capsys.readouterr().out + ci.text()
     # the fence comes before any read of a definition, and the session is given back closed
@@ -1612,7 +1669,7 @@ def test_the_plan_command_shows_the_destructive_list_first_in_the_summary_and_na
     code, _ = call(argv, Db(b, recorded_state), parse_only_session())
 
     assert code == 0
-    doc = json.loads((tmp_path / "plan" / "plan.json").read_text())
+    doc = json.loads((tmp_path / "plan" / "plan.json").read_text(encoding="utf-8"))
     assert [item["object"] for item in doc["destructive"]] == [OLD]
     summary = ci.summary.read_text(encoding="utf-8")
     banner = f"> **DESTRUCTIVE: {len(doc['destructive'])} item(s). Read each one.**"
@@ -2098,7 +2155,7 @@ def test_a_command_that_opens_no_session_writes_no_log(tmp_path, ci, log_dir):
 def test_a_log_directory_that_cannot_be_written_does_not_change_the_exit_code(
     tmp_path, ci, capsys, monkeypatch
 ):
-    (tmp_path / "a-file").write_text("not a directory")
+    (tmp_path / "a-file").write_text("not a directory", encoding="utf-8")
     monkeypatch.setenv(trace.LOG_DIR_VARIABLE, str(tmp_path / "a-file" / "logs"))
 
     argv, db = a_failing_deploy(tmp_path)

@@ -54,6 +54,7 @@ TOML = """
 name = "sales"
 tenant_id = "11111111-1111-1111-1111-111111111111"
 table_model = false
+data_batches = true
 module_chunk = 2
 min_token_minutes = 20
 
@@ -1009,6 +1010,7 @@ def database(
     db.respond(
         "azsqlcd:has_index", lambda batch: [[(int(any(f"[{name}]" in batch for name in indexed_views)),)]]
     )
+    db.respond("azsqlcd:indexed_views", [[("sales", name) for name in indexed_views]])
     return db
 
 
@@ -2654,3 +2656,104 @@ def test_a_migration_that_a_deploy_applied_still_ends_the_first_deploy():
     step = StepRow(1, 1, "migration", M1, applied(b, M1)[0].file_sha256, "ok", None)
     error = refusal(pending_work, b, recorded(steps=[step]), 100)
     assert (error.reason_code, error.detail.get("promote")) == ("CATCHUP_REQUIRED", 5)
+
+
+# ------------------------------------------------------------------ runtime DATA000 & N3-F2 & N1-F4/N5-06
+def test_plan_refuses_a_pending_data_batch_when_data_batches_is_false():
+    data_off = load_config(TOML.replace("data_batches = true\n", ""))
+    b = bundle(mig(M1, "-- azsqlcd:data\nUPDATE [sales].[Order] SET [c] = 1 WHERE [c] IS NULL;"))
+    st = recorded(seq=6)
+    error = refusal(planned, b, st, database(st), config=data_off)
+    assert (error.exit_code, error.reason_code) == (Exit.REFUSED, "DATA_BATCH_FORBIDDEN")
+    assert error.detail == {"migration": M1, "batch": 1, "line": 1}
+
+    # An already-applied data batch is not refused when data_batches = false
+    done_st = recorded(steps=applied(b, M1), seq=7)
+    assert planned(b, done_st, database(done_st), config=data_off).outcome == NOOP
+
+    # With data_batches = true the same pending migration is planned normally
+    assert planned(b, st, database(st), config=CONFIG).outcome == WORK
+
+
+def test_plan_refuses_create_schema_when_schema_owner_policy_is_dba_precreated():
+    dba_cfg = load_config(
+        TOML.replace("table_model = false", 'table_model = false\nschema_owner_policy = "dba_precreated"')
+    )
+    b = bundle(mig(M1, "CREATE SCHEMA [reporting];"))
+    st = recorded(seq=6)
+    error = refusal(planned, b, st, database(st), config=dba_cfg)
+    assert (error.exit_code, error.reason_code) == (Exit.REFUSED, "SCHEMA_CREATE_FORBIDDEN")
+    assert error.detail == {"migration": M1, "batch": 1, "line": 3}
+
+    # An already-applied CREATE SCHEMA is not refused
+    done_st = recorded(steps=applied(b, M1), seq=7)
+    assert planned(b, done_st, database(done_st), config=dba_cfg).outcome == NOOP
+
+    # Default policy (deploy_user) allows CREATE SCHEMA
+    assert planned(b, st, database(st), config=CONFIG).outcome == WORK
+
+
+def test_compute_plan_caches_read_state_and_batches_indexed_views_for_multiple_views():
+    """N1-F4 / N5-06: state tables are read once per plan even when hooks also call state.read_state,
+    and multiple altered views use one azsqlcd:indexed_views query instead of N has_index queries."""
+    v1, v2 = key("VIEW", "vw_a"), key("VIEW", "vw_b")
+    b = bundle(
+        mig(M1),
+        modules=[view("vw_a", "SELECT 2 AS [x]"), view("vw_b", "SELECT 2 AS [x]")],
+    )
+    st = recorded(
+        objects={
+            v1: row(v1, "CREATE VIEW [sales].[vw_a] AS SELECT 1 AS [x];", source="1" * 64),
+            v2: row(v2, "CREATE VIEW [sales].[vw_b] AS SELECT 1 AS [x];", source="1" * 64),
+        },
+        seq=6,
+    )
+
+    class StateReadingHooks(Hooks):
+        def dependants_to_check(self, session: Any, work: Work) -> list[str]:
+            state.read_state(session)
+            return []
+
+        def blockers_and_dependants(self, session: Any, work: Work, config: Any) -> TableFindings:
+            state.read_state(session)
+            return TableFindings()
+
+        def refresh_set(self, session: Any, work: Work) -> list[str]:
+            state.read_state(session)
+            return []
+
+    db = database(st)
+    result = planned(b, st, db, table_hooks=StateReadingHooks())
+    assert result.outcome == WORK
+    assert len(db.sent("azsqlcd:read_state.meta")) == 1
+    assert len(db.sent("azsqlcd:read_state.objects")) == 1
+    assert len(db.sent("azsqlcd:indexed_views")) == 1 and db.sent("azsqlcd:has_index") == []
+
+    # An indexed view among multiple altered views is still refused
+    blocked_db = database(st, indexed_views=["vw_b"])
+    error = refusal(planned, b, st, blocked_db, table_hooks=StateReadingHooks())
+    assert (error.exit_code, error.reason_code, error.detail) == (
+        Exit.REFUSED,
+        "INDEXED_VIEW",
+        {"objects": [v2]},
+    )
+
+
+def test_dependant_broken_recovery_allows_module_fix_without_weakening_catchup():
+    """N2-F1: pending_work with dependant_broken carries the failed release's migration only when
+    the follow-up release actually changes/drops a module and no earlier release is pending."""
+    b = bundle(mig(M1, added=6), modules=[proc("usp_fixed")], seq=7)
+    # Without dependant_broken: A7 refuses
+    assert refusal(pending_work, b, recorded(seq=5), 50).reason_code == "CATCHUP_REQUIRED"
+    # With dependant_broken={6} and a module change: allowed with catch-up note
+    work = pending_work(b, recorded(seq=5), 50, dependant_broken={6})
+    assert [m.file for m in work.pending] == [M1]
+    assert any("catch-up after DEPENDANT_BROKEN" in note for note in work.warnings)
+    # Without any module change or drop: still refused
+    no_mod = bundle(mig(M1, added=6), mig(M2, added=7), seq=7)
+    no_mod_err = refusal(pending_work, no_mod, recorded(seq=5), 50, dependant_broken={6})
+    assert no_mod_err.reason_code == "CATCHUP_REQUIRED"
+    # An earlier release strictly before the broken one is still caught up first
+    earlier = bundle(mig(M1, added=5), mig(M2, added=6), modules=[proc("usp_fixed")], seq=7)
+    err = refusal(pending_work, earlier, recorded(seq=4), 50, dependant_broken={6})
+    assert (err.reason_code, err.detail["promote"]) == ("CATCHUP_REQUIRED", 5)

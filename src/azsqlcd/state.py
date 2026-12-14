@@ -246,10 +246,11 @@ def setup_sql(config: Config, env: str, target_id: str) -> str:
     """The script that an administrator runs once in one target database (A2). Batches end with GO.
 
     Values of azsqlcd.toml appear only as N'...' literals, as bracket-quoted names and as the hex
-    of a client id; never in a comment. Three guards stop the script (SET NOEXEC ON): another
-    database or engine, state of another project, a principal name or SID that is taken. A
-    database that is bound to another environment keeps its meta row and the script raises at
-    its end; the users and grants exist by then, which resolve --rebind-environment needs (A16).
+    of a client id; never in a comment. Four guards stop the script (SET NOEXEC ON): another
+    database or engine, state of another project or state version, a database bound to another
+    environment, and a principal name or SID that is taken. A database that is bound to another
+    environment stops before any user, role or grant is created and keeps its meta row; after a
+    refresh from another environment, use resolve --rebind-environment (A16).
     """
     environment, target = resolve_target(config, env, target_id)
     project = config.project.name
@@ -313,11 +314,21 @@ def setup_sql(config: Config, env: str, target_id: str) -> str:
         )
         + ";",
     )
+    add(
+        "a database that is bound to another environment is never given the users or rights of this one.",
+        f"IF EXISTS (SELECT 1 FROM {_META}\n"
+        f"           WHERE [environment] <> {bound_to} {_EXACT})\n"
+        + _stop(
+            "azsqlcd setup: this database is bound to another environment. The meta row was not changed, "
+            "no user was created and no right was granted. After a refresh from another environment use "
+            "azsqlcd resolve --rebind-environment. In any other case this script ran in the wrong database."
+        )
+        + ";",
+    )
     for role, client_id in clients.items():
         _add_user(add, role, users[role], client_id)
     add(
-        "the meta row is written once. A database that is bound to another environment is not bound "
-        "again here: that is a decision for resolve --rebind-environment.",
+        "the meta row is written once, after the users and rights are in place.",
         f"IF NOT EXISTS (SELECT 1 FROM {_META})\n    "
         + _insert(
             _META,
@@ -328,11 +339,7 @@ def setup_sql(config: Config, env: str, target_id: str) -> str:
                 "environment": bound_to,
                 "created_utc": "SYSUTCDATETIME()",
             },
-        )
-        + f"\nELSE IF EXISTS (SELECT 1 FROM {_META} WHERE [environment] <> {bound_to} {_EXACT})\n"
-        "    RAISERROR(N'azsqlcd setup: this database is bound to another environment. The meta row was "
-        "not changed. After a refresh from another environment use azsqlcd resolve "
-        "--rebind-environment. In any other case this script ran in the wrong database.', 16, 1);",
+        ),
     )
     add("gives the session back to the administrator when a guard stopped the script.", "SET NOEXEC OFF;")
     return _HEADER + "\n" + "\nGO\n".join(batches) + "\nGO\n"

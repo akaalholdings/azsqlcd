@@ -273,6 +273,27 @@ def test_a_plan_reads_each_dependant_once_and_the_closure_once_for_each_set_of_r
     assert all(plan.out.count(f"dependant to check: {key} ") == 1 for key in checked)
     assert len(reads) == len(checked)
     assert sum("azsqlcd:dependant_chain" in batch for batch in batches) == 2  # two levels, one closure
+    # N1-F4 / N5-06: recorded state is read once per plan, not 4-5x across plan and TableHooks
+    assert sum("azsqlcd:read_state.meta" in batch for batch in batches) == 1
+    assert sum("azsqlcd:read_state.objects" in batch for batch in batches) == 1
+
+
+def test_a_table_alter_plan_reads_state_and_table_dependant_closure_once(project):
+    """N1-F4 / N5-06 / A36: altering a table with transitive dependants reads recorded state once
+    and reuses the cached dependant closure across dependants_to_check, blockers, and refresh_set."""
+    _, db = with_open_refs(project)
+    project.write_objects(ORDER_WIDE)
+    wide = project.release("a longer reference", "widen_reference")
+    sent = len(db.batches)
+
+    plan = project.tool("plan", *wide.where, "--out", str(project.out("plan")), db=db)
+
+    assert plan.code == 0, plan.err
+    batches = db.batches[sent:]
+    assert sum("azsqlcd:read_state.meta" in batch for batch in batches) == 1
+    assert sum("azsqlcd:read_state.objects" in batch for batch in batches) == 1
+    assert sum("azsqlcd:dependants_of" in batch for batch in batches) == 1
+    assert sum("azsqlcd:dependant_chain" in batch for batch in batches) == 2  # level 2 + empty level 3
 
 
 def test_a_pre_broken_view_on_a_view_does_not_undo_the_change_of_the_table_under_it(project):

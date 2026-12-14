@@ -238,11 +238,14 @@ class Project:
             assert generated.code == 0, generated.err
             file = next(line.split(" ")[1] for line in generated.out.splitlines() if "__" in line)
             path = self.repo / file
-            if "reason: TODO" in path.read_text():
-                path.write_text(path.read_text().replace("reason: TODO", "reason: agreed with the owner"))
+            if "reason: TODO" in path.read_text(encoding="utf-8"):
+                path.write_text(
+                    path.read_text(encoding="utf-8").replace("reason: TODO", "reason: agreed with the owner"),
+                    encoding="utf-8",
+                )
                 resum = self.tool("gen", "--base", self.main, "--resum", *root)
                 assert resum.code == 0, resum.err
-            added = chain.parse_migration(path.read_text(), path.name)
+            added = chain.parse_migration(path.read_text(encoding="utf-8"), path.name)
         for command in (["lint"], ["verify", "--base", self.main]):
             checked = self.tool(*command, *root)
             assert checked.code == 0, f"{command[0]}: {checked.out}{checked.err}"
@@ -262,7 +265,7 @@ class Project:
 
     def report(self) -> dict:
         """report.json of the last deploy or resolve."""
-        return json.loads((self.folder / f"report-{self.calls}" / "report.json").read_text())
+        return json.loads((self.folder / f"report-{self.calls}" / "report.json").read_text(encoding="utf-8"))
 
 
 @pytest.fixture
@@ -1125,7 +1128,8 @@ def test_an_export_passes_lint_and_verify_in_a_new_repository_and_a_baseline_rec
     assert done.code == 0, done.err
     assert (len(db.ddl), db.rows("run"), db.rows("object")) == sent  # an export changes nothing
     files = {
-        path.relative_to(exported).as_posix(): path.read_text() for path in exported.glob("schema/*/*.sql")
+        path.relative_to(exported).as_posix(): path.read_text(encoding="utf-8")
+        for path in exported.glob("schema/*/*.sql")
     }  # a repository path has forward slashes on every operating system
     paths = {names.path_for(obj.kind, getattr(obj, "schema", None), obj.name) for obj in db.model.values()}
     assert set(files) == paths | {VIEW[0], FUNCTION[0], PROCEDURE[0]}
@@ -1279,14 +1283,17 @@ def test_a_partitioned_table_is_created_changed_read_back_watched_for_drift_and_
 
     assert done.code == 0, done.err
     files = {
-        path.relative_to(exported).as_posix(): path.read_text() for path in exported.glob("schema/*/*.sql")
+        path.relative_to(exported).as_posix(): path.read_text(encoding="utf-8")
+        for path in exported.glob("schema/*/*.sql")
     }
     assert tables.head_model({path: text.encode() for path, text in files.items()}) == db.model
     text = files[ORDER_LINE_PATH]
     assert text.count("ON [PS_OrderYear]([OrderDate])") == 3 and text.count("ON [PRIMARY]") == 1
     moved = db.model[ORDER_LINE.key]
     assert isinstance(moved, Table) and moved.index("IX_OrderLine_Product").on == ON_PRIMARY
-    assert "it is partitioned" not in (exported / "onboarding" / "dev" / "export.md").read_text()
+    assert "it is partitioned" not in (exported / "onboarding" / "dev" / "export.md").read_text(
+        encoding="utf-8"
+    )
 
     # without an ON clause the engine puts the index on the scheme of the table: no drift again
     db.out_of_band(DROP_PRODUCT_INDEX, PRODUCT_INDEX + ";")
@@ -1466,7 +1473,10 @@ def estate(project: Project) -> FakeDatabase:
 
 
 def object_files(folder: Path) -> dict[str, str]:
-    return {path.relative_to(folder).as_posix(): path.read_text() for path in folder.glob("schema/*/*.sql")}
+    return {
+        path.relative_to(folder).as_posix(): path.read_text(encoding="utf-8")
+        for path in folder.glob("schema/*/*.sql")
+    }
 
 
 def test_a_database_is_onboarded_schema_by_schema_and_what_the_scope_leaves_out_is_never_seen(
@@ -1488,7 +1498,7 @@ def test_a_database_is_onboarded_schema_by_schema_and_what_the_scope_leaves_out_
         names.path_for(o.kind, getattr(o, "schema", None), o.name) for o in (SALES, CUSTOMER, ORDER, CURRENCY)
     }
     assert set(first_files) == paths | {VIEW[0], FUNCTION[0], PROCEDURE[0]}
-    report = (exported / "onboarding" / "dev" / "export.md").read_text()
+    report = (exported / "onboarding" / "dev" / "export.md").read_text(encoding="utf-8")
     assert not any(key in report for key in OUTSIDE | {INVOICE.key, DUE_KEY})
     assert "External tables in the schemas that were read: 1. They are skipped by their type" in report
     assert "0 object(s) stay unmanaged" in done.out
@@ -1508,7 +1518,7 @@ def test_a_database_is_onboarded_schema_by_schema_and_what_the_scope_leaves_out_
     out = project.out("plan")
     plan = project.tool("plan", *first.where, "--out", str(out), db=db)
     assert plan.code == 0, plan.err
-    planned = json.loads((out / "plan.json").read_text())
+    planned = json.loads((out / "plan.json").read_text(encoding="utf-8"))
     assert planned["unmanaged"] == []  # billing is in no list: not managed, and not seen either
     unscoped = [note for note in planned["notes"] if note.startswith("SCHEMA_UNSCOPED")]
     assert len(unscoped) == 1 and "[billing]" in unscoped[0]
@@ -1527,8 +1537,8 @@ def test_a_database_is_onboarded_schema_by_schema_and_what_the_scope_leaves_out_
     billing_paths = {"schema/schemas/billing.sql", "schema/tables/billing.Invoice.sql", DUE[0]}
     assert set(object_files(again)) == billing_paths
     assert 'Add "billing" to [scope] schemas of azsqlcd.toml' in done.out
-    snapshot = json.loads((again / "onboarding" / "dev" / "snapshot.json").read_text())
-    before = json.loads((project.repo / "onboarding" / "dev" / "snapshot.json").read_text())
+    snapshot = json.loads((again / "onboarding" / "dev" / "snapshot.json").read_text(encoding="utf-8"))
+    before = json.loads((project.repo / "onboarding" / "dev" / "snapshot.json").read_text(encoding="utf-8"))
     assert snapshot["captures"] == before["captures"] | {
         key: snapshot["captures"][key] for key in (BILLING.key, INVOICE.key)
     }
@@ -1568,7 +1578,7 @@ def test_a_database_is_onboarded_schema_by_schema_and_what_the_scope_leaves_out_
 
     out = project.out("plan")
     assert project.tool("plan", *second.where, "--out", str(out), db=db).code == 0
-    planned = json.loads((out / "plan.json").read_text())
+    planned = json.loads((out / "plan.json").read_text(encoding="utf-8"))
     assert planned["unmanaged"] == [] and not any("SCHEMA_UNSCOPED" in n for n in planned["notes"])
     sent = len(db.ddl)
     assert project.deploy(second, db).code == 0 and db.ddl[sent:] == []
@@ -1592,7 +1602,7 @@ def test_a_schema_that_no_list_names_is_a_note_of_the_plan_in_the_summary_of_git
     plan = project.tool("plan", *built.where, "--out", str(project.out("plan")), "--ci", "github", db=db)
 
     assert plan.code == 0, plan.err
-    summary = (tmp_path / "summary").read_text()
+    summary = (tmp_path / "summary").read_text(encoding="utf-8")
     assert "- SCHEMA_UNSCOPED \\[billing\\]: the schema is in neither \\[scope\\] schemas" in summary
     assert "external table(s) in the managed schemas: skipped by their type" in plan.out
     assert "1 external table(s)" in plan.out
@@ -1676,7 +1686,7 @@ def test_a_withdrawal_after_a_schema_left_the_scope_proves_and_generates_nothing
 
     # a pull request withdraws order_note with no replacement: the table file goes back
     project.write_objects(ORDER)
-    lines = (project.repo / chain.SUM_PATH).read_text().splitlines()
+    lines = (project.repo / chain.SUM_PATH).read_text(encoding="utf-8").splitlines()
     lines = [line + " withdrawn" if "order_note" in line else line for line in lines]
     project.write(chain.SUM_PATH, "\n".join(lines) + "\n")
     verified = project.tool("verify", "--root", str(project.repo), "--base", project.main)
@@ -1786,7 +1796,9 @@ def test_a_schema_that_leaves_the_scope_and_comes_back_is_compared_with_its_file
     out = project.out("plan")
     assert project.tool("plan", *left.where, "--out", str(out), db=db).code == 0
     steps = [
-        step["id"] for unit in json.loads((out / "plan.json").read_text())["units"] for step in unit["steps"]
+        step["id"]
+        for unit in json.loads((out / "plan.json").read_text(encoding="utf-8"))["units"]
+        for step in unit["steps"]
     ]
     assert steps == [f"unscope:{RATES_KEY}", f"unscope:{RATES_VIEW_KEY}"]
     sent = len(db.ddl)
@@ -1873,11 +1885,11 @@ def test_a_replacement_after_a_schema_left_the_scope_proves_and_sends_nothing_fo
     assert project.deploy(project.release("dbo leaves the scope"), dev).code == 0
 
     # the pull request withdraws 0002 and replaces it with its statements on sales only
-    old = (project.repo / "migrations/0002__order_note.sql").read_text().split("\n", 2)[2]
+    old = (project.repo / "migrations/0002__order_note.sql").read_text(encoding="utf-8").split("\n", 2)[2]
     dbo = "ALTER TABLE [dbo].[Rates] ADD [Name] nvarchar(50) NULL;\nGO\n"
     edge = "-- azsqlcd:allow REPLACEMENT_EDGE 0002__order_note.sql reason: same statements\n"
     head = "-- azsqlcd:migration 0003__order_note_v2\n-- azsqlcd:mode tx\n" + edge
-    lines = (project.repo / chain.SUM_PATH).read_text().splitlines()
+    lines = (project.repo / chain.SUM_PATH).read_text(encoding="utf-8").splitlines()
     lines = [line + " withdrawn" if "order_note" in line else line for line in lines]
     lines.append(f"0003__order_note_v2.sql sha256:{'0' * 64} tx replaces=0002__order_note.sql")
     project.write(chain.SUM_PATH, "\n".join(lines) + "\n")
@@ -1938,7 +1950,9 @@ def test_a_tombstone_outside_the_scope_is_refused_and_one_of_an_object_with_no_m
         f"TOMBSTONE_UNMANAGED {PING_KEY}: the release has a tombstone for it, the database has it, and "
         "this database records no managed row for it"
     )
-    assert note in planned.out and note in "".join(json.loads((out / "plan.json").read_text())["notes"])
+    assert note in planned.out and note in "".join(
+        json.loads((out / "plan.json").read_text(encoding="utf-8"))["notes"]
+    )
     sent = len(db.ddl)
     assert project.deploy(back, db).code == 0
     assert db.ddl[sent:] == [] and db.module(PING_KEY) is not None  # the tool drops no unmanaged object
@@ -2055,7 +2069,7 @@ def test_a_trigger_follows_its_table_out_of_the_scope(tmp_path, capsys):
     done = project.tool("export", "--root", str(project.repo), *TARGET, "--out", str(out), db=db)
     assert done.code == 0, done.err
     assert not (out / "schema" / "triggers").exists()
-    assert "tr_Load" not in (out / "onboarding" / "dev" / "export.md").read_text()
+    assert "tr_Load" not in (out / "onboarding" / "dev" / "export.md").read_text(encoding="utf-8")
 
     # a file for it is outside the scope too, and plan and drift do not list it as unmanaged
     project.write("schema/triggers/dbo.tr_Load.sql", trigger)
@@ -2066,7 +2080,7 @@ def test_a_trigger_follows_its_table_out_of_the_scope(tmp_path, capsys):
     built = project.build()
     out = project.out("plan")
     assert project.tool("plan", *built.where, "--out", str(out), db=db).code == 0
-    assert json.loads((out / "plan.json").read_text())["unmanaged"] == []
+    assert json.loads((out / "plan.json").read_text(encoding="utf-8"))["unmanaged"] == []
     drift = project.tool("drift", *built.where, db=db)
     assert drift.code == 0 and "tr_Load" not in drift.out
 
@@ -2095,7 +2109,7 @@ def test_a_managed_trigger_leaves_the_scope_with_its_table_and_is_never_dropped(
     out = project.out("plan")
     planned = project.tool("plan", *left.where, "--out", str(out), db=db)
     assert planned.code == 0, planned.err  # no MODULE_ORPHAN
-    document = json.loads((out / "plan.json").read_text())
+    document = json.loads((out / "plan.json").read_text(encoding="utf-8"))
     steps = [step["id"] for unit in document["units"] for step in unit["steps"]]
     assert steps == [f"unscope:{TEMP_LOAD.key}", f"unscope:{key}"] and document["destructive"] == []
     sent = len(db.ddl)
@@ -2137,7 +2151,7 @@ def test_without_a_scope_no_read_is_limited_and_no_schema_is_listed(project, tmp
     assert project.tool("export", "--root", str(project.repo), *TARGET, "--out", str(out), db=db).code == 0
     assert not db.sent("sys.schemas AS sx") and not db.sent("azsqlcd:list_schemas")
     assert not db.sent("is_external] = 0")
-    assert "## Scope" not in (out / "onboarding" / "dev" / "export.md").read_text()
+    assert "## Scope" not in (out / "onboarding" / "dev" / "export.md").read_text(encoding="utf-8")
 
 
 # ------------------------------------------------------------------ findings: the tool is wrong

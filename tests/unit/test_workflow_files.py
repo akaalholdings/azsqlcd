@@ -1314,7 +1314,7 @@ def test_onboard_passes_one_schema_to_the_export_and_to_both_baselines():
         )
         # the pinned tag (0.3.0) has the input schema: the caller passes it, and no line of the
         # caller still says that it needs a later tag (see the test of the pinned inputs)
-        text = (caller / ".github" / "workflows" / "onboard.yml").read_text()
+        text = (caller / ".github" / "workflows" / "onboard.yml").read_text(encoding="utf-8")
         assert called["schema"] == "${{ inputs.schema }}"
         assert "# schema:" not in text and "tag after" not in text
 
@@ -1378,7 +1378,7 @@ def test_outcome_file_holds_only_checked_values(tmp_path: Path, job_id: str):
         REASON_CODE="X\nexit_code=0", EXIT_CODE="0; rm -rf /", OUTCOME="success\noutcome=success"
     )
     assert run_step(script, tmp_path, hostile).returncode == 0
-    assert (tmp_path / "report" / "outcome.txt").read_text().splitlines() == [
+    assert (tmp_path / "report" / "outcome.txt").read_text(encoding="utf-8").splitlines() == [
         "job=deploy",
         "target=sales-prod",
         "outcome=none",
@@ -1456,7 +1456,7 @@ def test_record_attaches_plan_and_report_under_names_that_cannot_collide(tmp_pat
     ):
         (tmp_path / "out" / artefact).mkdir(parents=True)
         for name in files:
-            (tmp_path / "out" / artefact / name).write_text("{}")
+            (tmp_path / "out" / artefact / name).write_text("{}", encoding="utf-8")
     script = step_script(WORKFLOWS / "stage.yml", "record", "attach")
     done = run_step(script, tmp_path, {"RELEASE": "r57"}, {"gh": FAKE_GH})
     assert done.returncode == 0, done.stderr
@@ -1969,7 +1969,9 @@ def test_the_split_of_the_runners_says_that_the_pinned_tag_must_have_runs_on_dep
         tag
         for folder in CALLERS
         for path in (folder / ".github" / "workflows").glob("*.yml")
-        for tag in re.findall(r"azsqlcd/\.github/workflows/\w+\.yml@v([\d.]+)", path.read_text("utf-8"))
+        for tag in re.findall(
+            r"azsqlcd/\.github/workflows/\w+\.yml@v([\d.]+)", path.read_text(encoding="utf-8")
+        )
     }
     assert pinned == {"0.3.0"}, pinned
     split = setup_section("#### Managed identity")
@@ -2041,7 +2043,9 @@ def test_the_pinned_inputs_are_those_of_this_tree_while_it_is_the_pinned_version
         pytest.skip(f"this tree is {VERSION}; the pinned inputs are those of the tag v{PINNED_TAG}")
     for name, pinned in PINNED_INPUTS.items():
         assert set(load(WORKFLOWS / name)[True]["workflow_call"]["inputs"]) == pinned, name
-    accepted = re.search(r"^\s*([a-z|-]+)\) ;;$", (WORKFLOWS / "resolve.yml").read_text(), flags=re.MULTILINE)
+    accepted = re.search(
+        r"^\s*([a-z|-]+)\) ;;$", (WORKFLOWS / "resolve.yml").read_text(encoding="utf-8"), flags=re.MULTILINE
+    )
     assert accepted is not None and set(accepted.group(1).split("|")) == PINNED_RESOLVE_ACTIONS
 
 

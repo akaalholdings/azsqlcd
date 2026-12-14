@@ -1722,6 +1722,26 @@ def test_versioning_off_and_on_keep_the_place_of_a_partitioned_temporal_table():
     assert run(off, on) == model
 
 
+def test_versioning_off_and_on_keep_heap_compression_of_a_temporal_table():
+    """Temporal heap (nonclustered PK + heap DATA_COMPRESSION) keeps compression across OFF and ON."""
+    versioned = (
+        "CREATE TABLE [s].[HeapTemp] ([Id] int NOT NULL, "
+        "[From] datetime2(7) GENERATED ALWAYS AS ROW START NOT NULL, "
+        "[To] datetime2(7) GENERATED ALWAYS AS ROW END NOT NULL, "
+        "CONSTRAINT [PK_HeapTemp] PRIMARY KEY NONCLUSTERED ([Id]), "
+        "PERIOD FOR SYSTEM_TIME ([From], [To])) "
+        "WITH (DATA_COMPRESSION = PAGE, SYSTEM_VERSIONING = ON (HISTORY_TABLE = [s].[HeapTemp_History]))"
+    )
+    model = model_of("CREATE SCHEMA [s]", versioned)
+    assert table(model, "HeapTemp").compression == "PAGE"
+    off = run(model, "ALTER TABLE [s].[HeapTemp] SET (SYSTEM_VERSIONING = OFF)")
+    assert table(off, "HeapTemp").compression == "PAGE"
+    on = "ALTER TABLE [s].[HeapTemp] SET (SYSTEM_VERSIONING = ON (HISTORY_TABLE = [s].[HeapTemp_History]))"
+    restored = run(off, on)
+    assert table(restored, "HeapTemp").compression == "PAGE"
+    assert restored == model
+
+
 def test_a_new_partitioned_table_is_created_where_its_statement_says_with_its_keys():
     created = run(
         model_of("CREATE SCHEMA [s]"),

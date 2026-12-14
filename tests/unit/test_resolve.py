@@ -966,3 +966,83 @@ def test_mark_applied_takes_a_replacement_that_was_merged_after_a_later_migratio
     assert report.exit_code == 0
     (step,) = db.sent("N'migration'")
     assert f"N'{m4}'" in step
+
+
+# ------------------------------------------------------------------ A16: nontx read-back & force-no-readback
+@pytest.mark.parametrize("status", ["started", "unknown"])
+def test_mark_applied_of_nontx_step_with_table_model_reads_back_and_updates_table_captures(status):
+    """A16: when table_model = true (table_hooks given), mark-applied on a started/unknown nontx
+    step reads back touched tables and writes their captures in the same transaction."""
+    b = bundle(mig(M1, BUILD_INDEX, mode="nontx"))
+    db = Db(b, nontx_step(b, status))
+    db.respond("azsqlcd:sub_object", [[(1, 0)]])
+    hooks = Hooks()
+
+    resolve(mark_applied, b, db, M1, table_hooks=hooks)
+
+    assert hooks.read_back_calls == [([TABLE], M1, 0)]
+    (table_row,) = db.sent(lambda batch: batch.startswith("UPDATE [azsqlcd].[object]") and TABLE in batch)
+    assert f"N'{state.capture_sha256({'columns': ['a', 'c']})}'" in table_row
+    (step_row,) = db.sent("UPDATE [azsqlcd].[step]")
+    assert "SET [status] = N'ok'" in step_row and f"N'marked applied by run {RUN_ID}'" in step_row
+    db.assert_order("BEGIN TRANSACTION", table_row, step_row, "N'resolve'", "COMMIT TRANSACTION;")
+
+
+def test_mark_applied_of_nontx_step_with_table_model_refuses_readback_mismatch():
+    b = bundle(mig(M1, BUILD_INDEX, mode="nontx"))
+    db = Db(b, nontx_step(b, "unknown"))
+    db.respond("azsqlcd:sub_object", [[(1, 0)]])
+    error = refusal(
+        mark_applied,
+        b,
+        db,
+        M1,
+        table_hooks=Hooks(mismatch="TABLE:[sales].[Order] differs (indexes)"),
+    )
+    assert (error.exit_code, error.reason_code) == (Exit.REFUSED, "READBACK_MISMATCH")
+    assert db.sent(WRITE) == []
+
+
+def test_mark_applied_of_nontx_step_skips_table_readback_with_force_no_readback():
+    b = bundle(mig(M1, BUILD_INDEX, mode="nontx"))
+    db = Db(b, nontx_step(b, "unknown"))
+    db.respond("azsqlcd:sub_object", [[(1, 0)]])
+    hooks = Hooks(mismatch="would have failed if called")
+
+    resolve(mark_applied, b, db, M1, table_hooks=hooks, force_no_readback=True)
+
+    assert hooks.read_back_calls == []
+    assert db.sent("UPDATE [azsqlcd].[object]") == []
+    (step_row,) = db.sent("UPDATE [azsqlcd].[step]")
+    assert f"N'marked applied by run {RUN_ID}, no read-back'" in step_row
+
+
+@pytest.mark.parametrize(
+    "batch",
+    [
+        "ALTER INDEX [IX_Order_c] ON [sales].[Order] REBUILD WITH (ONLINE = ON);",
+        "ALTER TABLE [sales].[Order] ADD CONSTRAINT [CK_Order] CHECK ([c] > 0);",
+        RAW + "\n".join(SWAP_STATEMENTS),
+    ],
+)
+def test_mark_not_applied_allows_force_no_readback_for_non_index_nontx_steps(batch):
+    """A16: operators can clear a non-index nontx step with --force-no-readback and --reason."""
+    b = bundle(mig(M1, batch, mode="nontx"))
+    db = Db(b, nontx_step(b, "unknown"))
+
+    report = resolve(mark_not_applied, b, db, M1, force_no_readback=True)
+
+    assert report.exit_code == 0
+    assert db.sent("azsqlcd:sub_object") == []
+    (step_row,) = db.sent("UPDATE [azsqlcd].[step]")
+    assert "SET [status] = N'not_applied'" in step_row
+    assert f"N'marked not applied by run {RUN_ID}, no read-back'" in step_row
+
+
+def test_mark_not_applied_with_force_no_readback_still_requires_reason():
+    rebuild = "ALTER INDEX [IX_Order_c] ON [sales].[Order] REBUILD WITH (ONLINE = ON);"
+    b = bundle(mig(M1, rebuild, mode="nontx"))
+    db = Db(b, nontx_step(b, "started"))
+    opened: list = []
+    error = refusal(mark_not_applied, b, db, M1, force_no_readback=True, reason="  ", opened=opened)
+    assert (error.exit_code, error.reason_code, opened) == (Exit.REFUSED, "REASON_REQUIRED", [])

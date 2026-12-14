@@ -182,12 +182,6 @@ def wide_model(tables: int) -> model.Model:
     return gen.load_model(files)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="N5-01: Model.add / replace / remove of model.py build a whole Model for each statement. "
-    "The change is in needs_from_others of group P (model.py is not a file of this group). Remove "
-    "this marker with that change",
-)
 @pytest.mark.parametrize("tables", [5, 40])
 def test_validate_model_does_not_build_the_whole_model_for_each_statement(
     tables: int, monkeypatch: pytest.MonkeyPatch

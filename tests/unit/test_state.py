@@ -201,13 +201,28 @@ def test_a_second_setup_with_another_environment_name_raises_instead_of_rebindin
         "environment": "N'prod'",
         "created_utc": "SYSUTCDATETIME()",
     }
-    # The other branch compares the environment of the row with the one of this script and raises.
-    other_branch = meta[meta.index("ELSE") :]
-    assert words(other_branch)[:3] == ["ELSE", "IF", "EXISTS"]
-    assert "RAISERROR" in words(other_branch)
-    assert quoted_names(other_branch) == ["azsqlcd", "meta", "environment"]
-    assert strings(other_branch)[0] == "prod"
+    # The environment mismatch guard compares the environment of the meta row and stops the script.
+    (env_guard,) = [b for b in statements if quoted_names(b) == ["azsqlcd", "meta", "environment"]]
+    assert words(env_guard)[:2] == ["IF", "EXISTS"]
+    assert words(env_guard)[-5:] == ["RAISERROR", "SET", "NOEXEC", "ON", "END"]
+    assert strings(env_guard)[0] == "prod"
     assert strings(state.setup_sql(config(), "dev", "sales-dev")).count("dev") == 2  # insert and compare
+
+
+def test_another_environment_stops_the_script_before_any_user_role_or_grant():
+    script = setup()
+    all_batches = batches(script)
+    guard = next(
+        i for i, b in enumerate(all_batches) if "environment" in quoted_names(b) and "NOEXEC" in words(b)
+    )
+    text = all_batches[guard]
+    assert words(text)[:2] == ["IF", "EXISTS"] and "prod" in strings(text)
+    assert words(text)[-5:] == ["RAISERROR", "SET", "NOEXEC", "ON", "END"]
+    assert guard < index_of(script, "CREATE", "USER")
+    assert guard < index_of(script, "GRANT")
+    assert guard < index_of(script, "ALTER", "ROLE")
+    create_role = next(i for i, b in enumerate(all_batches) if any("CREATE ROLE" in s for s in strings(b)))
+    assert guard < create_role
 
 
 def test_state_of_another_project_stops_the_script_before_any_user_or_grant():
@@ -312,15 +327,10 @@ def test_a_second_run_on_a_database_with_the_same_binding_changes_nothing_and_ra
             seen.add(f"user {user}")
         elif "INSERT" in words(batch):
             assert flat.startswith("IF NOT EXISTS ( SELECT 1 FROM [azsqlcd] . [meta] ) INSERT INTO")
-            # the one raise of this batch needs a meta row with another environment
-            other = flat[flat.index("ELSE") :]
-            assert other.startswith(
-                "ELSE IF EXISTS ( SELECT 1 FROM [azsqlcd] . [meta] WHERE [environment] <> N'prod'"
-            )
-            assert flat.count("RAISERROR") == 1 and "RAISERROR" in other
+            assert "RAISERROR" not in words(batch)
             seen.add("meta")
         else:
-            # a guard: it raises only on another database, another engine, another project or version
+            # a guard: it raises only on another database, engine, project, version or environment
             assert first == "IF" and flat.count("RAISERROR") == 1 and "NOEXEC ON" in flat, batch
             assert "<>" in flat[: flat.index("BEGIN")]
             assert not {"CREATE", "INSERT", "UPDATE", "ALTER", "DROP", "EXEC"} & set(words(batch)), batch

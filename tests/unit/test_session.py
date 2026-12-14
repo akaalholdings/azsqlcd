@@ -907,3 +907,13 @@ def test_a_token_with_too_little_life_is_asked_for_once_more_before_the_stop():
     with pytest.raises(ToolError):
         connect_with(Opener(live), short, min_token_minutes=20)
     assert len(short.minted) == 2  # once more, and no loop
+
+
+def test_require_token_life_tailors_the_message_for_managed_identity():
+    with pytest.raises(ToolError) as stop:
+        require_token_life(AccessToken("t", int(NOW) + 540), 20, NOW, auth="managed-identity")
+    assert stop.value.reason_code == "TOKEN_TOO_SHORT"
+    assert "az login" not in stop.value.message
+    assert "Azure CLI" not in stop.value.message
+    assert "managed identity endpoint" in stop.value.message
+    assert "refresh" in stop.value.message

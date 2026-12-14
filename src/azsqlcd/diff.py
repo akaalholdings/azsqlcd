@@ -355,7 +355,15 @@ class _TableChange:
         if head.temporal is not None and not any(isinstance(c, PrimaryKey) for c in constraints):
             # The model holds no temporal table without its key. diff() refuses this change
             # (TEMPORAL_CHANGE); until then the table stands here with its columns and no versioning.
-            return UnversionedTable(head.schema, head.name, head.columns, constraints, indexes, on=head.on)
+            return UnversionedTable(
+                head.schema,
+                head.name,
+                head.columns,
+                constraints,
+                indexes,
+                compression=head.compression,
+                on=head.on,
+            )
         return replace(head, constraints=constraints, indexes=indexes)
 
     def drops_key(self, columns: Iterable[str]) -> bool:

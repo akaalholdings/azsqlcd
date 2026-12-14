@@ -252,7 +252,7 @@ def repository(folder, config_text: str) -> str:
     }
     for path, text in files.items():
         (folder / path).parent.mkdir(parents=True, exist_ok=True)
-        (folder / path).write_text(text)
+        (folder / path).write_text(text, encoding="utf-8")
     return str(folder)
 
 

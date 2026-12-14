@@ -6,8 +6,9 @@ never print a value. A required key that is missing is named with its table and 
 
 Keys with a default: project.module_chunk (100: what the template has; it sizes only the
 transactions of a first converge), project.server_suffixes, project.data_batches,
-project.park_failed, env.<name>.gated and env.<name>.auth. A setting that decides what a deploy may
-do (table_model, min_token_minutes, drift, the lock limits, the identities) has no default.
+project.park_failed, project.schema_owner_policy, env.<name>.gated and env.<name>.auth. A setting
+that decides what a deploy may do (table_model, min_token_minutes, drift, the lock limits, the
+identities) has no default.
 
 [scope] is optional. Without it every schema is managed, as before the table existed.
 [products.<name>] is optional. Without it no object belongs to a product and nothing is held.
@@ -50,6 +51,10 @@ _INT32_MAX = 2**31 - 1
 DEFAULT_MODULE_CHUNK = 100
 # How the jobs of a workflow get the token of the plan and of the deploy identity of an environment.
 AUTH_OIDC, AUTH_MANAGED_IDENTITY = "oidc", "managed-identity"
+# Who owns schemas created for the project (N3-F2): deploy_user allows CREATE SCHEMA in migrations;
+# dba_precreated forbids CREATE SCHEMA in migrations so DBAs pre-create schemas AUTHORIZATION [dbo].
+SCHEMA_OWNER_DEPLOY_USER, SCHEMA_OWNER_DBA_PRECREATED = "deploy_user", "dba_precreated"
+SCHEMA_OWNER_POLICIES = (SCHEMA_OWNER_DEPLOY_USER, SCHEMA_OWNER_DBA_PRECREATED)
 
 _EXAMPLE_TARGETS = (
     'targets = [{ id = "example-dev", server = "sql-example-dev.database.windows.net", '
@@ -200,6 +205,10 @@ class Project:
     # true: a migration whose batch fails in an environment is parked there (set_aside.py): later
     # releases deploy past it. false: the A7 rule refuses them until the migration is withdrawn.
     park_failed: bool = False
+    # deploy_user: a migration may run CREATE SCHEMA (owned by the deploy principal).
+    # dba_precreated: CREATE SCHEMA in a migration is refused by lint and plan
+    # (SCHEMA_CREATE_FORBIDDEN); an administrator pre-creates schemas with AUTHORIZATION [dbo].
+    schema_owner_policy: str = SCHEMA_OWNER_DEPLOY_USER
 
 
 @dataclass(frozen=True)
@@ -412,7 +421,7 @@ def load_config(text: str) -> Config:
         doc["project"],
         "project",
         ("name", "tenant_id", "table_model", "min_token_minutes"),
-        ("module_chunk", "server_suffixes", "data_batches", "park_failed"),
+        ("module_chunk", "server_suffixes", "data_batches", "park_failed", "schema_owner_policy"),
     )
     suffixes = DEFAULT_SERVER_SUFFIXES
     if "server_suffixes" in p:
@@ -423,6 +432,14 @@ def load_config(text: str) -> Config:
                 "must be a list of DNS suffixes that start with '.' and hold at least two labels, "
                 f"for example {DEFAULT_SERVER_SUFFIXES[0]}",
             )
+    schema_owner_policy = (
+        _str(p, "schema_owner_policy", "project") if "schema_owner_policy" in p else SCHEMA_OWNER_DEPLOY_USER
+    )
+    if schema_owner_policy not in SCHEMA_OWNER_POLICIES:
+        raise _fail(
+            "project.schema_owner_policy",
+            f"must be '{SCHEMA_OWNER_DEPLOY_USER}' or '{SCHEMA_OWNER_DBA_PRECREATED}'",
+        )
     project = Project(
         name=_printable(p, "name", "project"),
         tenant_id=_guid(p, "tenant_id", "project"),
@@ -432,6 +449,7 @@ def load_config(text: str) -> Config:
         server_suffixes=suffixes,
         data_batches=_bool(p, "data_batches", "project") if "data_batches" in p else False,
         park_failed=_bool(p, "park_failed", "project") if "park_failed" in p else False,
+        schema_owner_policy=schema_owner_policy,
     )
     if len(project.name) > 128:  # azsqlcd.meta.project is nvarchar(128)
         raise _fail("project.name", "must be at most 128 characters")

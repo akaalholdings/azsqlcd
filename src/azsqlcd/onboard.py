@@ -641,7 +641,7 @@ def _acknowledged(bundle: Bundle, env: str) -> frozenset[str]:
     if data is None:
         return frozenset()
     try:
-        doc = tomllib.loads(data.decode("utf-8"))
+        doc = tomllib.loads(data.decode("utf-8-sig"))
         listed = doc.get("modules")
         if set(doc) != {"modules"} or not isinstance(listed, list):
             raise ValueError

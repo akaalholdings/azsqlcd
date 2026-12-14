@@ -702,6 +702,36 @@ def test_one_function_starts_processes():
     assert start < source.index("subprocess.run(") < source.index("\ndef ", start + 1)
 
 
+def test_gh_decodes_output_as_utf8_with_replacement(monkeypatch: pytest.MonkeyPatch):
+    from types import SimpleNamespace
+
+    calls: list[tuple[list[str], dict[str, Any]]] = []
+
+    def fake_run(command: list[str], **kwargs: Any) -> Any:
+        calls.append((command, kwargs))
+        return SimpleNamespace(returncode=0, stdout='{"id": 42}', stderr="")
+
+    monkeypatch.setattr(setup_repo.subprocess, "run", fake_run)
+    assert setup_repo.gh("GET", "orgs/contoso/teams/dba") == {"id": 42}
+    assert setup_repo.gh("PUT", "repos/contoso/db-sales/environments/dev", {"a": 1}) == {"id": 42}
+    assert len(calls) == 2
+    for _, kwargs in calls:
+        assert kwargs["capture_output"] is True
+        assert kwargs["text"] is True
+        assert kwargs["encoding"] == "utf-8"
+        assert kwargs["errors"] == "replace"
+        assert kwargs["check"] is False
+    assert calls[0][1]["input"] is None
+    assert calls[1][1]["input"] == '{"a": 1}' and calls[1][0][-2:] == ["--input", "-"]
+
+    def failing_run(command: list[str], **kwargs: Any) -> Any:
+        return SimpleNamespace(returncode=1, stdout="", stderr="HTTP 403 forbidden\n")
+
+    monkeypatch.setattr(setup_repo.subprocess, "run", failing_run)
+    with pytest.raises(setup_repo.SetupError, match="HTTP 403 forbidden"):
+        setup_repo.gh("GET", "orgs/contoso/teams/dba")
+
+
 def test_the_check_names_the_merge_methods_that_the_repository_allows_beyond_squash():
     github = at_policy()
     rebase_merge_allowed(github)

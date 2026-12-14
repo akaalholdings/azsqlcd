@@ -24,6 +24,7 @@ from azsqlcd.lint import (
     lint_repo,
     secret_findings,
     secret_in_text,
+    working_tree_findings,
 )
 
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "lint"
@@ -74,7 +75,7 @@ def findings_of(case: str) -> list[Finding]:
 def expected_of(case: str) -> tuple[list[str], set[str]]:
     """(expected 'CODE path:line' lines, codes that the case is a near miss for)."""
     lines, near = [], set()
-    for line in (FIXTURES / case / "expected.txt").read_text().splitlines():
+    for line in (FIXTURES / case / "expected.txt").read_text(encoding="utf-8").splitlines():
         if line.startswith("# near-miss:"):
             near |= {code.strip() for code in line.split(":", 1)[1].split(",")}
         elif line.strip() and not line.startswith("#"):
@@ -107,6 +108,43 @@ def test_a_fixture_repository_gives_exactly_its_expected_findings(case):
     assert shown(findings_of(case)) == sorted(expected)
 
 
+def _inline_cases() -> list[tuple[str, dict[str, bytes], list[str], set[str]]]:
+    """In-memory broken + near-miss cases for rules tested in unit tests (without fixture folders)."""
+    dba_cfg = DEFAULT_CONFIG.replace(
+        b"table_model = false", b'table_model = false\nschema_owner_policy = "dba_precreated"'
+    )
+    return [
+        (
+            "schema_create_forbidden_broken",
+            repo("CREATE SCHEMA [sales];", files={"azsqlcd.toml": dba_cfg}),
+            [f"SCHEMA_CREATE_FORBIDDEN {MIGRATION}:3"],
+            set(),
+        ),
+        (
+            "schema_create_forbidden_near_miss",
+            repo("CREATE SCHEMA [sales];"),  # default policy is deploy_user
+            [],
+            {"SCHEMA_CREATE_FORBIDDEN"},
+        ),
+        (
+            "tree_invalid_broken",
+            with_config(
+                {"Schema/tables/sales.Order.sql": b"CREATE TABLE [sales].[Order] ([Id] int NOT NULL);\n"}
+            ),
+            ["TREE_INVALID Schema/tables/sales.Order.sql:1"],
+            set(),
+        ),
+        (
+            "tree_invalid_near_miss",
+            with_config(
+                {"schema/tables/sales.Order.sql": b"CREATE TABLE [sales].[Order] ([Id] int NOT NULL);\n"}
+            ),
+            [],
+            {"TREE_INVALID"},
+        ),
+    ]
+
+
 def test_every_code_has_a_case_that_breaks_the_rule_and_a_case_that_comes_close():
     broken: set[str] = set()
     close: set[str] = set()
@@ -114,6 +152,15 @@ def test_every_code_has_a_case_that_breaks_the_rule_and_a_case_that_comes_close(
         expected, near = expected_of(case)
         raised = {line.split(" ", 1)[0] for line in expected}
         assert not raised & near, f"{case} names a near miss that it raises"
+        broken |= raised
+        close |= near
+    for name, files, expected, near in _inline_cases():
+        found = lint_repo(files)
+        assert shown(found) == sorted(expected), name
+        for finding in found:
+            assert finding.severity == CODES[finding.code], name
+        raised = {line.split(" ", 1)[0] for line in expected}
+        assert not raised & near, f"{name} names a near miss that it raises"
         broken |= raised
         close |= near
     assert broken == set(CODES)
@@ -1467,3 +1514,128 @@ def test_the_parenthesis_rule_fires_on_no_sql_file_of_the_fixtures_the_example_a
     on_purpose |= {f"tests/fixtures/ddl/bad/{name}" for name in UNBALANCED_BAD_DDL}
     assert fired == on_purpose
     assert checked > 900, checked  # the corpus is read, not skipped
+
+
+# ------------------------------------------------------------------ LONG_LOCK on ALTER COLUMN
+def test_allow_long_lock_is_accepted_on_type_changing_alter_column():
+    """Type-changing ALTER COLUMN keeps ALTER_COLUMN_LOSSY backwards-compatible and also accepts
+    allow LONG_LOCK on the table without flagging ALLOW_UNUSED."""
+    lossy = "-- azsqlcd:allow ALTER_COLUMN_LOSSY [sales].[Order].[Amount] reason: widen decimal\n"
+    lock = "-- azsqlcd:allow LONG_LOCK [sales].[Order] reason: table has 5000 rows\n"
+    alter = "ALTER TABLE [sales].[Order] ALTER COLUMN [Amount] decimal(18, 4) NOT NULL;"
+
+    # Backwards-compatible: ALTER_COLUMN_LOSSY alone still passes
+    assert lint_repo(repo(lossy + alter)) == []
+    # Adding LONG_LOCK on the altered table is accepted without ALLOW_UNUSED
+    assert lint_repo(repo(lossy + lock + alter)) == []
+    # LONG_LOCK on another table is still ALLOW_UNUSED
+    assert shown(lint_repo(repo(lossy + lock.replace("[Order]", "[Other]") + alter))) == [
+        f"ALLOW_UNUSED {MIGRATION}:4"
+    ]
+    # In a nontx migration or on a table created in the same migration, LONG_LOCK is still ALLOW_UNUSED
+    assert shown(lint_repo(repo(lossy + lock + alter, mode="nontx"))) == [f"ALLOW_UNUSED {MIGRATION}:4"]
+    create = "CREATE TABLE [sales].[Order] ([Amount] decimal(10, 2) NOT NULL);\nGO\n"
+    assert shown(lint_repo(repo(create + lossy + lock + alter))) == [f"ALLOW_UNUSED {MIGRATION}:6"]
+
+
+# ------------------------------------------------------------------ N3-F2: schema_owner_policy
+def test_schema_owner_policy_dba_precreated_forbids_create_schema_in_migrations():
+    dba_cfg = DEFAULT_CONFIG.replace(
+        b"table_model = false", b'table_model = false\nschema_owner_policy = "dba_precreated"'
+    )
+    # model batch CREATE SCHEMA is refused under dba_precreated
+    found = lint_repo(repo("CREATE SCHEMA [reporting];", files={"azsqlcd.toml": dba_cfg}))
+    assert shown(found) == [f"SCHEMA_CREATE_FORBIDDEN {MIGRATION}:3"]
+    assert found[0].severity == "error" and "dba_precreated" in found[0].message
+
+    # raw batch CREATE SCHEMA is also refused under dba_precreated
+    raw_batch = (
+        "-- azsqlcd:raw SCHEMA:[reporting] reason: bootstrap\n"
+        "-- azsqlcd:allow RAW SCHEMA:[reporting] reason: reviewed\n"
+        "CREATE SCHEMA [reporting] AUTHORIZATION [dbo];"
+    )
+    found_raw = lint_repo(repo(raw_batch, files={"azsqlcd.toml": dba_cfg}))
+    assert shown(found_raw) == [f"SCHEMA_CREATE_FORBIDDEN {MIGRATION}:5"]
+
+    # string/comment mentioning CREATE SCHEMA does not trigger
+    comment_only = (
+        "-- CREATE SCHEMA [reporting];\n"
+        "CREATE TABLE [sales].[Note] ([Label] nvarchar(50) NOT NULL DEFAULT N'CREATE SCHEMA [x]');"
+    )
+    assert lint_repo(repo(comment_only, files={"azsqlcd.toml": dba_cfg})) == []
+
+    # default policy (deploy_user) still allows CREATE SCHEMA
+    assert lint_repo(repo("CREATE SCHEMA [reporting];")) == []
+
+    # withdrawn migration with CREATE SCHEMA is not blocked under dba_precreated
+    data = b"-- azsqlcd:migration 0001__change\n-- azsqlcd:mode tx\nCREATE SCHEMA [reporting];\n"
+    sum_line = f"azsqlcd-sum 1\n0001__change.sql sha256:{file_sha256(data)} tx withdrawn\n".encode()
+    files = {
+        "azsqlcd.toml": dba_cfg,
+        "migrations/0001__change.sql": data,
+        "migrations/migrations.sum": sum_line,
+    }
+    assert lint_repo(files) == []
+
+
+# ------------------------------------------------------------------ N4-14, N4-03: Windows/macOS path hygiene
+def test_os_junk_files_are_skipped_by_lint_repo_and_lint_change():
+    """N4-14: .DS_Store, Thumbs.db, desktop.ini in working trees never fail lint or verify."""
+    base = repo("CREATE TABLE [sales].[Order] ([Id] int NOT NULL);")
+    junk = {
+        "schema/.DS_Store": b"\x00\x00\x00\x01Bud1",
+        "schema/tables/Thumbs.db": b"PASSWORD = 'not_a_real_sql_file'",
+        "schema/views/Desktop.ini": b"[.ShellClassInfo]\r\n",
+        "migrations/desktop.ini": b"[.ShellClassInfo]\r\n",
+        "migrations/.ds_store": b"junk",
+        "onboarding/dev/THUMBS.DB": b"junk",
+    }
+    head = {**base, **junk}
+    assert lint_repo(head) == []
+    assert lint_change(base, head) == []
+
+
+@pytest.mark.parametrize(
+    ("bad_rel", "expected_path"),
+    [
+        ("Schema/tables/sales.Order.sql", "Schema"),
+        ("Migrations/migrations.sum", "Migrations"),
+        ("Onboarding/dev/export.md", "Onboarding"),
+        ("AZSQLCD.TOML", "AZSQLCD.TOML"),
+        ("schema/Tables/sales.Order.sql", "schema/Tables"),
+        ("schema/Views/sales.vw_Open.sql", "schema/Views"),
+        ("migrations/MIGRATIONS.SUM", "migrations/MIGRATIONS.SUM"),
+    ],
+)
+def test_case_mismatched_layout_entries_on_disk_emit_tree_invalid(
+    tmp_path: Path, bad_rel: str, expected_path: str
+):
+    """N4-03: on case-insensitive filesystems, inspecting actual directory entries catches Schema/,
+    Migrations/, schema/Tables/, etc. instead of silently accepting what build rejects."""
+    target = tmp_path / bad_rel
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(b"")
+
+    found = working_tree_findings(tmp_path)
+    assert [(f.code, f.severity, f.path) for f in found] == [("TREE_INVALID", "error", expected_path)]
+
+    # lint_repo(..., root=tmp_path) reports the working-tree case problem too
+    files = repo("CREATE TABLE [sales].[Order] ([Id] int NOT NULL);")
+    repo_findings = lint_repo(files, root=tmp_path)
+    assert any(f.code == "TREE_INVALID" and f.path == expected_path for f in repo_findings)
+
+
+def test_case_mismatched_paths_in_file_map_emit_tree_invalid():
+    files = with_config(
+        {
+            "Schema/tables/sales.Order.sql": b"CREATE TABLE [sales].[Order] ([Id] int NOT NULL);\n",
+            "schema/Tables/sales.Line.sql": b"CREATE TABLE [sales].[Line] ([Id] int NOT NULL);\n",
+            "migrations/MIGRATIONS.SUM": b"azsqlcd-sum 1\n",
+        }
+    )
+    found = lint_repo(files)
+    assert shown(found) == [
+        "TREE_INVALID Schema/tables/sales.Order.sql:1",
+        "TREE_INVALID migrations/MIGRATIONS.SUM:1",
+        "TREE_INVALID schema/Tables/sales.Line.sql:1",
+    ]

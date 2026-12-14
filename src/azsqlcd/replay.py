@@ -98,6 +98,7 @@ from azsqlcd.model import (
     KeyColumn,
     MaskColumn,
     Model,
+    MutableModel,
     Operation,
     Partition,
     Place,
@@ -220,6 +221,8 @@ def _constraint_names(table: Table) -> Iterator[str]:
 
 def _holder(model: Model, schema: str, name: str) -> str | None:
     """What has the name in the object namespace of the schema; None when the name is free."""
+    if isinstance(model, MutableModel):
+        return model.holder(schema, name)
     for obj in model.values():
         if isinstance(obj, Schema | AliasType | TableType) or not _same(obj.schema, schema):
             continue
@@ -501,6 +504,11 @@ def _is_history(temporal: Temporal, other: Temporal) -> bool:
 def _need_not_history(model: Model, key: str, schema: str, name: str) -> None:
     """A new name cannot be the name of the history table of a table that is versioned now: the
     engine holds the history table as an object of that schema."""
+    if isinstance(model, MutableModel):
+        owner = model.history_owner(schema, name)
+        if owner is not None:
+            _blocked(key, f"the name {names.quote(name)} is taken by the history table of {owner}")
+        return
     for table in _tables(model):
         t = table.temporal
         if t is not None and _same(t.history_schema, schema) and _same(t.history_table, name):
@@ -513,7 +521,7 @@ def _set_system_versioning(model: Model, op: SetSystemVersioning) -> Model:
     if not op.on:
         if table.temporal is None:
             _blocked(table.key, "SYSTEM_VERSIONING = OFF: the table is not system-versioned")
-        return model.replace(UnversionedTable(*parts, on=table.on))
+        return model.replace(UnversionedTable(*parts, compression=table.compression, on=table.on))
     if table.temporal is not None:
         _blocked(table.key, "SYSTEM_VERSIONING = ON: the table is system-versioned already")
     start = [c.name for c in table.columns if c.generated == "ROW_START"]
@@ -530,7 +538,7 @@ def _set_system_versioning(model: Model, op: SetSystemVersioning) -> Model:
     temporal = Temporal(start[0], end[0], op.history_schema, op.history_table, op.retention)
     _need_history(model, table, temporal)
     try:
-        return model.replace(Table(*parts, temporal, on=table.on))
+        return model.replace(Table(*parts, temporal, compression=table.compression, on=table.on))
     except ValueError as e:
         _blocked(table.key, str(e))
 
@@ -861,6 +869,18 @@ def _alter_sequence(model: Model, op: AlterSequence) -> Model:
 
 # ------------------------------------------------------------------ sp_rename
 def _map_tables(model: Model, change: Callable[[Table], Table]) -> Model:
+    if isinstance(model, MutableModel):
+        changed: list[tuple[Table, Table]] = []
+        for obj in list(model.values()):
+            if isinstance(obj, Table):
+                updated = change(obj)
+                if updated is not obj:
+                    changed.append((obj, updated))
+        for old, _ in changed:
+            model.remove(old.key)
+        for _, new in changed:
+            model.add(new)
+        return model
     return Model(change(obj) if isinstance(obj, Table) else obj for obj in model.values())
 
 
@@ -1180,9 +1200,14 @@ def apply(model: Model, op: Operation) -> Model:
 
 def replay(model: Model, ops: Iterable[Operation]) -> Model:
     """The model after every operation, in order. A ReplayError carries the index of the operation."""
+    working: Model | None = None
     for index, op in enumerate(ops):
+        if working is None:
+            working = MutableModel.from_model(model)
         try:
-            model = apply(model, op)
+            working = apply(working, op)
         except ReplayError as e:
             raise ReplayError(index, e.object_key, e.message) from None
-    return model
+    if working is None:
+        return model
+    return working.freeze() if isinstance(working, MutableModel) else working

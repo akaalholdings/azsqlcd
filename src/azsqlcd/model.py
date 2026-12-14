@@ -735,6 +735,11 @@ class _Tabular(_SchemaObject):
             raise ValueError(f"{where} has more than one ROWGUIDCOL column")
         if sum(i.columnstore for i in self.indexes) > 1:
             raise ValueError(f"{where} has more than one columnstore index")
+        clustered_count = sum(
+            isinstance(c, PrimaryKey | Unique) and c.clustered for c in self.constraints
+        ) + sum(i.clustered for i in self.indexes)
+        if clustered_count > 1:
+            raise ValueError(f"{where} has more than one clustered key or index")
 
     def column(self, name: str) -> Column | None:
         return next((c for c in self.columns if fold(c.name) == fold(name)), None)
@@ -1096,21 +1101,39 @@ class Model(Mapping[str, ModelObject]):
     def __hash__(self) -> int:
         return hash(self.to_canonical_json())
 
+    @classmethod
+    def _from_dict(cls, objects: dict[str, ModelObject]) -> Model:
+        """Internal fast path that wraps an already-folded, sorted dict without re-running __init__."""
+        out = object.__new__(cls)
+        out._objects = objects
+        return out
+
     def add(self, obj: ModelObject) -> Model:
         """A new model that also holds obj. ValueError when its key exists."""
-        return Model([*self._objects.values(), obj])
+        folded = fold(obj.key)
+        if folded in self._objects:
+            raise ValueError(f"object exists: {obj.key}")
+        updated = dict(self._objects)
+        updated[folded] = obj
+        return Model._from_dict(dict(sorted(updated.items())))
 
     def remove(self, key: str) -> Model:
         """A new model without the object. KeyError when the key is absent."""
-        if key not in self:
+        folded = fold(key)
+        if folded not in self._objects:
             raise KeyError(key)
-        return Model(obj for k, obj in self._objects.items() if k != fold(key))
+        updated = dict(self._objects)
+        del updated[folded]
+        return Model._from_dict(updated)
 
     def replace(self, obj: ModelObject) -> Model:
         """A new model where obj takes the place of the object with the same key. KeyError when absent."""
-        if obj.key not in self:
+        folded = fold(obj.key)
+        if folded not in self._objects:
             raise KeyError(obj.key)
-        return Model(obj if k == fold(obj.key) else old for k, old in self._objects.items())
+        updated = dict(self._objects)
+        updated[folded] = obj
+        return Model._from_dict(updated)
 
     def to_canonical_json(self) -> str:
         """Sorted, compact JSON of the comparison form. Equal models give equal text."""
@@ -1149,6 +1172,119 @@ class Model(Mapping[str, ModelObject]):
             paths = _diff(_canon(mine, expressions), _canon(theirs, expressions), "")
             out.extend((mine.key, p) for p in paths)
         return out
+
+
+class MutableModel(Model):
+    """In-place mutable working model with O(1) add/remove/replace and schema-namespace indexes.
+
+    Used inside replay loops (validate_model, replay.replay, gen) to avoid O(N^2) model rebuilds
+    and O(N) namespace scans (N5-01). Call freeze() to obtain an immutable sorted Model.
+    """
+
+    __slots__ = ("_holders", "_history_tables")
+
+    def __init__(self, objects: Iterable[ModelObject] = ()) -> None:
+        super().__init__(objects)
+        self._holders: dict[tuple[str, str], dict[str, str]] = {}
+        self._history_tables: dict[tuple[str, str], dict[str, str]] = {}
+        for obj in self._objects.values():
+            self._index_obj(obj)
+
+    @classmethod
+    def from_model(cls, model: Model) -> MutableModel:
+        """Copy an immutable Model into a fresh MutableModel without calling Model.__init__."""
+        out = object.__new__(cls)
+        out._objects = dict(model._objects)
+        out._holders = {}
+        out._history_tables = {}
+        for obj in out._objects.values():
+            out._index_obj(obj)
+        return out
+
+    def _obj_names(self, obj: ModelObject) -> list[tuple[tuple[str, str], str]]:
+        if isinstance(obj, Schema | AliasType | TableType):
+            return []
+        schema_f = fold(obj.schema)
+        entries: list[tuple[tuple[str, str], str]] = [((schema_f, fold(obj.name)), obj.key)]
+        if isinstance(obj, Table):
+            label = f"a constraint of {obj.key}"
+            for constraint in obj.constraints:
+                if constraint.name is not None:
+                    entries.append(((schema_f, fold(constraint.name)), label))
+            for column in obj.columns:
+                if column.default is not None and column.default.name is not None:
+                    entries.append(((schema_f, fold(column.default.name)), label))
+        return entries
+
+    def _index_obj(self, obj: ModelObject) -> None:
+        owner_f = fold(obj.key)
+        for slot, label in self._obj_names(obj):
+            self._holders.setdefault(slot, {})[owner_f] = label
+        if isinstance(obj, Table) and obj.temporal is not None:
+            t = obj.temporal
+            hslot = (fold(t.history_schema), fold(t.history_table))
+            self._history_tables.setdefault(hslot, {})[owner_f] = obj.key
+
+    def _unindex_obj(self, obj: ModelObject) -> None:
+        owner_f = fold(obj.key)
+        for slot, _ in self._obj_names(obj):
+            bucket = self._holders.get(slot)
+            if bucket is not None:
+                bucket.pop(owner_f, None)
+                if not bucket:
+                    del self._holders[slot]
+        if isinstance(obj, Table) and obj.temporal is not None:
+            t = obj.temporal
+            hslot = (fold(t.history_schema), fold(t.history_table))
+            hbucket = self._history_tables.get(hslot)
+            if hbucket is not None:
+                hbucket.pop(owner_f, None)
+                if not hbucket:
+                    del self._history_tables[hslot]
+
+    def __iter__(self) -> Iterator[str]:
+        return (self._objects[k].key for k in sorted(self._objects))
+
+    def add(self, obj: ModelObject) -> MutableModel:
+        folded = fold(obj.key)
+        if folded in self._objects:
+            raise ValueError(f"object exists: {obj.key}")
+        self._objects[folded] = obj
+        self._index_obj(obj)
+        return self
+
+    def remove(self, key: str) -> MutableModel:
+        folded = fold(key)
+        if folded not in self._objects:
+            raise KeyError(key)
+        old = self._objects.pop(folded)
+        self._unindex_obj(old)
+        return self
+
+    def replace(self, obj: ModelObject) -> MutableModel:
+        folded = fold(obj.key)
+        if folded not in self._objects:
+            raise KeyError(obj.key)
+        old = self._objects[folded]
+        self._unindex_obj(old)
+        self._objects[folded] = obj
+        self._index_obj(obj)
+        return self
+
+    def holder(self, schema: str, name: str) -> str | None:
+        bucket = self._holders.get((fold(schema), fold(name)))
+        if not bucket:
+            return None
+        return bucket[min(bucket)]
+
+    def history_owner(self, schema: str, name: str) -> str | None:
+        bucket = self._history_tables.get((fold(schema), fold(name)))
+        if not bucket:
+            return None
+        return bucket[min(bucket)]
+
+    def freeze(self) -> Model:
+        return Model._from_dict(dict(sorted(self._objects.items())))
 
 
 # ------------------------------------------------------------------ operations (one per statement)

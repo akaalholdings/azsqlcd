@@ -416,7 +416,8 @@ def _lint(files: Mapping[str, bytes]) -> list[lint.Finding]:
 
 # ------------------------------------------------------------------ offline commands
 def _cmd_lint(call: _Call) -> None:
-    errors = _report_findings(call, _lint(gen.read_working_tree(call.args.root)))
+    findings = lint.working_tree_findings(call.args.root) + _lint(gen.read_working_tree(call.args.root))
+    errors = _report_findings(call, sorted(set(findings), key=lambda f: (f.path, f.line, f.code, f.message)))
     if errors:
         raise refused("LINT_FAILED", errors)
 
@@ -450,7 +451,10 @@ def _base_commit(root: str, revision: str) -> str:
 
 
 def _cmd_verify(call: _Call) -> None:
-    errors = _report_findings(call, gen.verify(call.args.root, _base_commit(call.args.root, call.args.base)))
+    findings = lint.working_tree_findings(call.args.root) + gen.verify(
+        call.args.root, _base_commit(call.args.root, call.args.base)
+    )
+    errors = _report_findings(call, sorted(set(findings), key=lambda f: (f.path, f.line, f.code, f.message)))
     if errors:
         raise refused("VERIFY_FAILED", errors)
 
@@ -924,6 +928,8 @@ def _cmd_drift(call: _Call) -> None:
     out = _out_dir(call)
     bundle, config = _release(call)
     _, target = resolve_target(config, args.env, args.target)
+    hooks = _hooks(bundle, config)
+    withdrawn_note: str | None = None
     with _read_session(call, config) as db:
         if args.export is not None and out is not None:
             plan.check_fence(catalog.fence_facts(db), target.database)
@@ -931,11 +937,49 @@ def _cmd_drift(call: _Call) -> None:
             _write(out / path, data)
             call.say(f"wrote {out / path}")
             return
-        found = onboard.drift(db, bundle, config, args.env, args.target, _hooks(bundle, config))
+        found = onboard.drift(db, bundle, config, args.env, args.target, hooks)
+        if plan.has_withdrawn_without_replacement(bundle):
+            recorded = plan.scoped_state(state.read_state(db), config.scope)
+            w_files, w_objects = plan.withdrawn_applied_drift(db, bundle, recorded, hooks)
+            extra: list[onboard.DriftItem] = []
+            if w_objects:
+                for item in w_objects:
+                    for prop in item["properties"]:
+                        extra.append(
+                            onboard.DriftItem(
+                                str(item["object"]),
+                                str(prop),
+                                item.get("expected_sha256"),
+                                item.get("live_sha256"),
+                                onboard.MANAGED,
+                            )
+                        )
+                withdrawn_note = (
+                    f"WITHDRAWN_APPLIED: {', '.join(w_files)} was withdrawn with no replacement after "
+                    "this database applied it; compare with the table files, repair by hand, and run "
+                    "azsqlcd resolve --accept-drift"
+                )
+            elif w_files and hooks is None:
+                for w_file in w_files:
+                    extra.append(
+                        onboard.DriftItem(f"MIGRATION:{w_file}", "withdrawn", None, None, onboard.MANAGED)
+                    )
+                withdrawn_note = (
+                    f"WITHDRAWN_APPLIED: {', '.join(w_files)} was withdrawn with no replacement after "
+                    "this database applied it; compare this database with the files and repair by hand"
+                )
+            if extra:
+                merged = sorted(
+                    set((*found.items, *extra)), key=lambda item: (item.object_key, item.property)
+                )
+                found = dataclasses.replace(found, items=tuple(merged))
     # object, property and two hashes; never definition text (A25)
     for item in found.items:  # '-': an unmanaged object has no recorded hash and no live hash
         hashes = f"{item.stored_hash or '-'} {item.live_hash or '-'}"
         call.say(f"{item.cls} {item.object_key} {item.property} {hashes}")
+    if withdrawn_note is not None:
+        call.say(withdrawn_note)
+        call.summary.append(f"- {_md(withdrawn_note)}\n")
     if found.items:
         rows = [
             (i.cls, i.object_key, i.property, i.stored_hash or "", i.live_hash or "") for i in found.items
@@ -1148,8 +1192,11 @@ def _cmd_resolve(call: _Call) -> None:
     bundle, config = _release(call)
     action = next(name for name in _RESOLVE_ACTIONS if getattr(args, name) is not None)
     subject = getattr(args, action)
-    if args.force_no_readback and action != "mark_applied":
-        raise refused("RESOLVE_NOT_APPLICABLE", "--force-no-readback is for --mark-applied only")
+    if args.force_no_readback and action not in ("mark_applied", "mark_not_applied"):
+        raise refused(
+            "RESOLVE_NOT_APPLICABLE",
+            "--force-no-readback is for --mark-applied and --mark-not-applied only",
+        )
     if action == "rebind_environment" and subject != args.env:
         raise refused(
             "REBIND_ENV_MISMATCH",
@@ -1171,7 +1218,9 @@ def _cmd_resolve(call: _Call) -> None:
         "mark_applied": lambda: runner.mark_applied(
             *where, subject, table_hooks=hooks, force_no_readback=args.force_no_readback, **common
         ),
-        "mark_not_applied": lambda: runner.mark_not_applied(*where, subject, **common),
+        "mark_not_applied": lambda: runner.mark_not_applied(
+            *where, subject, force_no_readback=args.force_no_readback, **common
+        ),
         "accept_drift": lambda: runner.accept_drift(*where, subject, table_hooks=hooks, **common),
         "adopt_module": lambda: runner.adopt_module(*where, subject, **common),
         "clear_run": lambda: runner.clear_run(*where, subject, **common),
@@ -1528,7 +1577,9 @@ def parsers() -> tuple[argparse.ArgumentParser, dict[str, argparse.ArgumentParse
         metavar="MIGRATION",
         help="end the park of a migration ([project] park_failed); the next deploy runs it again",
     )
-    resolve.add_argument("--force-no-readback", action="store_true", help="--mark-applied only")
+    resolve.add_argument(
+        "--force-no-readback", action="store_true", help="--mark-applied and --mark-not-applied only"
+    )
     resolve.add_argument("--out", metavar="DIR", help="directory for report.json")
 
     for name, handler, text in (

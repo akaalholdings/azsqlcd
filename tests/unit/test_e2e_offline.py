@@ -125,7 +125,9 @@ def test_a_release_goes_from_files_to_a_database_through_the_command_line(tmp_pa
     root = ["--root", str(repo)]
     assert cli.main(["gen", "--base", first, "--name", "create_sales", *root]) == 0
     migration_file = "0001__create_sales.sql"
-    migration = chain.parse_migration((repo / "migrations" / migration_file).read_text(), migration_file)
+    migration = chain.parse_migration(
+        (repo / "migrations" / migration_file).read_text(encoding="utf-8"), migration_file
+    )
     assert cli.main(["lint", *root]) == 0
     assert cli.main(["verify", "--base", first, *root, "--ci", "github"]) == 0
     assert ci.outputs() == {"exit_code": "0", "reason_code": "OK"}
@@ -184,10 +186,10 @@ def test_a_release_goes_from_files_to_a_database_through_the_command_line(tmp_pa
         assert db.batches.count(text) == 1 and second.batches.count(text) == 1
     assert second.batches[0] == "SET PARSEONLY ON;" and len(db.sent("COMMIT TRANSACTION;")) == 1
 
-    report = json.loads((tmp_path / "report" / "report.json").read_text())
+    report = json.loads((tmp_path / "report" / "report.json").read_text(encoding="utf-8"))
     assert (report["exit_code"], report["reason_code"], report["run_id"]) == (0, "OK", RUN_ID)
     assert report["modules_deployed"] == [VIEW_KEY, PROCEDURE_KEY]
-    plan_doc = json.loads((tmp_path / "report" / "plan.json").read_text())
+    plan_doc = json.loads((tmp_path / "report" / "plan.json").read_text(encoding="utf-8"))
     assert plan_doc["plan_sha256"] == deployed["plan_sha256"] == report["plan_sha256"]
     # nothing of the batches, of the definitions or of the token is in what the command printed
     for secret in (TOKEN, "SELECT [OrderId]", "COUNT(*)", "CREATE TABLE"):
@@ -222,7 +224,7 @@ def test_a_release_goes_from_files_to_a_database_through_the_command_line(tmp_pa
     assert [batch for batch in again.batches if words(batch) & ddl and "sp_getapplock" not in batch] == [
         "EXEC sys.sp_releaseapplock @Resource = N'azsqlcd:deploy', @LockOwner = N'Session';"
     ]
-    assert json.loads((tmp_path / "report2" / "report.json").read_text())["run_id"] is None
+    assert json.loads((tmp_path / "report2" / "report.json").read_text(encoding="utf-8"))["run_id"] is None
 
     # ---- prod is gated: a plan job, then the deploy of that plan. An inline plan is refused
     prod = [*where, "--env", "prod", "--target", "sales-prod"]
@@ -234,7 +236,10 @@ def test_a_release_goes_from_files_to_a_database_through_the_command_line(tmp_pa
     )
     planned = ci.outputs()
     assert code == 0 and (planned["pending"], planned["reason_code"]) == ("true", "OK")
-    assert json.loads((tmp_path / "plan" / "plan.json").read_text())["plan_sha256"] == planned["plan_sha256"]
+    assert (
+        json.loads((tmp_path / "plan" / "plan.json").read_text(encoding="utf-8"))["plan_sha256"]
+        == planned["plan_sha256"]
+    )
     assert not words(" ".join(plan_db.batches)) & {"CREATE", "ALTER", "DROP", "INSERT", "UPDATE", "BEGIN"}
 
     never = Sessions()
@@ -247,7 +252,8 @@ def test_a_release_goes_from_files_to_a_database_through_the_command_line(tmp_pa
     assert (code, refused["exit_code"], refused["reason_code"]) == (22, "22", "INLINE_PLAN_GATED")
     assert never.opened == []
     assert (
-        json.loads((tmp_path / "refused" / "report.json").read_text())["reason_code"] == "INLINE_PLAN_GATED"
+        json.loads((tmp_path / "refused" / "report.json").read_text(encoding="utf-8"))["reason_code"]
+        == "INLINE_PLAN_GATED"
     )
 
     prod_db = database(bundle, recorded(seq=0, env="prod"))
