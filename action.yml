@@ -99,9 +99,15 @@ runs:
         PYTHONPATH="$GITHUB_ACTION_PATH/src" \
           uv run --project "$GITHUB_ACTION_PATH" --no-sync python -P -m azsqlcd "${ARGS[@]}" 2>&1
         rc=$?
-        # 1 and 2 belong to Python, argparse and uv. Only the codes below are decisions of the tool.
+        # 1 and 2 belong to Python, argparse and uv; 128+ means killed by a signal (OOM, timeout, cancel).
+        # Only the codes below are decisions of the tool.
         case "$rc" in
           0|21|22|23|24|25|30) ;;
-          *) echo "::error::azsqlcd: tool did not start (exit $rc is not a tool exit code)" ;;
+          *)
+            if [ "$rc" -ge 128 ]; then
+              echo "::error::azsqlcd: process killed by signal $((rc - 128)) (exit $rc); check the database state before retrying"
+            else
+              echo "::error::azsqlcd: tool did not start or crashed before exit (exit $rc is not a tool exit code)"
+            fi ;;
         esac
         exit "$rc"

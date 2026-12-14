@@ -26,14 +26,14 @@ permissions: {}
 jobs:
   verify:
     if: ${{ github.event_name == 'pull_request' }}
-    uses: akaalholdings/azsqlcd/.github/workflows/verify.yml@v0.3.0
+    uses: akaalholdings/azsqlcd/.github/workflows/verify.yml@v1.0.0
     permissions:
       contents: read
 
   # Push: builds the commit and creates release r<n>. Dispatch: builds the tag again and compares.
   release:
     if: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' }}
-    uses: akaalholdings/azsqlcd/.github/workflows/release.yml@v0.3.0
+    uses: akaalholdings/azsqlcd/.github/workflows/release.yml@v1.0.0
     permissions:
       contents: write
     with:
@@ -45,9 +45,11 @@ jobs:
   # `gated` must equal `gated` of the environment in azsqlcd.toml.
   # Managed identity (`auth` in azsqlcd.toml): remove the `# ` of `runs-on-deploy`. The deploy job
   # then runs on its own runner group, and only those runners hold the deploy identity.
+  # Optional declarative security ([security] enabled = true, mode = "separate_identity"):
+  # uncomment `security: true` (and `runs-on-security` when splitting managed-identity runners).
   dev:
     needs: release
-    uses: akaalholdings/azsqlcd/.github/workflows/stage.yml@v0.3.0
+    uses: akaalholdings/azsqlcd/.github/workflows/stage.yml@v1.0.0
     permissions:
       contents: write
       id-token: write
@@ -60,11 +62,13 @@ jobs:
       gated: false
       runs-on: '{"group":"azsql-nonprod"}'
       # runs-on-deploy: '{"group":"azsql-nonprod-deploy"}'
+      # security: true
+      # runs-on-security: '{"group":"azsql-nonprod-security"}'
       check-only: ${{ contains(fromJSON('["sandbox","test","preprod","prod"]'), inputs.from_stage) }}
 
   sandbox:
     needs: [release, dev]
-    uses: akaalholdings/azsqlcd/.github/workflows/stage.yml@v0.3.0
+    uses: akaalholdings/azsqlcd/.github/workflows/stage.yml@v1.0.0
     permissions:
       contents: write
       id-token: write
@@ -77,11 +81,13 @@ jobs:
       gated: false
       runs-on: '{"group":"azsql-nonprod"}'
       # runs-on-deploy: '{"group":"azsql-nonprod-deploy"}'
+      # security: true
+      # runs-on-security: '{"group":"azsql-nonprod-security"}'
       check-only: ${{ contains(fromJSON('["test","preprod","prod"]'), inputs.from_stage) }}
 
   test:
     needs: [release, sandbox]
-    uses: akaalholdings/azsqlcd/.github/workflows/stage.yml@v0.3.0
+    uses: akaalholdings/azsqlcd/.github/workflows/stage.yml@v1.0.0
     permissions:
       contents: write
       id-token: write
@@ -94,11 +100,13 @@ jobs:
       gated: true
       runs-on: '{"group":"azsql-nonprod"}'
       # runs-on-deploy: '{"group":"azsql-nonprod-deploy"}'
+      # security: true
+      # runs-on-security: '{"group":"azsql-nonprod-security"}'
       check-only: ${{ contains(fromJSON('["preprod","prod"]'), inputs.from_stage) }}
 
   preprod:
     needs: [release, test]
-    uses: akaalholdings/azsqlcd/.github/workflows/stage.yml@v0.3.0
+    uses: akaalholdings/azsqlcd/.github/workflows/stage.yml@v1.0.0
     permissions:
       contents: write
       id-token: write
@@ -111,11 +119,13 @@ jobs:
       gated: true
       runs-on: '{"group":"azsql-nonprod"}'
       # runs-on-deploy: '{"group":"azsql-nonprod-deploy"}'
+      # security: true
+      # runs-on-security: '{"group":"azsql-nonprod-security"}'
       check-only: ${{ inputs.from_stage == 'prod' }}
 
   prod:
     needs: [release, preprod]
-    uses: akaalholdings/azsqlcd/.github/workflows/stage.yml@v0.3.0
+    uses: akaalholdings/azsqlcd/.github/workflows/stage.yml@v1.0.0
     permissions:
       contents: write
       id-token: write
@@ -128,6 +138,8 @@ jobs:
       gated: true
       runs-on: '{"group":"azsql-prod"}'
       # runs-on-deploy: '{"group":"azsql-prod-deploy"}'
+      # security: true
+      # runs-on-security: '{"group":"azsql-prod-security"}'
 
   drift:
     if: ${{ github.event_name == 'schedule' }}
@@ -140,7 +152,7 @@ jobs:
           - { environment: test, runs-on: '{"group":"azsql-nonprod"}' }
           - { environment: preprod, runs-on: '{"group":"azsql-nonprod"}' }
           - { environment: prod, runs-on: '{"group":"azsql-prod"}' }
-    uses: akaalholdings/azsqlcd/.github/workflows/drift.yml@v0.3.0
+    uses: akaalholdings/azsqlcd/.github/workflows/drift.yml@v1.0.0
     permissions:
       contents: read
       id-token: write

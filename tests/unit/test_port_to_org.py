@@ -11,6 +11,7 @@ repository; it imports nothing from the copy and reads text only.
 from __future__ import annotations
 
 import importlib.util
+import json
 import re
 import shutil
 import sys
@@ -19,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 
 REPO = Path(__file__).resolve().parents[2]
 SCRIPT = REPO / "scripts" / "port_to_org.py"
@@ -364,3 +366,587 @@ def test_the_workflow_file_tests_of_the_tool_still_pass_after_a_port(tmp_path: P
     assert set(re.findall(r"@([^/\s]+)/", text("templates/db-repo/.github/CODEOWNERS"))) == {"contoso-data"}
 
     assert run(copy, "--org", "contoso-data", "--repo", "sql-cicd", "--from", old, "--check") == 0
+
+
+# ----------------------------------------------------------------------------- runners
+
+
+def _copy_repo_scope(tmp_path: Path) -> Path:
+    copy = tmp_path / "copy"
+    for relative in [*port_to_org.files_in_scope(REPO), *port_to_org.NOT_REWRITTEN]:
+        (copy / relative).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(REPO / relative, copy / relative)
+    return copy
+
+
+def _triggers(doc: dict[str, Any]) -> dict[str, Any]:
+    return doc.get("on", doc.get(True)) or {}
+
+
+@pytest.mark.parametrize(
+    ("runner_json", "expected_parsed"),
+    [
+        ('{"group":"azsql-light"}', {"group": "azsql-light"}),
+        ('"self-hosted-linux"', "self-hosted-linux"),
+        ('["self-hosted","linux"]', ["self-hosted", "linux"]),
+        ('{"group":"team\'s-light"}', {"group": "team's-light"}),
+    ],
+)
+def test_runs_on_light_rewrites_default_and_direct_ubuntu_latest_in_workflows(
+    tmp_path: Path, runner_json: str, expected_parsed: Any
+):
+    reusable = (
+        "on:\n"
+        "  workflow_call:\n"
+        "    inputs:\n"
+        "      runs-on-light:\n"
+        "        type: string\n"
+        "        default: '\"ubuntu-latest\"'\n"
+        "jobs:\n"
+        "  targets:\n"
+        "    runs-on: ${{ fromJSON(inputs.runs-on-light) }}\n"
+        "  helper:\n"
+        "    runs-on: ubuntu-latest # hosted\n"
+    )
+    ci = (
+        "jobs:\n"
+        "  test:\n"
+        "    strategy:\n"
+        "      matrix:\n"
+        "        os: [ubuntu-latest, windows-latest]\n"
+        "    runs-on: ${{ matrix.os }}\n"
+    )
+    template_wf = "jobs:\n  lint:\n    runs-on: ubuntu-latest\n"
+    doc_file = "default: '\"ubuntu-latest\"'\nruns-on: ubuntu-latest\n"
+    root = write_tree(
+        tmp_path,
+        {
+            ".github/workflows/stage.yml": reusable,
+            ".github/workflows/ci.yml": ci,
+            TEMPLATE_DB: template_wf,
+            EXAMPLE_DB: template_wf,
+            "docs/setup.md": doc_file,
+        },
+    )
+    before = read_tree(root)
+
+    assert run(root, "--org", OLD_OWNER, "--runs-on-light", runner_json, "--check") == 1
+    assert read_tree(root) == before
+
+    assert run(root, "--org", OLD_OWNER, "--runs-on-light", runner_json) == 0
+
+    stage_doc = yaml.safe_load((root / ".github/workflows/stage.yml").read_text(encoding="utf-8"))
+    default_val = _triggers(stage_doc)["workflow_call"]["inputs"]["runs-on-light"]["default"]
+    assert json.loads(default_val) == expected_parsed
+    assert stage_doc["jobs"]["helper"]["runs-on"] == expected_parsed
+    assert "# hosted" in (root / ".github/workflows/stage.yml").read_text(encoding="utf-8")
+
+    # ci.yml matrix and non-workflow docs are untouched
+    assert (root / ".github/workflows/ci.yml").read_text(encoding="utf-8") == ci
+    assert (root / "docs/setup.md").read_text(encoding="utf-8") == doc_file
+
+    for wf in (TEMPLATE_DB, EXAMPLE_DB):
+        parsed = yaml.safe_load((root / wf).read_text(encoding="utf-8"))
+        assert parsed["jobs"]["lint"]["runs-on"] == expected_parsed
+
+    # idempotent on second run and --check passes
+    after = read_tree(root)
+    assert run(root, "--org", OLD_OWNER, "--runs-on-light", runner_json, "--check") == 0
+    assert run(root, "--org", OLD_OWNER, "--runs-on-light", runner_json) == 0
+    assert read_tree(root) == after
+
+
+def test_runs_on_light_with_default_ubuntu_latest_is_a_noop():
+    text = "        default: '\"ubuntu-latest\"'\r\n    runs-on: ubuntu-latest\r\n"
+    assert port_to_org.rewrite_runs_on_light(text, '"ubuntu-latest"') == (text, 0)
+
+
+def test_runs_on_nonprod_and_prod_rewrite_template_and_example_workflows(tmp_path: Path):
+    root = tmp_path / "tree"
+    files = (
+        "templates/db-repo/.github/workflows/db.yml",
+        "templates/db-repo/.github/workflows/onboard.yml",
+        "templates/db-repo/.github/workflows/resolve.yml",
+        "examples/demo-db/.github/workflows/db.yml",
+        "examples/demo-db/.github/workflows/onboard.yml",
+        "examples/demo-db/.github/workflows/resolve.yml",
+        ".github/workflows/stage.yml",
+    )
+    for rel in files:
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(REPO / rel, root / rel)
+
+    before = read_tree(root)
+    stage_before = (root / ".github/workflows/stage.yml").read_text(encoding="utf-8")
+    owner = here().split("/")[0]
+
+    assert (
+        run(
+            root,
+            "--org",
+            owner,
+            "--from",
+            here(),
+            "--runs-on-nonprod",
+            '{"group":"contoso-np"}',
+            "--runs-on-prod",
+            '"self-hosted-prod"',
+            "--check",
+        )
+        == 1
+    )
+    assert read_tree(root) == before
+
+    assert (
+        run(
+            root,
+            "--org",
+            owner,
+            "--from",
+            here(),
+            "--runs-on-nonprod",
+            '{"group":"contoso-np"}',
+            "--runs-on-prod",
+            '"self-hosted-prod"',
+        )
+        == 0
+    )
+
+    # reusable workflow descriptions are untouched
+    assert (root / ".github/workflows/stage.yml").read_text(encoding="utf-8") == stage_before
+
+    for wf in (TEMPLATE_DB, EXAMPLE_DB):
+        text = (root / wf).read_text(encoding="utf-8")
+        doc = yaml.safe_load(text)
+        for stage in ("dev", "sandbox", "test", "preprod"):
+            assert json.loads(doc["jobs"][stage]["with"]["runs-on"]) == {"group": "contoso-np"}
+        assert json.loads(doc["jobs"]["prod"]["with"]["runs-on"]) == "self-hosted-prod"
+        drift_runners = {
+            row["environment"]: json.loads(row["runs-on"])
+            for row in doc["jobs"]["drift"]["strategy"]["matrix"]["include"]
+        }
+        assert drift_runners["prod"] == "self-hosted-prod"
+        assert all(drift_runners[s] == {"group": "contoso-np"} for s in ("dev", "sandbox", "test", "preprod"))
+        # commented deploy-runner hints stay intact
+        assert '# runs-on-deploy: \'{"group":"azsql-nonprod-deploy"}\'' in text
+        assert '# runs-on-deploy: \'{"group":"azsql-prod-deploy"}\'' in text
+
+    for prefix in ("templates/db-repo", "examples/demo-db"):
+        for name in ("onboard.yml", "resolve.yml"):
+            text = (root / f"{prefix}/.github/workflows/{name}").read_text(encoding="utf-8")
+            doc = yaml.safe_load(text)
+            job_name = name.removesuffix(".yml")
+            expr = doc["jobs"][job_name]["with"]["runs-on"]
+            assert '\'{"group":"contoso-np"}\'' in expr
+            assert "'\"self-hosted-prod\"'" in expr
+            assert "azsql-nonprod-deploy" in text and "azsql-prod-deploy" in text
+
+    # idempotent & --check passes
+    after = read_tree(root)
+    assert (
+        run(
+            root,
+            "--org",
+            owner,
+            "--from",
+            here(),
+            "--runs-on-nonprod",
+            '{"group":"contoso-np"}',
+            "--runs-on-prod",
+            '"self-hosted-prod"',
+            "--check",
+        )
+        == 0
+    )
+    assert read_tree(root) == after
+
+
+def test_runs_on_db_swaps_defaults_in_one_pass_without_cross_contamination():
+    line = (
+        "      runs-on: ${{ inputs.environment == 'prod' "
+        '&& \'{"group":"azsql-prod"}\' || \'{"group":"azsql-nonprod"}\' }}\n'
+    )
+    rewritten, count = port_to_org.rewrite_runs_on_db(
+        line, nonprod='{"group":"azsql-prod"}', prod='{"group":"contoso-prod"}'
+    )
+    assert count == 2
+    assert rewritten == (
+        "      runs-on: ${{ inputs.environment == 'prod' "
+        '&& \'{"group":"contoso-prod"}\' || \'{"group":"azsql-prod"}\' }}\n'
+    )
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["--org", "contoso", "--runs-on-light", "ubuntu-latest"],
+        ["--org", "contoso", "--runs-on-light", "{bad"],
+        ["--org", "contoso", "--runs-on-light", ""],
+        ["--org", "contoso", "--runs-on-light", '{"group":\n"azsql-light"}'],
+        ["--org", "contoso", "--runs-on-light", '{"group":\r"azsql-light"}'],
+        ["--org", "contoso", "--runs-on-light", '{"group":"azsql-light"}\n'],
+        ["--org", "contoso", "--runs-on-light", "null"],
+        ["--org", "contoso", "--runs-on-light", "123"],
+        ["--org", "contoso", "--runs-on-light", '""'],
+        ["--org", "contoso", "--runs-on-light", "[]"],
+        ["--org", "contoso", "--runs-on-light", "{}"],
+        ["--org", "contoso", "--runs-on-light", "[1, 2]"],
+        ["--org", "contoso", "--runs-on-nonprod", "not-json"],
+        ["--org", "contoso", "--runs-on-nonprod", '{"group":\n"np"}'],
+        ["--org", "contoso", "--runs-on-prod", "{"],
+        ["--org", "contoso", "--runs-on-prod", '"prod"\n'],
+    ],
+)
+def test_invalid_runs_on_json_is_refused_before_any_file_changes(tmp_path: Path, args: list[str]):
+    root = write_tree(tmp_path, TREE)
+    before = read_tree(root)
+    with pytest.raises(SystemExit) as stopped:
+        run(root, *args)
+    assert stopped.value.code == 2
+    assert read_tree(root) == before
+
+
+# ----------------------------------------------------------------------------- pin-sha
+
+
+SHA1 = "0123456789abcdef0123456789abcdef01234567"
+SHA2 = "fedcba9876543210fedcba9876543210fedcba98"
+
+
+def test_pin_sha_rewrites_tags_is_idempotent_and_updates_existing_sha(tmp_path: Path):
+    stage_yml = (
+        "    steps:\n"
+        "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n"
+        f"      - uses: {OLD}@v0.3.0\n"
+        "      - id: plan\n"
+        f"        uses: {OLD}@v0.3.0-rc.1\n"
+        "      - uses: contoso/other-action@v1.0.0\n"
+    )
+    db_yml = (
+        "jobs:\n"
+        "  verify:\n"
+        f"    uses: {OLD}/.github/workflows/verify.yml@v0.3.0\n"
+        "  dev:\n"
+        f"    uses: {OLD}/.github/workflows/stage.yml@v0.3.0\n"
+    )
+    doc = f"uses: {OLD}@v0.3.0\n"
+    root = write_tree(
+        tmp_path,
+        {
+            ".github/workflows/stage.yml": stage_yml,
+            TEMPLATE_DB: db_yml,
+            EXAMPLE_DB: db_yml,
+            "docs/setup.md": doc,
+        },
+    )
+    before = read_tree(root)
+
+    # --check fails without writing
+    assert run(root, "--org", "contoso", "--repo", "sql-cicd", "--pin-sha", SHA1, "--check") == 1
+    assert read_tree(root) == before
+
+    # apply org/repo port + pin SHA in one pass
+    assert run(root, "--org", "contoso", "--repo", "sql-cicd", "--pin-sha", SHA1) == 0
+    assert (root / ".github/workflows/stage.yml").read_text(encoding="utf-8") == (
+        "    steps:\n"
+        "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n"
+        f"      - uses: contoso/sql-cicd@{SHA1} # v0.3.0\n"
+        "      - id: plan\n"
+        f"        uses: contoso/sql-cicd@{SHA1} # v0.3.0-rc.1\n"
+        "      - uses: contoso/other-action@v1.0.0\n"
+    )
+    expected_db = (
+        "jobs:\n"
+        "  verify:\n"
+        f"    uses: contoso/sql-cicd/.github/workflows/verify.yml@{SHA1} # v0.3.0\n"
+        "  dev:\n"
+        f"    uses: contoso/sql-cicd/.github/workflows/stage.yml@{SHA1} # v0.3.0\n"
+    )
+    assert (root / TEMPLATE_DB).read_text(encoding="utf-8") == expected_db
+    assert (root / EXAMPLE_DB).read_text(encoding="utf-8") == expected_db
+    # docs keep tag (not a workflow file)
+    assert (root / "docs/setup.md").read_text(encoding="utf-8") == "uses: contoso/sql-cicd@v0.3.0\n"
+
+    # idempotent on same SHA
+    pinned_first = read_tree(root)
+    assert run(root, "--org", "contoso", "--repo", "sql-cicd", "--pin-sha", SHA1, "--check") == 0
+    assert run(root, "--org", "contoso", "--repo", "sql-cicd", "--pin-sha", SHA1) == 0
+    assert read_tree(root) == pinned_first
+
+    # updating an existing pinned SHA to a new SHA
+    assert run(root, "--org", "contoso", "--repo", "sql-cicd", "--pin-sha", SHA2, "--check") == 1
+    assert read_tree(root) == pinned_first
+    assert run(root, "--org", "contoso", "--repo", "sql-cicd", "--pin-sha", SHA2) == 0
+    assert f"uses: contoso/sql-cicd@{SHA2} # v0.3.0" in (root / ".github/workflows/stage.yml").read_text(
+        encoding="utf-8"
+    )
+    assert f"uses: contoso/sql-cicd@{SHA2} # v0.3.0-rc.1" in (root / ".github/workflows/stage.yml").read_text(
+        encoding="utf-8"
+    )
+    assert f"stage.yml@{SHA2} # v0.3.0" in (root / TEMPLATE_DB).read_text(encoding="utf-8")
+    # third-party action SHA is still untouched
+    assert "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1" in (
+        root / ".github/workflows/stage.yml"
+    ).read_text(encoding="utf-8")
+    assert run(root, "--org", "contoso", "--repo", "sql-cicd", "--pin-sha", SHA2, "--check") == 0
+
+
+@pytest.mark.parametrize(
+    "bad_sha",
+    [
+        "",
+        "a" * 39,
+        "a" * 41,
+        "A" * 40,
+        "g" * 40,
+        "0123456789abcdef0123456789abcdef01234567\n",
+        "v0.3.0",
+    ],
+)
+def test_invalid_pin_sha_is_refused_before_any_file_changes(tmp_path: Path, bad_sha: str):
+    root = write_tree(tmp_path, TREE)
+    before = read_tree(root)
+    with pytest.raises(SystemExit) as stopped:
+        run(root, "--org", "contoso", "--pin-sha", bad_sha)
+    assert stopped.value.code == 2
+    assert read_tree(root) == before
+
+
+# ----------------------------------------------------------------------------- stages
+
+
+@pytest.mark.parametrize(
+    "stages_arg",
+    [
+        "dev,test,prod",
+        "dev,prod",
+        "test,preprod,prod",
+        "dev,test",
+        "sandbox,test,preprod",
+        "dev",
+        "prod",
+        "dev,sandbox,test,preprod,prod",
+    ],
+)
+def test_stages_rewrites_db_workflows_and_template_toml(tmp_path: Path, stages_arg: str):
+    from azsqlcd.config import load_config
+
+    stages = tuple(stages_arg.split(","))
+    root = tmp_path / "tree"
+    for rel in (TEMPLATE_DB, EXAMPLE_DB, "templates/db-repo/azsqlcd.toml"):
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(REPO / rel, root / rel)
+
+    before = read_tree(root)
+    owner = here().split("/")[0]
+    expect_changes = stages != port_to_org.STAGES
+
+    assert run(root, "--org", owner, "--from", here(), "--stages", stages_arg, "--check") == (
+        1 if expect_changes else 0
+    )
+    assert read_tree(root) == before
+
+    assert run(root, "--org", owner, "--from", here(), "--stages", stages_arg) == 0
+    if not expect_changes:
+        assert read_tree(root) == before
+
+    for wf in (TEMPLATE_DB, EXAMPLE_DB):
+        text = (root / wf).read_text(encoding="utf-8")
+        doc = yaml.safe_load(text)
+        from_stage = _triggers(doc)["workflow_dispatch"]["inputs"]["from_stage"]
+        assert from_stage["options"] == list(stages)
+        assert from_stage["default"] == stages[0]
+
+        jobs_map = doc["jobs"]
+        stage_jobs = [name for name in jobs_map if name in port_to_org.STAGES]
+        assert stage_jobs == list(stages)
+        assert {"verify", "release", "drift"} <= set(jobs_map)
+
+        previous: str | None = None
+        for idx, stage in enumerate(stages):
+            job = jobs_map[stage]
+            assert job["needs"] == ("release" if previous is None else ["release", previous])
+            later = list(stages[idx + 1 :])
+            expr = job["with"].get("check-only")
+            if not later:
+                assert expr is None
+            elif len(later) == 1:
+                assert expr == f"${{{{ inputs.from_stage == '{later[0]}' }}}}"
+            else:
+                names = json.dumps(later, separators=(",", ":"))
+                assert expr == f"${{{{ contains(fromJSON('{names}'), inputs.from_stage) }}}}"
+            previous = stage
+
+        drift_envs = [row["environment"] for row in jobs_map["drift"]["strategy"]["matrix"]["include"]]
+        assert drift_envs == list(stages)
+        # general stage comment header stays preserved even when dev is removed
+        assert "# Stage permissions are an upper limit." in text
+
+    toml_text = (root / "templates/db-repo/azsqlcd.toml").read_text(encoding="utf-8")
+    raw_toml = tomllib.loads(toml_text)
+    assert tuple(raw_toml["env"]) == stages
+    config = load_config(toml_text)
+    assert tuple(config.env) == stages
+    # surrounding section comments stay intact even when dev or prod is removed
+    assert "# One table per environment." in toml_text
+    assert "# Objects that the tool never creates" in toml_text
+
+    # idempotent on second run and --check passes
+    after = read_tree(root)
+    assert run(root, "--org", owner, "--from", here(), "--stages", stages_arg, "--check") == 0
+    assert run(root, "--org", owner, "--from", here(), "--stages", stages_arg) == 0
+    assert read_tree(root) == after
+
+
+def test_toml_stages_drops_env_subtables_and_keeps_disposable():
+    toml_text = (
+        "[env.dev]\n"
+        'plan_identity = "np"\n'
+        "\n"
+        "[env.sandbox]\n"
+        'plan_identity = "np"\n'
+        "\n"
+        "[env.sandbox.vars]\n"
+        'HOST = "sandbox.local"\n'
+        "\n"
+        "[env.prod]\n"
+        'plan_identity = "p"\n'
+        "\n"
+        "[env.disposable]\n"
+        'plan_identity = "np"\n'
+    )
+    rewritten, count = port_to_org.rewrite_toml_stages(toml_text, ("dev", "prod"))
+    assert count == 2
+    parsed = tomllib.loads(rewritten)
+    assert list(parsed["env"]) == ["dev", "prod", "disposable"]
+
+
+@pytest.mark.parametrize(
+    "bad_stages",
+    [
+        "",
+        " ",
+        "dev,",
+        ",prod",
+        "dev,,prod",
+        "dev,qa,prod",
+        "dev,dev,prod",
+        "prod,dev",
+        "dev,prod,test",
+        "DEV,PROD",
+    ],
+)
+def test_invalid_stages_are_refused_before_any_file_changes(tmp_path: Path, bad_stages: str):
+    root = write_tree(tmp_path, TREE)
+    before = read_tree(root)
+    with pytest.raises(SystemExit) as stopped:
+        run(root, "--org", "contoso", "--stages", bad_stages)
+    assert stopped.value.code == 2
+    assert read_tree(root) == before
+
+
+# ----------------------------------------------------------------------------- API & full-repo integration
+
+
+def test_run_signature_is_backwards_compatible_and_validates_kwargs(tmp_path: Path):
+    root = write_tree(tmp_path, TREE)
+    lines: list[str] = []
+    assert port_to_org.run(root, PORT, False, lines.append) == 0
+    assert lines[0] == f"port: {OLD} -> contoso/azsqlcd"
+    assert lines[-1] == "rewrote 14 reference(s) in 10 file(s)"
+
+    with pytest.raises(ValueError, match="40 lowercase"):
+        port_to_org.run(root, PORT, True, lines.append, pin_sha="bad")
+    with pytest.raises(ValueError, match="canonical promotion order"):
+        port_to_org.run(root, PORT, True, lines.append, stages=("prod", "dev"))
+
+
+def test_all_new_flags_compose_cleanly_on_a_copy_of_this_repository(tmp_path: Path):
+    from azsqlcd.config import load_config
+
+    copy = _copy_repo_scope(tmp_path)
+    version = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+    old = here()
+    before = read_tree(copy)
+
+    common_args = [
+        "--org",
+        "contoso-data",
+        "--repo",
+        "sql-cicd",
+        "--from",
+        old,
+        "--runs-on-light",
+        '{"group":"contoso-light"}',
+        "--runs-on-nonprod",
+        '{"group":"contoso-nonprod"}',
+        "--runs-on-prod",
+        '{"group":"contoso-prod"}',
+        "--pin-sha",
+        SHA1,
+        "--stages",
+        "dev,test,prod",
+    ]
+
+    assert run(copy, *common_args, "--check") == 1
+    assert read_tree(copy) == before
+
+    assert run(copy, *common_args) == 0
+
+    # Every workflow YAML parses cleanly after all transforms combined
+    workflow_files = [
+        path for path in port_to_org.files_in_scope(copy) if path.endswith(".yml") and "/workflows/" in path
+    ]
+    assert len(workflow_files) == 13
+    for rel in workflow_files:
+        text = (copy / rel).read_text(encoding="utf-8")
+        doc = yaml.safe_load(text)
+        assert isinstance(doc, dict), rel
+        for line in text.splitlines():
+            if re.search(r"uses:\s*contoso-data/sql-cicd", line):
+                assert f"@{SHA1} # v{version}" in line, f"{rel}: {line}"
+
+    # Light runners updated in all 6 reusable workflows; ci.yml matrix untouched
+    for name in ("drift.yml", "onboard.yml", "release.yml", "resolve.yml", "stage.yml", "verify.yml"):
+        doc = yaml.safe_load((copy / f".github/workflows/{name}").read_text(encoding="utf-8"))
+        inputs = _triggers(doc)["workflow_call"]["inputs"]
+        key = "runs-on-light" if "runs-on-light" in inputs else "runs-on"
+        assert json.loads(inputs[key]["default"]) == {"group": "contoso-light"}, name
+    ci_doc = yaml.safe_load((copy / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
+    assert ci_doc["jobs"]["test"]["strategy"]["matrix"]["os"] == ["ubuntu-latest", "windows-latest"]
+
+    # Stages and db runners updated in both db.yml files and template azsqlcd.toml
+    for wf in (TEMPLATE_DB, EXAMPLE_DB):
+        doc = yaml.safe_load((copy / wf).read_text(encoding="utf-8"))
+        assert _triggers(doc)["workflow_dispatch"]["inputs"]["from_stage"]["options"] == [
+            "dev",
+            "test",
+            "prod",
+        ]
+        assert [k for k in doc["jobs"] if k in port_to_org.STAGES] == ["dev", "test", "prod"]
+        assert json.loads(doc["jobs"]["dev"]["with"]["runs-on"]) == {"group": "contoso-nonprod"}
+        assert json.loads(doc["jobs"]["prod"]["with"]["runs-on"]) == {"group": "contoso-prod"}
+        assert doc["jobs"]["test"]["needs"] == ["release", "dev"]
+        assert doc["jobs"]["prod"]["needs"] == ["release", "test"]
+        assert doc["jobs"]["test"]["with"]["check-only"] == "${{ inputs.from_stage == 'prod' }}"
+        assert "check-only" not in doc["jobs"]["prod"]["with"]
+
+    config = load_config((copy / "templates/db-repo/azsqlcd.toml").read_text(encoding="utf-8"))
+    assert tuple(config.env) == ("dev", "test", "prod")
+
+    # Idempotent and --check passes
+    after = read_tree(copy)
+    assert run(copy, *common_args, "--check") == 0
+    assert run(copy, *common_args) == 0
+    assert read_tree(copy) == after
+
+    # Rotating pinned SHA updates all workflow references cleanly
+    rotated_args = [*common_args[:-3], SHA2, "--stages", "dev,test,prod"]
+    assert run(copy, *rotated_args, "--check") == 1
+    assert run(copy, *rotated_args) == 0
+    assert run(copy, *rotated_args, "--check") == 0
+    for rel in workflow_files:
+        text = (copy / rel).read_text(encoding="utf-8")
+        for line in text.splitlines():
+            if re.search(r"uses:\s*contoso-data/sql-cicd", line):
+                assert f"@{SHA2} # v{version}" in line, f"{rel}: {line}"

@@ -1,5 +1,6 @@
 # Reusable: onboarding of one target (Part 2 (c)).
 #   export            plan identity, read only. The object files are an artefact for a pull request.
+#   align             plan identity, read only. Writes onboarding/<env>/align.sql and align.md.
 #   baseline-report   plan identity, read only. The report is an artefact.
 #   baseline          deploy identity, behind the approval of the deploy environment. Writes state rows.
 # The caller (onboard.yml of the database repository) owns the dispatch form and runs release.yml
@@ -18,7 +19,7 @@ on:
         type: string
         required: true
       action:
-        description: export, baseline-report or baseline
+        description: export, align, baseline-report or baseline
         type: string
         required: true
       release:
@@ -34,7 +35,7 @@ on:
         type: string
         default: ''
       schema:
-        description: One schema of [scope] (export, baseline-report and baseline); empty for the whole scope.
+        description: One schema of [scope] (export, align, baseline-report and baseline); empty for the whole scope.
         type: string
         default: ''
       runs-on:
@@ -76,10 +77,10 @@ jobs:
         run: |
           set -euo pipefail
           case "$ACTION" in
-            export) ;;
+            export|align) ;;
             baseline-report|baseline)
               if [ -z "$CONFIRM_DATABASE" ]; then echo "::error::input confirm_database is required for $ACTION"; exit 1; fi ;;
-            *) echo "::error::input action must be export, baseline-report or baseline"; exit 1 ;;
+            *) echo "::error::input action must be export, align, baseline-report or baseline"; exit 1 ;;
           esac
           name='^r[0-9]+$'
           if ! [[ "$RELEASE" =~ $name ]]; then echo "::error::input release must match ^r[0-9]+\$"; exit 1; fi
@@ -99,7 +100,7 @@ jobs:
           set -euo pipefail
           gh release download "$RELEASE" -R "$GITHUB_REPOSITORY" -p bundle.tar -p manifest.json -D release
       - id: targets
-        uses: akaalholdings/azsqlcd@v0.3.0
+        uses: akaalholdings/azsqlcd@v1.0.0
         with:
           args: |
             targets
@@ -119,14 +120,14 @@ jobs:
           TARGET: ${{ inputs.target }}
         run: |
           set -euo pipefail
-          target=$(jq -c --arg id "$TARGET" '[.[] | select(.id == $id)] | if length == 1 then .[0] else empty end' <<< "$MATRIX")
+          target=$(jq -c --arg id "$TARGET" '[.[] | select(.id == $id)] | if length == 1 then .[0] else empty end' <<< "$MATRIX" | tr -d '\r')
           if [ -z "$target" ]; then echo "::error::the environment has no target with this id"; exit 1; fi
           echo "target=$target" >> "$GITHUB_OUTPUT"
 
-  # export and baseline-report: read only, plan identity, no approval.
+  # export, align and baseline-report: read only, plan identity, no approval.
   read:
     needs: targets
-    if: ${{ inputs.action == 'export' || inputs.action == 'baseline-report' }}
+    if: ${{ inputs.action == 'export' || inputs.action == 'align' || inputs.action == 'baseline-report' }}
     runs-on: ${{ fromJSON(inputs.runs-on) }}
     environment: ${{ inputs.environment }}-plan
     permissions:
@@ -142,7 +143,7 @@ jobs:
       AZSQLCD_MANAGED_IDENTITY_CLIENT_ID: >-
         ${{ fromJSON(needs.targets.outputs.target).auth == 'managed-identity' && fromJSON(needs.targets.outputs.target).plan_client_id || '' }}
     steps:
-      # The files of the release commit: azsqlcd.toml for export, onboarding/ for the report.
+      # The files of the release commit: azsqlcd.toml and schema/ for export/align, onboarding/ for the report.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: refs/tags/${{ inputs.release }}
@@ -165,7 +166,7 @@ jobs:
           tenant-id: ${{ fromJSON(needs.targets.outputs.target).tenant_id }}
           allow-no-subscriptions: true
       - if: ${{ inputs.action == 'export' }}
-        uses: akaalholdings/azsqlcd@v0.3.0
+        uses: akaalholdings/azsqlcd@v1.0.0
         with:
           db: true
           args: |
@@ -182,8 +183,26 @@ jobs:
             ${{ inputs.schema }}
             --ci
             github
+      - if: ${{ inputs.action == 'align' }}
+        uses: akaalholdings/azsqlcd@v1.0.0
+        with:
+          db: true
+          args: |
+            align
+            --root
+            .
+            --env
+            ${{ inputs.environment }}
+            --target
+            ${{ inputs.target }}
+            --out
+            align
+            ${{ inputs.schema && '--schema' || '' }}
+            ${{ inputs.schema }}
+            --ci
+            github
       - if: ${{ inputs.action == 'baseline-report' }}
-        uses: akaalholdings/azsqlcd@v0.3.0
+        uses: akaalholdings/azsqlcd@v1.0.0
         with:
           db: true
           args: |
@@ -213,8 +232,8 @@ jobs:
             (steps.login.outcome == 'skipped' && fromJSON(needs.targets.outputs.target).auth == 'managed-identity'))
           }}
         with:
-          name: onboard-${{ inputs.action }}-${{ inputs.environment }}-${{ inputs.target }}
-          path: ${{ inputs.action == 'export' && 'export' || format('onboarding/{0}', inputs.environment) }}
+          name: onboard-${{ inputs.action }}-${{ inputs.environment }}-${{ inputs.target }}-a${{ github.run_attempt }}
+          path: ${{ inputs.action == 'export' && 'export' || (inputs.action == 'align' && 'align' || format('onboarding/{0}', inputs.environment)) }}
           if-no-files-found: error
           overwrite: true
       # The triage log of the tool: statement classes, hashes and error numbers; no SQL text, no data.
@@ -222,7 +241,7 @@ jobs:
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: ${{ always() }}
         with:
-          name: azsqlcd-logs-${{ inputs.environment }}-${{ inputs.target }}-read
+          name: azsqlcd-logs-${{ inputs.environment }}-${{ inputs.target }}-read-a${{ github.run_attempt }}
           path: azsqlcd-logs
           if-no-files-found: ignore
           overwrite: true
@@ -256,13 +275,14 @@ jobs:
           name='^r[0-9]+$'
           if ! [[ "$RELEASE" =~ $name ]]; then echo "::error::input release must match ^r[0-9]+\$"; exit 1; fi
           gh release download "$RELEASE" -R "$GITHUB_REPOSITORY" -p bundle.tar -p manifest.json -D release
-      - if: ${{ fromJSON(needs.targets.outputs.target).auth != 'managed-identity' }}
+      - id: login
+        if: ${{ fromJSON(needs.targets.outputs.target).auth != 'managed-identity' }}
         uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
         with:
           client-id: ${{ fromJSON(needs.targets.outputs.target).deploy_client_id }}
           tenant-id: ${{ fromJSON(needs.targets.outputs.target).tenant_id }}
           allow-no-subscriptions: true
-      - uses: akaalholdings/azsqlcd@v0.3.0
+      - uses: akaalholdings/azsqlcd@v1.0.0
         with:
           db: true
           args: |
@@ -277,16 +297,31 @@ jobs:
             ${{ inputs.target }}
             --confirm-database
             ${{ inputs.confirm_database }}
+            --out
+            baseline-report
             ${{ inputs.schema && '--schema' || '' }}
             ${{ inputs.schema }}
             --ci
             github
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: >-
+          ${{
+            always() && (steps.login.outcome == 'success' ||
+            (steps.login.outcome == 'skipped' && fromJSON(needs.targets.outputs.target).auth == 'managed-identity'))
+          }}
+        with:
+          name: onboard-baseline-${{ inputs.environment }}-${{ inputs.target }}-a${{ github.run_attempt }}
+          path: |
+            baseline-report
+            onboarding/${{ inputs.environment }}
+          if-no-files-found: ignore
+          overwrite: true
       # The triage log of the tool: statement classes, hashes and error numbers; no SQL text, no data.
       - name: Upload the triage log
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: ${{ always() }}
         with:
-          name: azsqlcd-logs-${{ inputs.environment }}-${{ inputs.target }}-baseline
+          name: azsqlcd-logs-${{ inputs.environment }}-${{ inputs.target }}-baseline-a${{ github.run_attempt }}
           path: azsqlcd-logs
           if-no-files-found: ignore
           overwrite: true
