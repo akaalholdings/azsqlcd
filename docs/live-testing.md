@@ -862,3 +862,50 @@ The two fixes above are proven on a database:
 
 Still not proven: the 0.3.0 features on GitHub Actions; the other items that
 `docs/known-gaps.md`, sections 15 to 19, gives as not run on a database.
+
+
+## 14. Committed end-to-end CLI suite (`scripts/live_cli_e2e.py`)
+
+Added in 1.0.0 to verify the full command line and every 1.0.0 object type against a real,
+disposable Azure SQL Database. The script has offline unit tests in
+`tests/unit/test_live_cli_e2e.py` and has not yet been executed against a live Azure SQL Database.
+
+### Safety fences (enforced before any connection)
+
+The script refuses to connect (exit 22) unless all of the following hold:
+
+1. `--env disposable` (default; any other environment name is refused).
+2. `--confirm-disposable-database <db>` matches `--database <db>` byte for byte.
+3. `--i-understand-this-drops-objects` is explicitly passed.
+4. The database name does not contain `prod` (case-insensitive).
+5. If `--config` is passed, the target must belong to `[env.disposable]` and must not appear under
+   any non-disposable environment.
+6. Cleanup drops only objects inside the dedicated schema `azsqlcd_e2e`, the dedicated partition
+   and external objects named by the script, and the `azsqlcd.*` state tables.
+
+### Passes
+
+| Pass | Scope |
+|---|---|
+| `P0_preflight` | `setup-sql` idempotent apply, `plan --connect-only`, empty-DB fence checks |
+| `P1_core_lifecycle` | `export`, `baseline`, `fmt --check`, `gen`, `verify`, `build`, `plan`, `deploy`, `drift`, `align`, `resolve`, `adopt` |
+| `P2_partitions_and_external` | Partition functions, partition schemes, per-partition compression, `SWITCH`/`SPLIT`/`MERGE`, and PolyBase external data source / file format / external table with `[env.disposable.vars]` (auto-skipped if the tier lacks PolyBase) |
+| `P3_views_props_ct_state` | Schema-bound indexed views, extended properties (`MS_Description`), table-level Change Tracking (auto-skipped if DB-level CT is disabled), and explicit constraint/trigger/index state DDL |
+| `P4_escape_hatch` | `-- azsqlcd:ddl` with `allow UNMODELLED_DDL`, `-- azsqlcd:updates`, and negative refusal checks (`DDL_DML_FORBIDDEN`, `DDL_BATCH_FORBIDDEN`) |
+| `P5_optional_security` | Opt-in (`--with-security`): `setup-sql --security`, declarative role and schema grant, `deploy --security`, and catalog read-back |
+
+### Command
+
+```bash
+uv run --extra db python scripts/live_cli_e2e.py \
+  --server <server>.database.windows.net \
+  --database <disposable_db> \
+  --confirm-disposable-database <disposable_db> \
+  --i-understand-this-drops-objects \
+  --out live-e2e-report.json
+```
+
+Add `--with-security` to include `P5_optional_security` (requires an Entra administrator or a
+principal permitted to create roles and grant permissions on the disposable database), or
+`--passes P0_preflight,P1_core_lifecycle` to run a subset, or `--keep` to inspect objects after the
+run.

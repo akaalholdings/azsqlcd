@@ -6,6 +6,108 @@ number and date. Version numbers follow semantic versioning.
 
 ## Unreleased
 
+## 1.0.0 - 2026-12-14
+
+### Added
+
+- Full partition management in the table model: `PARTITION_FUNCTION` (`schema/partition_functions/`)
+  and `PARTITION_SCHEME` (`schema/partition_schemes/`), plus per-partition `DATA_COMPRESSION`
+  (`ON PARTITIONS (...)` and `REBUILD PARTITION = <n>`), and `SPLIT`/`MERGE`/`SWITCH` guards.
+- External objects in the table model: `EXTERNAL_DATA_SOURCE` (`schema/external_data_sources/`),
+  `EXTERNAL_FILE_FORMAT` (`schema/external_file_formats/`), and `EXTERNAL_TABLE`
+  (`schema/external_tables/`), with environment-scoped `${AZSQLCD_VAR_<NAME>}` placeholder
+  resolution via `[env.<name>.vars]` (secret-checked and guarded against cross-environment leaks).
+- Indexed views: schema-bound views (`WITH SCHEMABINDING`) with trailing `GO`-separated clustered
+  and nonclustered indexes in the same module file, transactional drop/recreate on view body changes
+  with `REBUILD_INDEXED_VIEW` plan notes, catalog read-back, and drift detection. Plain views with
+  indexes remain refused (`INDEXED_VIEW`).
+- Extended properties (`MS_Description` and named properties) on schemas, tables, columns, indexes,
+  constraints, types, sequences, synonyms, and modules, emitted via idempotent
+  `sp_addextendedproperty`, `sp_updateextendedproperty`, and `sp_dropextendedproperty` batches with
+  drift detection.
+- Table-level Change Tracking (`ENABLE`/`DISABLE CHANGE_TRACKING`, `TRACK_COLUMNS_UPDATED`) in the
+  table model, parser, emitter, diff, replay, catalog read-back, and drift.
+- Explicit constraint, trigger, and index state transitions in migrations:
+  `ALTER TABLE ... CHECK/NOCHECK CONSTRAINT`, `ENABLE/DISABLE TRIGGER`, and
+  `ALTER INDEX ... DISABLE/REBUILD`, with catalog read-back.
+- Controlled non-data DDL escape hatch: `-- azsqlcd:ddl` batches gated by
+  `[project] allow_unmodelled_ddl = true` (off by default, `DDL000`) and explicit
+  `-- azsqlcd:allow UNMODELLED_DDL` lines, enforcing zero DML (`DDL_DML_FORBIDDEN`), zero
+  transaction-control sabotage (`DDL_BATCH_FORBIDDEN`), and optional `-- azsqlcd:updates` for
+  hand-written table rebuilds.
+- New CLI commands and options:
+  - `azsqlcd fmt [--check]` to format table-class files under `schema/` to canonical `NF000` form.
+  - `azsqlcd adopt --env E --target T --object KEY [--out DIR] [--overwrite]` to export one live
+    unmanaged object into its canonical repository file for onboarding.
+  - `azsqlcd plan --connect-only` for read-only connectivity, fence, state-table, and permission
+    preflight checks.
+- Opt-in declarative database security (`[security] enabled = true`, default `false`): Entra and
+  managed-identity users (env-mapped, zero passwords), custom database roles, role memberships, and
+  `GRANT`/`DENY`/`REVOKE` files under `schema/security/`, with a hard blocklist preventing CI/CD
+  from granting high-privilege roles or permissions (`db_owner`, `db_securityadmin`, `CONTROL`,
+  `ALTER ANY USER`, and related grants). Supports `mode = "separate_identity"` (default, via
+  `azsqlcd setup-sql --security` and `azsqlcd deploy --security` without advancing
+  `recorded_release_seq` or changing `STATE_VERSION = 1`) and `mode = "shared_deploy_identity"`.
+- Dropped-module grant visibility: `plan` emits `DROPPED_MODULE_GRANTS` notes whenever a release
+  drops a module that holds live explicit grants, even when `[security] enabled = false`.
+- Optional `[project] schema_owner_policy = "deploy_identity" | "dba_precreated"` (`N3-F2`).
+- Workflow upgrades:
+  - `onboard.yml` now supports `action = align` (plan identity, read-only) and uploads `report.json`
+    from `baseline`.
+  - `drift.yml` now accepts optional `export_object` and `target` inputs for `drift --export`.
+  - `resolve.yml` now passes `--out resolve-report` and uploads `report.json`.
+  - `stage.yml` now supports optional `security: true` and `runs-on-security` inputs for the
+    separate-identity `<env>-security` deploy job, gated on `SECURITY_PENDING:` in `plan.json`.
+- Governance and porting upgrades:
+  - `scripts/setup_repo.py`: `--tool-repo` governance setup/check, `--check-runners` runner-group
+    split verification, `--managed-identity`, `--detect-subject`, `--with-security`, and `--bump`
+    tag-upgrade command generator.
+  - `scripts/port_to_org.py`: `--runs-on-light`, `--runs-on-nonprod`, `--runs-on-prod`,
+    `--pin-sha` commit-SHA pinning, and `--stages` configurable stage subsets.
+- Committed end-to-end live verification suite `scripts/live_cli_e2e.py` covering passes P0 to P5
+  against a disposable Azure SQL Database (with offline unit tests in
+  `tests/unit/test_live_cli_e2e.py`).
+
+### Changed
+
+- `plan.ReadCache` eliminates duplicate `azsqlcd` state reads (`N1-F4`) and caches A36 transitive
+  dependant closures within one plan (`N5-06`).
+- `gen.validate_model` replays migrations into a mutable model copy (`N5-01`), bringing 2,000-table
+  offline `verify` from ~100 s to under 1 s.
+- `templates/db-repo/` and `examples/demo-db/` now include `.gitignore` with `.azsqlcd/` and pin
+  reusable workflows at `@v1.0.0`.
+- `stage.yml` `audit` step reads approval timestamps (`approved_at` / `updated_at` / `created_at`)
+  from the GitHub approvals API when present before falling back to UTC clock time.
+- `stage.yml` `incident` job suppresses bogus `azsqlcd-incident` issues when a reviewer explicitly
+  rejected the environment approval gate.
+
+### Fixed
+
+- `N6-F2`: reject duplicate clustered primary key / unique constraint / clustered index definitions
+  in `model.py` and `parse.py`.
+- Temporal heap replay (`replay.py`) no longer drops `DATA_COMPRESSION` across
+  `SYSTEM_VERSIONING = OFF` / `ON`.
+- `N2-F5`: `plan` and `drift` detect migrations withdrawn with no replacement after a database
+  already applied them (`WITHDRAWN_APPLIED`).
+- `N2-F1`: module-only fixes recover cleanly after a rolled-back migration (both `xfail` markers
+  removed).
+- Enforce `DATA000` (`data_batches = false`) at `plan`/`deploy` runtime as well as `lint`.
+- Require `allow LONG_LOCK` on `ALTER COLUMN` changes that rewrite data.
+- `A2`: order `setup-sql` metadata check before state inserts.
+- `A16`: nontransactional `resolve --mark-not-applied` read-back and `--force-no-readback` support.
+- `SignInFilter` keyword collision, `TOKEN_TOO_SHORT` managed-identity message, and microsecond
+  triage log filenames to prevent same-second collisions.
+- Windows hazards: `N4-03` case-exact `schema/`, `N4-07` UTF-8 BOM in `overwrite-ack.toml`,
+  `N4-11` `\r` stripping on workflow `jq` outputs, `N4-13` atomic `gen --resum`, `N4-14` OS junk
+  file skip, `N4-15` UTF-8 in `setup_repo.py`, `N4-17` explicit UTF-8 in tests.
+- `WP2-2`: attempt-scoped report and triage log artefacts plus `attempt=` checks in `record` and
+  `incident` so `gh run rerun --failed` never mislabels earlier attempts while keeping `plan`
+  artefacts available to retried `deploy` jobs.
+- `WP2-3`: `setup_repo.py` apply mode merges rulesets and reviewers without weakening stricter
+  existing repository settings.
+- `WP2-4`: `action.yml` distinguishes signal kills (`exit >= 128`, e.g. OOM or timeout) from
+  startup/usage failures instead of reporting "tool did not start" for killed processes.
+
 ## 0.3.0 - 2026-10-28
 
 ### Added

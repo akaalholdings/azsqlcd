@@ -2128,3 +2128,47 @@ and A45). A46 is their combination.
 - A held migration that mixes objects that an environment does not manage and managed objects is
   held without a refusal. When `promote_to` is raised, the plan for that environment stops with 22
   `MIXED_NOT_MANAGED`. Split it by withdraw and replace before the raise.
+
+
+## 20. Version 1.0.0 closures and remaining live proofs (2026-12-14)
+
+The following defects and coverage gaps from earlier sections are closed in 1.0.0 and verified by
+the offline unit and `FakeDatabase` closed-loop test suite:
+
+- **Performance and caching**: `N5-01` (quadratic replay in `gen.validate_model` replaced by
+  `MutableModel`; 2,000-table offline `verify` runs in under 1 s), `N1-F4` (duplicate state reads
+  eliminated via `plan.ReadCache`), `N5-06` (A36 transitive dependant closures cached per plan).
+- **Correctness and runtime guards**: `N6-F2` (duplicate clustered key/index rejection), temporal
+  heap compression loss across `SYSTEM_VERSIONING = OFF` / `ON`, `N2-F5` (`WITHDRAWN_APPLIED`
+  detection in `plan` and `drift`), `N2-F1` (module-only recovery after a rolled-back migration;
+  both `xfail` markers removed), runtime `DATA000` guard, `LONG_LOCK` on data-rewriting
+  `ALTER COLUMN`, `[project] schema_owner_policy` (`N3-F2`), `setup-sql` meta-check ordering (`A2`),
+  nontransactional `resolve --mark-not-applied` read-back (`A16`), `SignInFilter` keyword collision,
+  managed-identity `TOKEN_TOO_SHORT` message, and microsecond triage log filenames.
+- **Windows and workflow hardening**: `N4-03`, `N4-07`, `N4-11`, `N4-13`, `N4-14`, `N4-15`,
+  `N4-17`, `WP2-2` (attempt-scoped report/log artefacts and `attempt=` filtering in `record` and
+  `incident`), `WP2-3` (non-weakening `setup_repo.py` apply), `WP2-4` (`action.yml` signal-kill vs
+  startup diagnostics), `approved_utc` capture from GitHub approvals API, rejected-approval
+  incident suppression, `onboard.yml` `align` + baseline report upload, `resolve.yml` report upload,
+  `drift.yml` `--export` dispatch, and optional `stage.yml` `security` job.
+- **Full non-data Azure SQL coverage**: partition functions, partition schemes, per-partition
+  compression, external data sources, external file formats, external tables with
+  `[env.<name>.vars]`, schema-bound indexed views, extended properties (`MS_Description` and named
+  properties), table-level Change Tracking, explicit constraint/trigger/index state DDL,
+  `-- azsqlcd:ddl` controlled non-data escape hatch, `azsqlcd fmt`, `azsqlcd adopt`,
+  `azsqlcd plan --connect-only`, and opt-in `[security]` management plus `DROPPED_MODULE_GRANTS`.
+- **Governance and porting**: `scripts/setup_repo.py` (`--tool-repo`, `--check-runners`,
+  `--managed-identity`, `--detect-subject`, `--with-security`, `--bump`), `scripts/port_to_org.py`
+  (`--runs-on-light`, `--runs-on-nonprod`, `--runs-on-prod`, `--pin-sha`, `--stages`), and
+  `.gitignore` (`.azsqlcd/`) in `templates/db-repo/` and `examples/demo-db/`.
+
+### Still not proven live (as of 2026-12-14)
+
+- None of the 1.0.0 additions above have run against a live Azure SQL Database yet (they are proven
+  by offline unit tests and `FakeDatabase`). Run `scripts/live_cli_e2e.py` against a disposable
+  Azure SQL Database to prove them live (`docs/live-testing.md`, section 14).
+- Post-login GitHub Actions steps (gate, environment approvals, rejected-approval suppression,
+  `<env>-security` job, runner groups, OIDC subject matching against Entra, managed-identity runner
+  split) have not yet run on live GitHub Actions runners (G1 to G7, W1 to W15, B1 to B6).
+- Live database execution on Windows and Python 3.14 remains unproven (only the offline unit tests
+  run on `windows-latest` and Python 3.14 in `ci.yml`).

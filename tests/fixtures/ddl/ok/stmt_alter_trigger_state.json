@@ -1,0 +1,1 @@
+{"class": "AlterTriggerState", "schema": "sales", "table": "Order", "name": "tr_Order_Audit", "enabled": false}

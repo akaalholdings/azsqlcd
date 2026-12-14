@@ -959,7 +959,7 @@ def test_an_unknown_mode_or_kind_is_refused_not_guessed():
     with pytest.raises(ValueError, match="mode"):
         classify_batch(batch, "transactional")
     with pytest.raises(ValueError, match="kind"):
-        classify_batch(MigrationBatch("ddl", batch.text, 1, ()), "tx")
+        classify_batch(MigrationBatch("bogus", batch.text, 1, ()), "tx")
     with pytest.raises(ValueError, match="object"):
         classify_batch(MigrationBatch("raw", batch.text, 1, ()), "tx")
     with pytest.raises(ValueError, match="no statement"):

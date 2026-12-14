@@ -1,0 +1,1 @@
+{"class": "SetChangeTracking", "schema": "sales", "table": "Order", "enabled": true, "track_columns_updated": true}

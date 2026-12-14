@@ -1,0 +1,1 @@
+EXEC sys.sp_addextendedproperty @name = N'MS_Description', @value = N'Order table', @level0type = N'SCHEMA', @level0name = N'sales', @level1type = N'TABLE', @level1name = N'Order';

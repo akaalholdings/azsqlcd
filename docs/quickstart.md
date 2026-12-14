@@ -30,7 +30,7 @@ azsqlcd --version
 ```
 
 ```
-azsqlcd 0.3.0
+azsqlcd 1.0.0
 ```
 
 The offline commands use the Python standard library only. `uv sync --frozen` also installs the

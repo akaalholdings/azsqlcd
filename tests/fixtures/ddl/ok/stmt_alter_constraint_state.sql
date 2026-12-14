@@ -1,0 +1,1 @@
+ALTER TABLE [sales].[Order] WITH CHECK CHECK CONSTRAINT [CK_Order_Amount];

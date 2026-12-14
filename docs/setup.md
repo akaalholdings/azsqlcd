@@ -1053,6 +1053,110 @@ pull request, then `azsqlcd gen --resum`; `azsqlcd verify` proves that the migra
 model of the file. `docs/runbook.md`, "Partitioned tables", lists the findings. The engine
 writes the rows again and holds a long lock for each build: plan the time.
 
+From tool version 1.0.0, partition functions (`schema/partition_functions/*.sql`), partition
+schemes (`schema/partition_schemes/*.sql`), and per-partition compression (`ON PARTITIONS (...)`,
+`REBUILD PARTITION = <n>`) are natively modelled alongside partitioned tables.
+
+### External objects and environment variables
+
+From tool version 1.0.0, external data sources (`schema/external_data_sources/*.sql`), external
+file formats (`schema/external_file_formats/*.sql`), and external tables
+(`schema/external_tables/*.sql`) are supported in the table model. Environment-specific URLs and
+locations use `${AZSQLCD_VAR_<NAME>}` placeholders resolved from `[env.<name>.vars]` in
+`azsqlcd.toml`:
+
+```toml
+[env.dev.vars]
+LAKE_URL = "https://stcontosodev.dfs.core.windows.net/curated"
+```
+
+Secret-like keys and values are refused by `lint` and `plan`, and any placeholder referenced by an
+object file must be defined for the target environment.
+
+### Indexed views, extended properties, Change Tracking and object state
+
+From tool version 1.0.0:
+
+- **Indexed views**: schema-bound views (`WITH SCHEMABINDING`) may declare clustered and
+  nonclustered indexes in trailing `GO`-separated batches inside the same view file. When the view
+  body changes, `deploy` drops the view indexes, runs `CREATE OR ALTER VIEW`, and recreates the
+  indexes inside the same transaction (surfaced as `REBUILD_INDEXED_VIEW` in the plan).
+- **Extended properties**: `MS_Description` and named extended properties on schemas, tables,
+  columns, indexes, constraints, types, sequences, synonyms, and modules are parsed, emitted via
+  idempotent `sp_addextendedproperty` / `sp_updateextendedproperty` / `sp_dropextendedproperty`, and
+  checked for drift.
+- **Change Tracking**: table-level `ENABLE` / `DISABLE CHANGE_TRACKING` (including
+  `TRACK_COLUMNS_UPDATED`) is modelled on tables. Database-level Change Tracking remains an
+  administrator prerequisite.
+- **Constraint, trigger and index state**: explicit migrations may run
+  `ALTER TABLE ... CHECK/NOCHECK CONSTRAINT`, `ENABLE/DISABLE TRIGGER`, and
+  `ALTER INDEX ... DISABLE/REBUILD` with catalog read-back.
+
+### Controlled non-data DDL escape hatch (`-- azsqlcd:ddl`), `fmt`, `adopt` and `plan --connect-only`
+
+For non-data Azure SQL DDL outside the native model (such as Row-Level Security policies,
+database-scoped configurations, partition `SPLIT`/`MERGE`/`SWITCH`, or hand-written table
+rebuilds), enable the escape hatch in `azsqlcd.toml`:
+
+```toml
+[project]
+allow_unmodelled_ddl = true  # default false (DDL000)
+```
+
+Mark the batch with `-- azsqlcd:ddl` and pair it with `-- azsqlcd:allow UNMODELLED_DDL <object> reason: <why>`.
+DML (`INSERT`, `UPDATE`, `DELETE`, `MERGE`, `TRUNCATE`, `BULK INSERT`) is always refused inside
+`-- azsqlcd:ddl` (`DDL_DML_FORBIDDEN`), as are transaction-control sabotage statements
+(`DDL_BATCH_FORBIDDEN`), secrets, and forbidden security statements. When a hand-written DDL batch
+rebuilds a modelled table, add `-- azsqlcd:updates [schema].[table]` so `verify` and read-back
+track the target table cleanly.
+
+Three additional CLI commands simplify daily work and onboarding:
+
+- `azsqlcd fmt [--check]`: format table-class files under `schema/` to canonical `NF000` form.
+- `azsqlcd adopt --env <env> --target <target> --object <KEY> [--out DIR] [--overwrite]`: read-only
+  export of one live unmanaged object into its canonical repository file, with next steps printed.
+- `azsqlcd plan --connect-only --env <env> --target <target>`: verify network reachability,
+  authentication, database fence, state tables, and read permissions without writing anything.
+
+### Opt-in declarative security (`[security]`)
+
+By default `[security] enabled = false` and `azsqlcd` manages no principals or permissions. Even
+with security disabled, `plan` surfaces `DROPPED_MODULE_GRANTS` notes whenever a release drops a
+module that holds explicit live grants.
+
+To manage Entra/managed-identity users (zero passwords), custom database roles, role memberships,
+and `GRANT`/`DENY`/`REVOKE` files under `schema/security/`, opt in via `azsqlcd.toml`:
+
+```toml
+[security]
+enabled = true
+mode = "separate_identity"  # default; or "shared_deploy_identity"
+```
+
+1. Add `security_identity` to `[identities]` and each `[env.<name>]` in `azsqlcd.toml`.
+2. Print and run the least-privilege security identity setup script:
+   `azsqlcd setup-sql --security --env <env> --target <target>`.
+3. In `separate_identity` mode, schema deploys stay least-privilege (`db_ddladmin` only) and never
+   run security statements. When `plan` detects security changes, it records `SECURITY_PENDING:` in
+   `plan.json`. Uncomment `# security: true` (and `# runs-on-security:` when splitting
+   managed-identity runners) in `.github/workflows/db.yml` to run `azsqlcd deploy --security` behind
+   the gated `<env>-security` GitHub environment.
+4. High-privilege roles and permissions (`db_owner`, `db_securityadmin`, `db_accessadmin`,
+   `CONTROL`, `ALTER ANY USER`, `TAKE OWNERSHIP`, and related grants) are unconditionally refused
+   by `lint`, `plan`, and `deploy`.
+5. Use `scripts/setup_repo.py --repo <owner>/<db-repo> --print-azure --with-security` (and `--bump`
+   when upgrading tags) to generate the federated credentials for the `<env>-security` environments.
+
+### Workflow dispatch for `align` and `drift --export`
+
+From tool version 1.0.0:
+
+- `onboard.yml` accepts `action=align` (read-only, plan identity) and uploads
+  `onboarding/<env>/align.sql` and `align.md`. `action=baseline` also uploads `report.json`.
+- `resolve.yml` uploads `report.json` alongside the triage log.
+- `drift.yml` accepts optional inputs `export_object` and `target` to run `drift --export` and
+  upload the live module file as an artefact.
+
 ## 8. Operation
 
 - `docs/runbook.md`: exit codes, reason codes and recovery; one line for each finding code of
@@ -1164,9 +1268,8 @@ Workstation:
 
 Runner:
 
-- The workflows are written for Linux runners: 25 steps use `shell: bash`. A self-hosted Windows
+- The workflows are written for Linux runners: steps use `shell: bash`. A self-hosted Windows
   runner needs Git for Windows with `Git\bin` on PATH (bash, awk, sed, sort, paste, cmp, date, cp,
-  printf), `gh`, `az`, `uv`, and `jq`. Two differences are known and not fixed: Git Bash rewrites
-  an argument that starts with `/` to a Windows path (`action.yml`), and `jq` writes CRLF
-  (`stage.yml`, `onboard.yml`, `resolve.yml`). Use Linux runners until a Windows runner has
-  passed G5 of `docs/live-testing.md`.
+  printf), `gh`, `az`, `uv`, and `jq`. The workflows strip `\r` from `jq` output (`N4-11`), while
+  Git Bash path conversion for arguments starting with `/` remains a Windows caveat. Use Linux
+  runners until a Windows runner has passed G5 of `docs/live-testing.md`.

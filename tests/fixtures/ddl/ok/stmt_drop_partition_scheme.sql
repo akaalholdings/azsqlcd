@@ -1,0 +1,1 @@
+DROP PARTITION SCHEME [PS_OrderYear];

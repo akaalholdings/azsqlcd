@@ -71,6 +71,7 @@ COMMANDS_OF_THE_WORKFLOWS = {
     "deploy",
     "drift",
     "export",
+    "align",
     "baseline",
     "resolve",
 }
@@ -258,7 +259,13 @@ def literal_calls() -> list[tuple[str, list[str]]]:
 
 
 EXPRESSION = re.compile(r"\$\{\{(.*?)\}\}")
-SWITCHES = ("inputs.gated", "steps.audit.outputs.approved_by", "inputs.force_no_readback", "inputs.schema")
+SWITCHES = (
+    "inputs.gated",
+    "steps.audit.outputs.approved_by",
+    "inputs.force_no_readback",
+    "inputs.schema",
+    "inputs.export_object",
+)
 RESOLVE_ACTIONS = yaml.safe_load(
     (REPO / "templates" / "db-repo" / ".github" / "workflows" / "resolve.yml").read_text(encoding="utf-8")
 )[True]["workflow_dispatch"]["inputs"]["action"]["options"]  # YAML reads the key `on` as true
@@ -327,8 +334,14 @@ def test_every_argument_list_of_the_workflow_files_is_accepted_by_the_parser():
 
 
 def test_the_stage_workflow_gives_a_deploy_exactly_one_plan_flag_in_each_mode():
-    (block,) = [block for file, block in args_blocks() if file == "stage.yml" and "deploy" in block.split()]
-    found = {(a.inline_plan, a.expect_plan_file, a.approved_by) for a in map(cli.parse, scenarios(block))}
+    deploy_blocks = [
+        block for file, block in args_blocks() if file == "stage.yml" and block.splitlines()[0] == "deploy"
+    ]
+    (schema_block,) = [b for b in deploy_blocks if "--security" not in b.split()]
+    (security_block,) = [b for b in deploy_blocks if "--security" in b.split()]
+    found = {
+        (a.inline_plan, a.expect_plan_file, a.approved_by) for a in map(cli.parse, scenarios(schema_block))
+    }
     assert found == {
         # x: the dummy of the environment and of the target id; true: the dummy of the approver
         (False, "plan/plan-x-x/plan.json", "true"),
@@ -336,6 +349,11 @@ def test_the_stage_workflow_gives_a_deploy_exactly_one_plan_flag_in_each_mode():
         (True, None, "true"),
         (True, None, None),
     }
+    sec_found = {
+        (a.security, a.inline_plan, a.expect_plan_file, a.approved_by)
+        for a in map(cli.parse, scenarios(security_block))
+    }
+    assert sec_found == {(True, False, None, "true"), (True, False, None, None)}
 
 
 def test_the_composite_action_passes_the_args_block_and_no_argument_of_its_own():

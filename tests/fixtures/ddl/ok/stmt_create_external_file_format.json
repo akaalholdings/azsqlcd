@@ -1,0 +1,4 @@
+{
+  "class": "CreateExternalFileFormat",
+  "file_format": {"class": "ExternalFileFormat", "name": "EFF_Parquet", "format_type": "PARQUET", "options": []}
+}

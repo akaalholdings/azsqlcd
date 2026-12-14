@@ -75,6 +75,15 @@ Do this on the machine that holds the source checkout.
    - A new repository name: add `--repo <tool-repo>` to all three lines. Only the name after the
      owner changes. The command, the package, the action name and the folder name in
      `cd azsqlcd` (`README.md`, `docs/quickstart.md`) stay `azsqlcd`; edit those two lines by hand.
+   - Enterprise customisation options supported directly by `scripts/port_to_org.py`:
+     - `--runs-on-light '<json>'`: replace `"ubuntu-latest"` light runner defaults when hosted
+       runners are not available (for example `--runs-on-light '{"group":"azsql-light"}'`).
+     - `--runs-on-nonprod '<json>'` and `--runs-on-prod '<json>'`: override default nonprod and
+       prod runner groups in template and example workflows.
+     - `--pin-sha <40-hex-sha>`: pin `uses:` references to your tool repository by commit SHA
+       (keeping `# v1.0.0` version comments) instead of tag references.
+     - `--stages <csv>`: tailor the template and example pipelines to a canonical ordered subset of
+       the five stages (for example `--stages dev,test,prod`).
    - The script never changes `src/azsqlcd`. No source file holds the owner name today, and a
      unit test keeps it so.
 
@@ -133,8 +142,8 @@ Do this on the machine that holds the source checkout.
    - Do not push a `v*` tag of the source. The tag of step 8 must point at a commit that holds
      the port: a workflow at the tag must name `<target-org>`. The source has a tag for each release
      (`v0.1.0` and later); their commits name `<source-org>`. A checkout that holds the tag of
-     step 8 refuses its `git tag` line (`fatal: tag 'v0.3.0' already exists`). Before step 8,
-     remove that tag from this checkout only: `git tag -d v0.3.0`. It changes nothing in the
+     step 8 refuses its `git tag` line (`fatal: tag 'v1.0.0' already exists`). Before step 8,
+     remove that tag from this checkout only: `git tag -d v1.0.0`. It changes nothing in the
      source repository.
    - The pushed history holds the old name and the author addresses of the old commits. If the
      target GitHub refuses the push for that reason, or you do not want the history there, push
@@ -142,7 +151,7 @@ Do this on the machine that holds the source checkout.
 
      ```
      git checkout --orphan target-main
-     git commit -m "Import azsqlcd 0.3.0"
+     git commit -m "Import azsqlcd 1.0.0"
      git push target target-main:main
      ```
 
@@ -162,8 +171,14 @@ Do this on the machine that holds the source checkout.
    - Tag ruleset on `v*`: no update, no deletion, no bypass actors; creation only by the people
      who release the tool.
 
-   No script sets these three. Check: `gh api repos/<target-org>/<tool-repo>/rulesets --jq '.[].name'`
-   prints two names.
+   You can configure and audit these tool-repository settings directly with `scripts/setup_repo.py`:
+
+   ```
+   uv run python scripts/setup_repo.py --repo <target-org>/<tool-repo> --tool-repo --dba-team <dba-team>
+   uv run python scripts/setup_repo.py --repo <target-org>/<tool-repo> --tool-repo --dba-team <dba-team> --check
+   ```
+
+   Check: `gh api repos/<target-org>/<tool-repo>/rulesets --jq '.[].name'` prints two names.
 
 7. Read the first run of `ci.yml`. The push of step 5 starts it: four jobs, `ubuntu-latest` and
    `windows-latest`, Python 3.12 and 3.14.
@@ -183,11 +198,11 @@ Do this on the machine that holds the source checkout.
 
    ```
    git fetch target
-   git tag v0.3.0 target/main
-   git push target v0.3.0
+   git tag v1.0.0 target/main
+   git push target v1.0.0
    ```
 
-   Check: `git ls-remote --tags target v0.3.0` and `git ls-remote target refs/heads/main` print the
+   Check: `git ls-remote --tags target v1.0.0` and `git ls-remote target refs/heads/main` print the
    same commit. A later release of the tool: `docs/setup.md`, section 1, step 5, and section 9.
 
 A later move of the repository (a second organisation, or a rename) names its own source:
@@ -233,7 +248,7 @@ shell, run the bash line of the quickstart in Git Bash.
 3. Get the tool at the tag and install it with the locked versions.
 
    ```powershell
-   git clone --branch v0.3.0 https://github.com/<target-org>/<tool-repo>.git C:\src\azsqlcd
+   git clone --branch v1.0.0 https://github.com/<target-org>/<tool-repo>.git C:\src\azsqlcd
    cd C:\src\azsqlcd
    uv sync --frozen --extra db
    $TOOL = "C:\src\azsqlcd"
@@ -241,7 +256,7 @@ shell, run the bash line of the quickstart in Git Bash.
    azsqlcd --version
    ```
 
-   Check: `azsqlcd 0.3.0`. The function lasts for this PowerShell session; put the two lines
+   Check: `azsqlcd 1.0.0`. The function lasts for this PowerShell session; put the two lines
    into your profile to keep it. Check the line ends of the checkout:
 
    ```powershell
@@ -251,7 +266,7 @@ shell, run the bash line of the quickstart in Git Bash.
    prints nothing.
 
    Other way, from the design, not run for this project:
-   `uv tool install "git+https://github.com/<target-org>/<tool-repo>@v0.3.0"`. It gives the command
+   `uv tool install "git+https://github.com/<target-org>/<tool-repo>@v1.0.0"`. It gives the command
    `azsqlcd` for `lint`, `gen` and `verify` with no driver, and it does not read `uv.lock`
    (assumption of the design). For a database command use the clone.
 
@@ -325,11 +340,11 @@ fault of the driver or of the wiring.
      environments (target id, server, database). Leave `table_model = false`. The six client ids
      come from step 3. The rules of the file: `docs/setup.md`, section 3, step 3.
    - `.github/CODEOWNERS`: `@<target-org>/<dba-team>` on every line. The team needs write access.
-   - `.github/workflows/`: every `uses:` names `<target-org>/<tool-repo>` at `@v0.3.0` after
-     section B. Change `runs-on` only if your runner groups have other names than
-     `azsql-nonprod` and `azsql-prod`. `gated` of each stage in `db.yml` must equal `gated` in
-     `azsqlcd.toml`.
-   - `.gitignore`: add the line `.azsqlcd/` (`docs/triage.md`, section 1).
+   - `.github/workflows/`: every `uses:` names `<target-org>/<tool-repo>` at `@v1.0.0` after
+     section B (or a 40-hex commit SHA when ported with `--pin-sha`). Change `runs-on` only if your
+     runner groups have other names than `azsql-nonprod` and `azsql-prod`. `gated` of each stage in
+     `db.yml` must equal `gated` in `azsqlcd.toml`.
+   - `.gitignore`: already includes `.azsqlcd/` in the 1.0.0 template (`docs/triage.md`, section 1).
 
    ```powershell
    azsqlcd lint
@@ -387,16 +402,17 @@ fault of the driver or of the wiring.
 5. The runner (`docs/setup.md`, section 5). Ask the platform team for: two runner groups,
    `azsql-nonprod` (dev, sandbox, test, preprod) and `azsql-prod` (prod only); one job for each
    machine; access of each group limited to the database repositories and to the workflows
-   `<target-org>/<tool-repo>/.github/workflows/stage.yml@v0.3.0`, `resolve.yml@v0.3.0`,
-   `drift.yml@v0.3.0` and `onboard.yml@v0.3.0`; the image (bash, gh, az, uv, Python 3.12,
+   `<target-org>/<tool-repo>/.github/workflows/stage.yml@v1.0.0`, `resolve.yml@v1.0.0`,
+   `drift.yml@v1.0.0` and `onboard.yml@v1.0.0`; the image (bash, gh, az, uv, Python 3.12,
    `libltdl7`, `libkrb5-3`, `libgssapi-krb5-2`); a private endpoint path to each server; egress to
    GitHub, `login.microsoftonline.com` and PyPI. Treat the workflows as Linux only (N4-12).
    With a managed identity and the split of setup section 2: four groups. Also
    `azsql-nonprod-deploy` and `azsql-prod-deploy`, each limited to `stage.yml`, `resolve.yml` and
    `onboard.yml` only.
 
-   Check: Settings > Actions > Runner groups shows each group with `<db-repo>` and its
-   workflows. No script checks this.
+   Check: Settings > Actions > Runner groups shows each group with `<db-repo>` and its workflows,
+   or run `scripts/setup_repo.py --repo <target-org>/<db-repo> --check-runners` (add
+   `--managed-identity` when using the four-group split).
 
 6. `setup-sql` in the database of each environment (`docs/setup.md`, section 6). Print one script
    for each target, in the checkout of `<db-repo>`:
@@ -515,11 +531,14 @@ uv sync --frozen --extra db
 uv run python scripts/live_spike.py --list
 uv run --extra db python scripts/live_spike.py --server <server>.database.windows.net --database <db> --confirm-disposable-database <db>
 uv run --extra db python scripts/live_acceptance.py --server <server>.database.windows.net --database <db> --confirm-disposable-database <db>
+uv run --extra db python scripts/live_cli_e2e.py --server <server>.database.windows.net --database <db> --confirm-disposable-database <db> --i-understand-this-drops-objects
 ```
 
 Check: each script ends with exit 0. Exit 22 = a guard refused and nothing was written; 24 = no
 connection or no token; 1 = an item or a check failed. `scripts/live_tables.py` takes the same
-three options and covers the table model; run it before the acceptance run. A result on Windows
+three options and covers the table model; `scripts/live_cli_e2e.py` exercises the full 1.0.0 CLI
+and object types end to end (`docs/live-testing.md`, section 14; add `--with-security` to include
+the opt-in security pass). A result on Windows
 is new: write it into `docs/known-gaps.md`. Then prove the GitHub wiring on a scratch database repository
 (`docs/live-testing.md`, section 8) before a pipeline reaches a database that matters.
 
@@ -562,5 +581,5 @@ What to watch:
 | The nightly drift report | The `db` workflow of each repository. A failed scheduled run notifies only the person who last changed the schedule |
 | Repository settings that moved | `scripts/setup_repo.py --repo <target-org>/<db-repo> --dba-team <dba-team> --check` on a schedule; the script does not schedule itself |
 | Approvals of older releases | Reject them in the Actions page |
-| The time of `verify` on a large database | About 100 s on 2,000 tables (`docs/known-gaps.md`, N5-01) |
+| The time of `verify` on a large database | Under 1 s on 2,000 tables after the 1.0.0 `MutableModel` fix (`docs/known-gaps.md`, section 20) |
 | Open findings of the tool | `docs/known-gaps.md`, section 10 |
