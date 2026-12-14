@@ -909,7 +909,18 @@ def _cmd_plan(call: _Call) -> None:
         )
     if out is not None:
         _write(out / "plan.json", _signed(computed, call.auth).to_json())
-    call.outputs |= {"pending": str(computed.pending).lower(), "plan_sha256": computed.plan_sha256}
+    call.outputs |= {
+        "pending": str(computed.pending).lower(),
+        "plan_sha256": computed.plan_sha256,
+        "plan_outcome": computed.outcome,
+        "exact_release_applied": (
+            "true"
+            if computed.exact_release_applied is True
+            else "false"
+            if computed.exact_release_applied is False
+            else ""
+        ),
+    }
     for line in _plan_lines(computed, call.auth):
         call.say(line)
     call.summary += _plan_summary(computed, call.auth)
@@ -935,6 +946,10 @@ def _run_report(call: _Call, report: runner.Report, out: Path | None, plan_file:
             _write_after_run(call, out / "plan.json", _signed(report.plan, call.auth).to_json())
     if report.plan_sha256:
         call.outputs["plan_sha256"] = report.plan_sha256
+    if report.plan is not None:
+        call.outputs["plan_outcome"] = report.plan.outcome
+        if report.plan.exact_release_applied is not None:
+            call.outputs["exact_release_applied"] = str(report.plan.exact_release_applied).lower()
     facts = [
         ("Target", f"{report.target_id} ({report.environment})"),
         ("Release", f"r{report.release_seq} {report.git_sha}"),
@@ -1003,6 +1018,7 @@ def _cmd_deploy(call: _Call) -> None:
     bundle, config = _release(call)
     sessions = _sessions(call, config)
     if args.security:
+        expected_sec = _expected_plan(args.expect_plan_file) if args.expect_plan_file else None
         _run(
             call,
             out,
@@ -1011,6 +1027,8 @@ def _cmd_deploy(call: _Call) -> None:
                 config,
                 args.env,
                 args.target,
+                expect_plan=expected_sec,
+                inline_plan=args.inline_plan,
                 session_factory=sessions,
                 token_provider=_token_provider(call),
                 audit=_audit(call),

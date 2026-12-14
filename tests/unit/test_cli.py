@@ -353,7 +353,12 @@ def test_the_stage_workflow_gives_a_deploy_exactly_one_plan_flag_in_each_mode():
         (a.security, a.inline_plan, a.expect_plan_file, a.approved_by)
         for a in map(cli.parse, scenarios(security_block))
     }
-    assert sec_found == {(True, False, None, "true"), (True, False, None, None)}
+    assert sec_found == {
+        (True, False, "plan/plan-x-x/plan.json", "true"),
+        (True, False, "plan/plan-x-x/plan.json", None),
+        (True, True, None, "true"),
+        (True, True, None, None),
+    }
 
 
 def test_the_composite_action_passes_the_args_block_and_no_argument_of_its_own():
@@ -723,8 +728,19 @@ def test_plan_writes_pending_and_the_hash_of_the_plan_file(tmp_path, ci, capsys)
 
     outputs = ci.outputs()
     plan_doc = json.loads((tmp_path / "plan" / "plan.json").read_text(encoding="utf-8"))
-    assert code == 0 and set(outputs) == {"pending", "plan_sha256", "exit_code", "reason_code"}
-    assert (outputs["pending"], outputs["plan_sha256"]) == ("true", plan_doc["plan_sha256"])
+    assert code == 0 and set(outputs) == {
+        "pending",
+        "plan_sha256",
+        "plan_outcome",
+        "exact_release_applied",
+        "exit_code",
+        "reason_code",
+    }
+    assert (outputs["pending"], outputs["plan_sha256"], outputs["plan_outcome"]) == (
+        "true",
+        plan_doc["plan_sha256"],
+        "work",
+    )
     assert plan_doc["token_minutes_left"] in (58, 59) and plan_doc["units"][0]["kind"] == "tx"
     # the plan session has the options of a runner session, before anything is read
     assert db.batches[0].startswith("SET XACT_ABORT ON; SET LOCK_TIMEOUT 30000;")
@@ -1038,7 +1054,12 @@ def test_deploy_with_the_plan_of_the_plan_job_records_who_approved_and_writes_no
     code, sessions = call(argv, db)
 
     assert code == 0 and len(sessions.opened) == 1  # the plan job ran the syntax check
-    assert ci.outputs() == {"plan_sha256": planned["plan_sha256"], "exit_code": "0", "reason_code": "OK"}
+    assert ci.outputs() == {
+        "plan_sha256": planned["plan_sha256"],
+        "plan_outcome": "work",
+        "exit_code": "0",
+        "reason_code": "OK",
+    }
     (run_insert,) = db.sent("INSERT INTO [azsqlcd].[run]")
     for value in ("N'dba-1,dba-2'", "'2026-10-07T09:00:00", "N'dev-1'", "/actions/runs/7/attempts/1'"):
         assert value in run_insert

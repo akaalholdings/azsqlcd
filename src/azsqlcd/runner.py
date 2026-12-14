@@ -28,7 +28,6 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
-import hashlib
 import json
 import time
 from collections.abc import Callable, Collection
@@ -38,7 +37,7 @@ from typing import Any, Protocol
 
 from azsqlcd import catalog, chain, lex, lint, modules, names, plan, release, security, set_aside, state
 from azsqlcd.catalog import Difference
-from azsqlcd.config import SECURITY_MODE_SHARED, Config, out_of_scope, resolve_target
+from azsqlcd.config import SECURITY_MODE_SHARED, Config, Environment, out_of_scope, resolve_target
 from azsqlcd.errors import Exit, ToolError, failed, locked, refused, retry_safe, unknown
 from azsqlcd.model import fold
 from azsqlcd.modules import ModuleFile
@@ -1091,7 +1090,7 @@ def _sweep_dependants(run: _Run, sent: _Sent) -> None:
     computed = _have(run.plan)
     before = {fold(key): set(found) for key, found in computed.dependant_findings.items()}
     planned = {fold(key) for key in computed.dependants}
-    sent_now = {fold(key) for key in sent.modules}
+    sent_now = {fold(key) for key in (*run.modules_deployed, *sent.modules)}
     tables = [touched.key for touched in computed.touched if touched.key.startswith("TABLE:")]
     made: list[str] = []
     if tables and sent.modules:
@@ -1106,7 +1105,7 @@ def _sweep_dependants(run: _Run, sent: _Sent) -> None:
         _, schema, name = names.parse_object_key(key)
         if schema is not None and fold(schema) == "dbo":
             gone.add(fold(f"UNRESOLVED {names.quote(name)}"))
-    dropped = {fold(key) for key in sent.dropped}
+    dropped = {fold(key) for key in (*run.modules_dropped, *sent.dropped)}
     removed: set[tuple[str, str]] | None = None
     for key in (*computed.dependants, *made):
         if fold(key) in dropped:
@@ -1324,12 +1323,19 @@ def _object_writes(recorded: State, captures: Captures, sources: dict[str, str],
 
 
 def _finish(
-    run: _Run, unit: Unit, hooks: TableHooks | None, sent: _Sent, before: _Snapshot | None, nontx: bool
+    run: _Run,
+    unit: Unit,
+    hooks: TableHooks | None,
+    sent: _Sent,
+    before: _Snapshot | None,
+    nontx: bool,
+    *,
+    sweep_dependants: bool = True,
 ) -> None:
     """Design (e) 8 d to f after the batches: dependants, read-back, object rows, step rows, guard."""
     run_id = run.id
     run.step = "dependants"
-    if any(step.kind not in ("unscope", "not_managed") for step in unit.steps):
+    if sweep_dependants and any(step.kind not in ("unscope", "not_managed") for step in unit.steps):
         _sweep_dependants(run, sent)
     captures: Captures = {}
     readback = next((step for step in unit.steps if step.kind == "readback"), None)
@@ -1383,7 +1389,7 @@ def _applied(run: _Run, sent: _Sent) -> None:
     run.modules_dropped += sent.dropped
 
 
-def _tx_unit(run: _Run, unit: Unit, hooks: TableHooks | None) -> None:
+def _tx_unit(run: _Run, unit: Unit, hooks: TableHooks | None, *, sweep_dependants: bool = True) -> None:
     """One transaction: batches, modules, drops, refresh, read-back, state rows, COMMIT (A8, A9)."""
     sent = _Sent()
     try:
@@ -1391,7 +1397,7 @@ def _tx_unit(run: _Run, unit: Unit, hooks: TableHooks | None) -> None:
         before = _snapshot_for(run, unit, hooks)
         sent.columns = _columns_before(run)
         _send_steps(run, unit, sent)
-        _finish(run, unit, hooks, sent, before, nontx=False)
+        _finish(run, unit, hooks, sent, before, nontx=False, sweep_dependants=sweep_dependants)
         _commit(run)
     except Exception as error:
         raise _tx_failure(run, error) from error
@@ -1492,6 +1498,31 @@ def _security_unit(run: _Run, bundle: Bundle, config: Config, env: str) -> list[
 
 
 # ------------------------------------------------------------------ deploy
+def _enforce_approval(environment: Environment, audit: Audit) -> None:
+    """Fail closed when [env.<name>] requires human approval or independent review (P0-3)."""
+    if not environment.require_approval:
+        return
+    approvers = [a.strip() for a in (audit.approved_by or "").split(",") if a.strip()]
+    if not approvers:
+        raise refused(
+            "APPROVAL_REQUIRED",
+            f"[env.{environment.name}] has require_approval = true, but no approver was recorded "
+            "(--approved-by is empty). Configure required reviewers on the GitHub environment "
+            "(private repositories require GitHub Enterprise for environment protection rules)",
+            environment=environment.name,
+        )
+    if environment.prevent_self_review and audit.triggering_actor:
+        actor = audit.triggering_actor.strip().casefold()
+        if actor and not any(a.casefold() != actor for a in approvers):
+            raise refused(
+                "SELF_APPROVAL_REFUSED",
+                f"[env.{environment.name}] has prevent_self_review = true, and the only recorded "
+                f"approver ({audit.approved_by}) is the triggering actor ({audit.triggering_actor}). "
+                "An independent reviewer must approve this deployment",
+                environment=environment.name,
+            )
+
+
 def deploy(
     bundle: Bundle,
     config: Config,
@@ -1557,6 +1588,7 @@ def deploy(
                 "--inline-plan is for environments without reviewers",
                 environment=env,
             )
+        _enforce_approval(environment, audit)
         _open(run)
         _lock(run, environment.applock_wait_s)
         plan_session = plan.ReadCache(run.db)
@@ -1619,7 +1651,15 @@ def deploy(
             plan_sha256=computed.plan_sha256,
             previous_git_sha=computed.recorded_git_sha,
         )
-        for unit in computed.units:  # none for the outcome record (A6): the run row is the record
+        object_unit_indexes = [
+            idx
+            for idx, unit in enumerate(computed.units)
+            if unit.kind != "security"
+            and any(step.kind not in ("unscope", "not_managed") for step in unit.steps)
+        ]
+        last_object_unit = object_unit_indexes[-1] if object_unit_indexes else -1
+        # none for the outcome record (A6): the run row is the record
+        for idx, unit in enumerate(computed.units):
             if unit.kind == "nontx":
                 _nontx_unit(run, unit, table_hooks)
             elif unit.kind == "security":
@@ -1631,7 +1671,36 @@ def deploy(
                     )
                 _security_unit(run, bundle, config, env)
             else:
-                _tx_unit(run, unit, table_hooks)
+                _tx_unit(run, unit, table_hooks, sweep_dependants=(idx == last_object_unit))
+        # Execution completeness invariant: never record success if a planned step did not run.
+        planned_modules = {
+            fold(step.object_key)
+            for unit in computed.units
+            for step in unit.steps
+            if step.kind == "deploy_module" and step.object_key is not None
+        }
+        planned_drops = {
+            fold(step.object_key)
+            for unit in computed.units
+            for step in unit.steps
+            if step.kind == "drop_module" and step.object_key is not None
+        }
+        planned_batches = {step.id for unit in computed.units for step in unit.steps if step.kind == "batch"}
+        deployed_set = {fold(k) for k in run.modules_deployed}
+        dropped_set = {fold(k) for k in run.modules_dropped}
+        applied_set = set(run.steps_applied)
+        missing_exec = (
+            sorted(planned_modules - deployed_set)
+            + sorted(planned_drops - dropped_set)
+            + sorted(planned_batches - applied_set)
+        )
+        if missing_exec:
+            raise unknown(
+                "TOOL_DEFECT_AFTER_DISPATCH",
+                f"deploy completeness check failed: {len(missing_exec)} planned item(s) were not executed "
+                f"(first: {missing_exec[0]}). Run azsqlcd plan and inspect database state",
+                objects=missing_exec,
+            )
         _close_run(run)
         run.message = (
             f"release r{seq} is recorded as run {run.run_id}: {len(run.steps_applied)} plan step(s) applied, "
@@ -1647,6 +1716,8 @@ def deploy_security(
     env: str,
     target_id: str,
     *,
+    expect_plan: Plan | None = None,
+    inline_plan: bool = False,
     session_factory: SessionFactory,
     token_provider: Credential,
     audit: Audit,
@@ -1657,7 +1728,13 @@ def deploy_security(
     """Apply declarative security files under schema/security/ with the security identity.
 
     Uses command 'resolve' in azsqlcd.run so STATE_VERSION=1 constraints are respected and
-    recorded_release_seq is never advanced ahead of schema/migration deploys.
+    recorded_release_seq is never advanced ahead of schema/migration deploys. Enforces:
+      - release monotonicity (refuses SECURITY_STALE_RELEASE when release_seq < recorded_release_seq);
+      - schema ordering (refuses SECURITY_SCHEMA_PENDING when release_seq > recorded_release_seq
+        and the release still has pending migrations, module changes or drops);
+      - approved security plan hash under the deploy lock on gated environments (SECURITY_PLAN_REQUIRED,
+        STALE_PLAN);
+      - fail-closed approval checks when require_approval = true (APPROVAL_REQUIRED, SELF_APPROVAL_REFUSED).
     """
     job = _Job(
         "resolve",
@@ -1682,6 +1759,21 @@ def deploy_security(
                 "deploy --security",
             )
         environment, _ = resolve_target(config, env, target_id)
+        if inline_plan and environment.gated:
+            raise refused(
+                "INLINE_PLAN_GATED",
+                f"[env.{env}] is gated: deploy --security needs the approved plan (--expect-plan-file). "
+                "--inline-plan is for environments without reviewers",
+                environment=env,
+            )
+        if environment.gated and expect_plan is None:
+            raise refused(
+                "SECURITY_PLAN_REQUIRED",
+                f"[env.{env}] is gated: deploy --security requires --expect-plan-file pointing to the "
+                "approved plan.json so the security plan hash is verified under the deploy lock",
+                environment=env,
+            )
+        _enforce_approval(environment, audit)
         spec = _load_security_spec(bundle, config, env)
         _open(run)
         _lock(run, environment.applock_wait_s)
@@ -1695,31 +1787,63 @@ def deploy_security(
                 project=recorded.meta.project,
                 environment=recorded.meta.environment,
             )
-        batches = security.plan_security_batches(spec, security.read_live_security(run.db))
-        if not batches:
-            run.message = (
-                f"security for r{bundle.manifest.release_seq} already matches declared files; "
-                "nothing was sent"
+        seq = bundle.manifest.release_seq
+        manifest_digest = release.digest(bundle.manifest)
+        if seq < recorded.recorded_release_seq:
+            raise refused(
+                "SECURITY_STALE_RELEASE",
+                f"this database already records release r{recorded.recorded_release_seq}; security from "
+                f"older release r{seq} cannot be applied",
+                release_seq=seq,
+                recorded_release_seq=recorded.recorded_release_seq,
             )
+        if seq > recorded.recorded_release_seq:
+            scoped = plan.scoped_state(recorded, config.scope)
+            aside = set_aside.read(run.db, config, scoped)
+            work, _, _, _, _ = plan.environment_work(bundle, config, env, scoped, aside, None)
+            if work.pending or work.module_changes or work.drops:
+                raise refused(
+                    "SECURITY_SCHEMA_PENDING",
+                    f"release r{seq} still has pending schema work on this database (recorded "
+                    f"r{recorded.recorded_release_seq}); run schema deploy before deploy --security",
+                    release_seq=seq,
+                    recorded_release_seq=recorded.recorded_release_seq,
+                )
+        batches = security.plan_security_batches(spec, security.read_live_security(run.db))
+        sec_plan_sha = security.security_plan_sha256(batches) if batches else None
+        if expect_plan is not None:
+            if (
+                expect_plan.manifest_digest != manifest_digest
+                or expect_plan.environment != env
+                or expect_plan.target_id != target_id
+                or expect_plan.security_plan_sha256 != sec_plan_sha
+            ):
+                raise refused(
+                    "STALE_PLAN",
+                    f"the security plan computed under the lock has hash {sec_plan_sha}; the approved "
+                    f"plan has {expect_plan.security_plan_sha256} (release r{expect_plan.release_seq}). "
+                    "The database or security files changed after the plan job. Nothing was executed; "
+                    "start again from the plan job",
+                    expected=expect_plan.security_plan_sha256,
+                    computed=sec_plan_sha,
+                )
+        if not batches or sec_plan_sha is None:
+            run.message = f"security for r{seq} already matches declared files; nothing was sent"
             _unlock(run)
             return
-        sec_plan_sha = hashlib.sha256(
-            "\n".join(f"{b.kind}:{b.target}:{b.sql}" for b in batches).encode("utf-8")
-        ).hexdigest()
         _insert_run(
             run,
             release_seq=recorded.recorded_release_seq,
             git_sha=recorded.recorded_git_sha or bundle.manifest.commit,
-            manifest_sha256=release.digest(bundle.manifest),
+            manifest_sha256=manifest_digest,
             plan_sha256=sec_plan_sha,
             previous_git_sha=recorded.recorded_git_sha,
-            note=f"security deploy r{bundle.manifest.release_seq}",
+            note=f"security deploy r{seq}",
         )
         applied = _security_unit(run, bundle, config, env)
         _close_run(run)
         run.message = (
-            f"security for r{bundle.manifest.release_seq} applied in run {run.run_id}: "
-            f"{len(applied)} batch(es) executed and verified"
+            f"security for r{seq} applied in run {run.run_id}: {len(applied)} batch(es) executed and verified"
         )
 
     return _command(run, body)

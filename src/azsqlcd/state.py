@@ -612,6 +612,24 @@ def read_failed_runs(session: Session) -> tuple[FailedRun, ...]:
     )
 
 
+def has_ok_release(
+    session: Session,
+    release_seq: int,
+    manifest_sha256: str,
+    tool_digest: str | None = None,
+) -> bool:
+    """True when azsqlcd.run holds an ok deploy or baseline run of this exact release, digest and tool."""
+    tool_filter = f" AND [tool_digest] = {_hex(tool_digest, 64)}" if tool_digest is not None else ""
+    batch = (
+        "/* azsqlcd:has_ok_release */ SELECT COUNT(*) "
+        f"FROM {_RUN} WHERE [status] = N'ok' AND [command] IN ({_in_list(RELEASE_COMMANDS)}) "
+        f"AND [release_seq] = {_int(release_seq)} AND [manifest_sha256] = {_hex(manifest_sha256, 64)}"
+        f"{tool_filter};"
+    )
+    found = rows(session, batch)
+    return bool(found and int(found[0][0]) > 0)
+
+
 # ------------------------------------------------------------------ write statements
 def insert_run(
     *,

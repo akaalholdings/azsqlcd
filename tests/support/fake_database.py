@@ -1445,6 +1445,25 @@ class FakeDatabase:
             and run["failed_step"] is not None
         ]
 
+    def _q_has_ok_release(self, toks: list[Tok]) -> Rows:
+        seq = int(next(tok.text for tok in toks if tok.kind == "number"))
+        by_col: dict[str, str] = {}
+        for i in range(len(toks) - 2):
+            if toks[i].kind in _IDENT and _op(toks[i + 1], "=") and toks[i + 2].kind in _LITERAL:
+                by_col[fold(toks[i].value)] = toks[i + 2].value
+        digest = by_col["manifest_sha256"]
+        tool_digest = by_col.get("tool_digest")
+        count = sum(
+            1
+            for run in self._state("run")
+            if run["status"] == "ok"
+            and run["command"] in state.RELEASE_COMMANDS
+            and run["release_seq"] == seq
+            and _equal(run["manifest_sha256"], digest)
+            and (tool_digest is None or _equal(run["tool_digest"], tool_digest))
+        )
+        return [(count,)]
+
     def _q_read_state_steps(self, toks: list[Tok]) -> Rows:
         columns = ("step_id", "run_id", "kind", "migration_id", "file_sha256", "status", "note")
         steps = sorted(self._state("step"), key=lambda step: step["step_id"])

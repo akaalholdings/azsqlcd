@@ -21,10 +21,11 @@ Stdlib plus public APIs of other ``azsqlcd`` modules only.
 
 from __future__ import annotations
 
+import hashlib
 import re
 import tomllib
 import uuid
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import batched
 from types import MappingProxyType
@@ -1993,6 +1994,12 @@ def _perm_label(rule: PermissionRule, canonical_target: str | None = None) -> st
     target = rule.target if canonical_target is None else canonical_target
     scope_part = "DATABASE" if rule.scope == "database" else f"{rule.scope.upper()}::{target}"
     return f"{_normalize_permission(rule.permission)} ON {scope_part} -> {names.quote(rule.principal)}"
+
+
+def security_plan_sha256(batches: Sequence[SecurityBatch]) -> str:
+    """Deterministic 64-hex SHA-256 digest of a planned list of security batches."""
+    payload = "\n".join(f"{b.kind}:{b.target}:{b.sql}" for b in batches)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 def plan_security_batches(desired: SecuritySpec, live: LiveSecurity) -> list[SecurityBatch]:

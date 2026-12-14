@@ -659,11 +659,11 @@ def _external_tables_sql(scope: _Scope) -> str | None:
     where += _within(scope, "et.[schema_id]")
     return (
         "/* azsqlcd:read_external_tables */ SELECT et.[object_id], s.[name], et.[name], eds.[name], "
-        "et.[schema_name], et.[object_name], et.[location], eff.[name], et.[reject_type], "
+        "et.[remote_schema_name], et.[remote_object_name], et.[location], eff.[name], et.[reject_type], "
         "et.[reject_value], et.[reject_sample_value] "
         "FROM sys.external_tables AS et "
         "JOIN sys.schemas AS s ON s.[schema_id] = et.[schema_id] "
-        "JOIN sys.external_data_sources AS eds ON eds.[data_space_id] = et.[data_source_id] "
+        "JOIN sys.external_data_sources AS eds ON eds.[data_source_id] = et.[data_source_id] "
         "LEFT JOIN sys.external_file_formats AS eff ON eff.[file_format_id] = et.[file_format_id] "
         f"WHERE {where} ORDER BY s.[name], et.[name];"
     )

@@ -252,6 +252,10 @@ class Environment:
     vars: tuple[tuple[str, str], ...] = ()
     # optional per-environment identity name in [identities] for security deploys
     security_identity: str | None = None
+    # true: deploy refuses to run unless --approved-by names at least one approver (APPROVAL_REQUIRED)
+    require_approval: bool = False
+    # true: deploy also refuses when the only approver is the triggering actor (SELF_APPROVAL_REFUSED)
+    prevent_self_review: bool = False
 
     @property
     def vars_map(self) -> dict[str, str]:
@@ -443,7 +447,20 @@ def _environment(
         "job_timeout_minutes",
         "targets",
     )
-    table = _table(raw, path, required, ("gated", "auth", "not_managed", "vars", "security_identity"))
+    table = _table(
+        raw,
+        path,
+        required,
+        (
+            "gated",
+            "auth",
+            "not_managed",
+            "vars",
+            "security_identity",
+            "require_approval",
+            "prevent_self_review",
+        ),
+    )
     for key in ("plan_identity", "deploy_identity"):
         if _str(table, key, path) not in identities:
             raise _fail(f"{path}.{key}", "names an identity that is not in [identities]")
@@ -480,6 +497,18 @@ def _environment(
             )
         seen_ids.add(target.id)
         targets.append(target)
+    gated = _bool(table, "gated", path) if "gated" in table else name in _GATED_BY_DEFAULT
+    require_approval = _bool(table, "require_approval", path) if "require_approval" in table else False
+    prevent_self_review = (
+        _bool(table, "prevent_self_review", path) if "prevent_self_review" in table else False
+    )
+    if require_approval and not gated:
+        raise _fail(f"{path}.require_approval", "require_approval = true requires gated = true")
+    if prevent_self_review and not require_approval:
+        raise _fail(
+            f"{path}.prevent_self_review",
+            "prevent_self_review = true requires require_approval = true",
+        )
     return Environment(
         name=name,
         plan_identity=table["plan_identity"],
@@ -489,12 +518,14 @@ def _environment(
         lock_timeout_ms=_int(table, "lock_timeout_ms", path, 0, _INT32_MAX),
         applock_wait_s=_int(table, "applock_wait_s", path, 0, _INT32_MAX // 1000),
         job_timeout_minutes=_int(table, "job_timeout_minutes", path, 1),
-        gated=_bool(table, "gated", path) if "gated" in table else name in _GATED_BY_DEFAULT,
+        gated=gated,
         targets=tuple(targets),
         auth=auth,
         not_managed=_patterns(table, "not_managed", path),
         vars=_env_vars(table.get("vars"), f"{path}.vars"),
         security_identity=security_identity,
+        require_approval=require_approval,
+        prevent_self_review=prevent_self_review,
     )
 
 
@@ -815,6 +846,12 @@ def targets_matrix(config: Config, env: str) -> list[dict[str, str | bool]]:
             "security_mode": config.security.mode,
             **({"security_client_id": sec_cid} if sec_cid is not None else {}),
         }
+    approval_extra: dict[str, str | bool] = {}
+    if environment.require_approval:
+        approval_extra = {
+            "require_approval": True,
+            "prevent_self_review": environment.prevent_self_review,
+        }
     return [
         {
             "id": target.id,
@@ -825,6 +862,7 @@ def targets_matrix(config: Config, env: str) -> list[dict[str, str | bool]]:
             "tenant_id": config.project.tenant_id,
             "gated": environment.gated,
             "auth": environment.auth,
+            **approval_extra,
             **sec_extra,
         }
         for target in environment.targets

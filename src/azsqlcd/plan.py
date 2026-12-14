@@ -336,6 +336,12 @@ class Plan:
     # or in the plan job of the approved plan). skipped: it did not. None: the plan has no unit;
     # in a plan file also: the file is of a tool that did not write the key, and proves no check
     syntax_check: str | None = None
+    # ALREADY_PAST only: True when azsqlcd.run proves this exact (release_seq, manifest_digest)
+    # previously finished status='ok' on this database; False when the release was skipped here.
+    exact_release_applied: bool | None = None
+    # Separate-identity security mode: 64-hex hash of the pending declarative security batches,
+    # verified under the deploy lock by `deploy --security --expect-plan-file`.
+    security_plan_sha256: str | None = None
 
     @property
     def pending(self) -> bool:
@@ -355,6 +361,8 @@ class Plan:
             if type(plan_format) is not int or plan_format != PLAN_FORMAT:
                 raise ValueError(f"not a plan of format {PLAN_FORMAT}")
             doc.setdefault("syntax_check", None)  # a file of a tool that did not write the key
+            doc.setdefault("exact_release_applied", None)
+            doc.setdefault("security_plan_sha256", None)
             plan: Plan = _build(cls, doc)
             if plan.syntax_check not in (None, SYNTAX_RAN, SYNTAX_SKIPPED):
                 raise ValueError(f"Plan.syntax_check must be {SYNTAX_RAN}, {SYNTAX_SKIPPED} or null")
@@ -427,6 +435,10 @@ def _hash(plan: Plan) -> str:
         "dependant_findings": {key: sorted(found) for key, found in plan.dependant_findings.items()},
         "pre_broken": sorted(plan.pre_broken),
     }
+    if plan.exact_release_applied is not None:
+        identity["exact_release_applied"] = plan.exact_release_applied
+    if plan.security_plan_sha256 is not None:
+        identity["security_plan_sha256"] = plan.security_plan_sha256
     canonical = json.dumps(identity, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     return hashlib.sha256(canonical.encode("ascii")).hexdigest()
 
@@ -2008,6 +2020,34 @@ def environment_work(
     return work, aside, hold, skips, skipped
 
 
+def verify_plan_completeness(work: Work, units: Sequence[Unit]) -> None:
+    """Assert every pending migration, module change and drop in `work` appears in `units`."""
+    scheduled_migrations = {step.migration for u in units for step in u.steps if step.kind == "batch"}
+    scheduled_modules = {
+        fold(step.object_key)
+        for u in units
+        for step in u.steps
+        if step.kind == "deploy_module" and step.object_key is not None
+    }
+    scheduled_drops = {
+        fold(step.object_key)
+        for u in units
+        for step in u.steps
+        if step.kind == "drop_module" and step.object_key is not None
+    }
+    missing_migrations = [m.file for m in work.pending if m.file not in scheduled_migrations]
+    missing_modules = [c.key for c in work.module_changes if fold(c.key) not in scheduled_modules]
+    missing_drops = [k for k in work.drops if fold(k) not in scheduled_drops]
+    if missing_migrations or missing_modules or missing_drops:
+        missing = missing_migrations + missing_modules + missing_drops
+        raise refused(
+            "TOOL_DEFECT",
+            f"plan completeness check failed: {len(missing)} planned item(s) missing from execution units "
+            f"(first: {missing[0]}). Nothing was sent",
+            objects=missing,
+        )
+
+
 def compute_plan(
     bundle: Bundle,
     config: Config,
@@ -2122,12 +2162,25 @@ def compute_plan(
             if committed > plan.recorded_release_seq
             else ""
         )
+        proven = state.has_ok_release(
+            cached, plan.release_seq, plan.manifest_digest, tool_digest=plan.tool_digest
+        )
+        proven_text = (
+            f" This exact release (r{plan.release_seq}, digest {plan.manifest_digest}, "
+            f"tool {plan.tool_digest[:12]}) was previously recorded ok on this database."
+            if proven
+            else (
+                f" EXACT_RELEASE_NOT_PROVEN: release r{plan.release_seq} (digest {plan.manifest_digest}, "
+                f"tool {plan.tool_digest[:12]}) has no ok deploy or baseline run on this database; "
+                "promotion must not treat this target as having validated it."
+            )
+        )
         notes.append(
             f"ALREADY_PAST: the database is past release r{plan.release_seq}: it records release "
             f"r{plan.recorded_release_seq}{not_ok} and holds every migration of this release. Nothing is "
-            "sent; older module text is never deployed again"
+            f"sent; older module text is never deployed again.{proven_text}"
         )
-        return sealed()
+        return sealed(exact_release_applied=proven)
     _refuse_policy_batches(work, config)
     notes += work.warnings
 
@@ -2398,7 +2451,15 @@ def compute_plan(
                 objects=collisions,
             )
         refresh = [] if units[0].kind == "nontx" else table_hooks.refresh_set(cached, work)
-        units = (_with_table_steps(units[0], refresh, table_keys),)
+        # Preserve every unit when work spans multiple chunks (for example first_converge > module_chunk).
+        # Table read-back belongs on the migration unit (units[0]); dependant refreshes run on the last
+        # object-changing unit (units[-1]) after all module chunks have deployed.
+        if len(units) == 1:
+            units = (_with_table_steps(units[0], refresh, table_keys),)
+        else:
+            first = _with_table_steps(units[0], (), table_keys) if table_keys else units[0]
+            last = _with_table_steps(units[-1], refresh, ()) if refresh else units[-1]
+            units = (first, *units[1:-1], last)
 
     if leaving or skips:
         # a unit of its own, after the others: state writes only, no statement on an object
@@ -2469,6 +2530,7 @@ def compute_plan(
             notes.append(
                 f"DROPPED_MODULE_GRANTS: {mod_key} holds live grants that DROP will remove: {detail}"
             )
+    sec_plan_sha: str | None = None
     if config.security.enabled:
         sec_spec, sec_findings = security.read_security_files(bundle.files, env_vars=env_vars, env_name=env)
         sec_errors = [f for f in sec_findings if f.severity == security.ERROR]
@@ -2494,8 +2556,10 @@ def compute_plan(
                 )
                 units = (*units, Unit("security", sec_steps))
             else:
+                sec_plan_sha = security.security_plan_sha256(sec_batches)
                 notes.append(
-                    f"SECURITY_PENDING: {len(sec_batches)} security action(s) pending; "
+                    f"SECURITY_PENDING: {len(sec_batches)} security action(s) pending "
+                    f"(security_plan_sha256={sec_plan_sha}); "
                     "run azsqlcd deploy --security with the security identity"
                 )
     for unit in units:
@@ -2516,6 +2580,8 @@ def compute_plan(
         else:
             why = "is not proven: the approved plan does not record that the plan job ran it" + _NOT_IN_DEPLOY
         notes.append(f"the syntax check (SET PARSEONLY ON) {why}")
+
+    verify_plan_completeness(work, units)
 
     # step 10: facts for the approver
     tables = sorted(key for key in table_keys if key.startswith("TABLE:"))
@@ -2538,6 +2604,7 @@ def compute_plan(
         ),
         service_objective=catalog.service_objective(cached),
         syntax_check=syntax_check,
+        security_plan_sha256=sec_plan_sha,
     )
 
 
