@@ -347,10 +347,10 @@ def test_every_table_class_file_of_the_example_is_the_canonical_text():
 
 def test_the_example_keeps_the_files_of_the_template_unchanged():
     """The workflows, the code owners and the line-end rules have one source: templates/db-repo."""
-    copied = [".gitattributes", "schema/_tombstones.toml"]
+    copied = [".gitattributes", ".gitignore", "schema/_tombstones.toml"]
     copied += [path.relative_to(TEMPLATE).as_posix() for path in sorted(TEMPLATE.glob(".github/**/*"))]
     files = [path for path in copied if (TEMPLATE / path).is_file()]
-    assert len(files) == 6  # .gitattributes, tombstones, CODEOWNERS and three workflows
+    assert len(files) == 7  # .gitattributes, .gitignore, tombstones, CODEOWNERS and three workflows
     for path in files:
         assert (EXAMPLE / path).read_bytes() == (TEMPLATE / path).read_bytes(), path
     everything = {p.relative_to(TEMPLATE).as_posix() for p in TEMPLATE.rglob("*") if p.is_file()}
