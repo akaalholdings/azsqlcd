@@ -40,13 +40,17 @@ jobs:
       release: ${{ inputs.release }}
 
   # Stage permissions are an upper limit. Inside stage.yml each job takes only what it needs:
-  # contents write = attach plan.json and report.json to the release; id-token = plan and deploy
-  # jobs, each bound to an environment; actions read = approvers of the run; issues = incident issue.
-  # `gated` must equal `gated` of the environment in azsqlcd.toml.
+  # contents write = store plan.json and report.json evidence (artifact by default, or branch / release
+  # via `evidence-mode`); id-token = plan and deploy jobs, each bound to an environment; actions read =
+  # approvers of the run; issues = incident issue.
+  # `gated`, `require-approval` and `prevent-self-review` must equal the environment in azsqlcd.toml.
   # Managed identity (`auth` in azsqlcd.toml): remove the `# ` of `runs-on-deploy`. The deploy job
   # then runs on its own runner group, and only those runners hold the deploy identity.
   # Optional declarative security ([security] enabled = true, mode = "separate_identity"):
   # uncomment `security: true` (and `runs-on-security` when splitting managed-identity runners).
+  # Post-stage validation: insert an automated smoke, integration or performance validation job
+  # between stages (for example `validate_test` with `needs: [release, test]` and point `preprod`
+  # to `needs: [release, validate_test]`) using ordinary application credentials.
   dev:
     needs: release
     uses: akaalholdings/azsqlcd/.github/workflows/stage.yml@v1.0.0
@@ -117,8 +121,10 @@ jobs:
       release: ${{ needs.release.outputs.release }}
       digest: ${{ needs.release.outputs.digest }}
       gated: true
+      require-approval: true
       runs-on: '{"group":"azsql-nonprod"}'
       # runs-on-deploy: '{"group":"azsql-nonprod-deploy"}'
+      # evidence-mode: artifact # artifact (default, immutable-release safe) | branch | release
       # security: true
       # runs-on-security: '{"group":"azsql-nonprod-security"}'
       check-only: ${{ inputs.from_stage == 'prod' }}
@@ -136,10 +142,22 @@ jobs:
       release: ${{ needs.release.outputs.release }}
       digest: ${{ needs.release.outputs.digest }}
       gated: true
+      require-approval: true
+      prevent-self-review: true
       runs-on: '{"group":"azsql-prod"}'
       # runs-on-deploy: '{"group":"azsql-prod-deploy"}'
+      # evidence-mode: artifact # artifact (default, immutable-release safe) | branch | release
       # security: true
       # runs-on-security: '{"group":"azsql-prod-security"}'
+
+  # Optional post-stage validation hook (uncomment and wire into the next stage's `needs:`):
+  # validate_test:
+  #   needs: [release, test]
+  #   runs-on: '{"group":"azsql-nonprod"}'
+  #   permissions:
+  #     contents: read
+  #   steps:
+  #     - run: echo "Run read-back, application smoke, or regression checks against test here"
 
   drift:
     if: ${{ github.event_name == 'schedule' }}

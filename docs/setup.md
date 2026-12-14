@@ -54,6 +54,10 @@ role; all rights are database rights (section 6).
 | `<project>-prod-deploy` | prod | deploy |
 
 1. Print the commands: `uv run python scripts/setup_repo.py --repo <owner>/<name> --print-azure`
+   When reusable workflows are pinned to a 40-hex commit SHA (`scripts/port_to_org.py --pin-sha`),
+   pass `--tool-sha <40-hex-sha>` so section 3 emits `@<sha>` in `job_workflow_ref` instead of
+   `@refs/tags/v<version>`. GitHub sends `@<sha>` for SHA-pinned reusable workflows, and Entra
+   compares the subject literally.
    The subject of a federated credential must be equal to the subject that GitHub sends. GitHub
    can send the immutable form `repo:OWNER@OWNER_ID/REPO@REPO_ID:environment:ENV` (seen on GitHub
    Actions on 2026-10-07), and not `repo:OWNER/REPO:environment:ENV`. Read what GitHub sends for
@@ -274,11 +278,28 @@ account, three things differ:
      names under `[identities]`: `monkey_deploy` is refused. The file holds no secrets.
    - An environment name is one of dev, sandbox, test, preprod, prod, disposable.
    - A target id is unique in the file and holds only letters, digits, `_` and `-`.
-   - Leave `table_model = false` until the onboarding pull request (section 7).
+   - Leave `table_model = false` until the onboarding pull request (section 7). Complete baseline
+     onboarding and switch to `table_model = true` (with `drift = "block"` on controlled
+     environments) before adopting `azsqlcd` for production databases.
+   - `require_approval = true` (recommended on `preprod` and `prod`) makes both `stage.yml`
+     (before Azure sign-in) and `azsqlcd deploy` fail closed (`APPROVAL_REQUIRED`) if no GitHub
+     environment approval exists for the run. `prevent_self_review = true` (recommended on `prod`)
+     also requires at least one approver distinct from `github.triggering_actor`
+     (`SELF_APPROVAL_REFUSED`). Both require `gated = true` and must match `require-approval` and
+     `prevent-self-review` in `.github/workflows/db.yml`.
 4. Edit `.github/CODEOWNERS`: the DBA team. The team needs write access to the repository.
-5. `gated` in `azsqlcd.toml` and `gated` of the stage in `.github/workflows/db.yml` must be equal.
-   The stage stops if they differ. `gated = true` means: plan job, approval, deploy of that plan.
-   The tool also refuses `deploy --inline-plan` for a gated environment (`INLINE_PLAN_GATED`).
+5. `gated`, `require_approval` and `prevent_self_review` in `azsqlcd.toml` and on the stage in
+   `.github/workflows/db.yml` must be equal. The stage stops if they differ. `gated = true` means:
+   plan job, approval, deploy of that plan. The tool also refuses `deploy --inline-plan` for a
+   gated environment (`INLINE_PLAN_GATED`).
+   - Evidence storage (`evidence-mode` in `stage.yml`): defaults to `artifact` (uploads
+     `plan.json`, `report.json` and `evidence-manifest-*.json` as workflow artefacts, compatible
+     with GitHub Immutable Releases). Set `evidence-mode: branch` for long-term append-only storage
+     on orphan branch `azsqlcd-evidence`, or `evidence-mode: release` for legacy GitHub Release
+     asset attachment (incompatible with Immutable Releases).
+   - Post-stage application validation: insert automated smoke, integration or performance check
+     jobs between stages in `db.yml` (see the commented `validate_test` hook in the template)
+     using ordinary application credentials before promoting to the next stage.
 6. Keep the verify job of `db.yml` as the template has it: it calls the reusable `verify.yml`,
    whose checkout has `fetch-depth: 0`. `verify` reads the files of the base commit and the
    first-parent history of `main`; with a shallow checkout it cannot read them and the check
@@ -297,7 +318,14 @@ account, three things differ:
    It creates or corrects:
    - ten environments: dev, sandbox, test, preprod, prod and a `-plan` twin of each;
    - deployment branch `main` only, on all ten;
-   - reviewers: the DBA team on preprod and prod; prevent self-review on prod;
+   - reviewers: exact match of the DBA team on `preprod` and `prod`; prevent self-review on `prod`.
+     GitHub environment required reviewers use ANY-1 (OR) semantics: an extra user or team on a
+     reviewed environment lets that reviewer approve without DBA sign-off, so `--check` fails on
+     extra reviewers on `preprod`/`prod` and apply removes them.
+     Note on GitHub licensing: GitHub Free, Pro and Team restrict environment required reviewers to
+     public repositories. Private database repositories require GitHub Enterprise Cloud or Server
+     for environment required reviewers; without it, `require_approval = true` fails closed until
+     an independently enforced approval mechanism is configured.
    - branch ruleset `azsqlcd-main` on `main`: pull request, one approval, code-owner review, stale
      approvals dismissed, approval of the most recent push, squash merge only, required check
      `verify / verify`, no deletion, no force push, no bypass actors;

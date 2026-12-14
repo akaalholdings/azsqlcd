@@ -2158,17 +2158,37 @@ the offline unit and `FakeDatabase` closed-loop test suite:
   `-- azsqlcd:ddl` controlled non-data escape hatch, `azsqlcd fmt`, `azsqlcd adopt`,
   `azsqlcd plan --connect-only`, and opt-in `[security]` management plus `DROPPED_MODULE_GRANTS`.
 - **Governance and porting**: `scripts/setup_repo.py` (`--tool-repo`, `--check-runners`,
-  `--managed-identity`, `--detect-subject`, `--with-security`, `--bump`), `scripts/port_to_org.py`
-  (`--runs-on-light`, `--runs-on-nonprod`, `--runs-on-prod`, `--pin-sha`, `--stages`), and
-  `.gitignore` (`.azsqlcd/`) in `templates/db-repo/` and `examples/demo-db/`.
+  `--managed-identity`, `--detect-subject`, `--with-security`, `--bump`, `--tool-sha`),
+  `scripts/port_to_org.py` (`--runs-on-light`, `--runs-on-nonprod`, `--runs-on-prod`, `--pin-sha`,
+  `--stages`), and `.gitignore` (`.azsqlcd/`) in `templates/db-repo/` and `examples/demo-db/`.
+- **End-to-end review hardening (2026-12-14)**:
+  - Fixed P0-1 silent omission of module chunks beyond `module_chunk` when `table_model = true`,
+    plus plan and execution completeness invariants (`TOOL_DEFECT` / `TOOL_DEFECT_AFTER_DISPATCH`).
+  - Fixed P0-2 `ALREADY_PAST` promotion proof: `plan.compute_plan` checks `state.has_ok_release`
+    for the exact `(release_seq, manifest_sha256, tool_digest)` and `stage.yml` (`gate` and ungated
+    `verify_promotion`) blocks promotion when unproven.
+  - Fixed P0-3 fail-closed approval enforcement (`require_approval`, `prevent_self_review` in
+    `azsqlcd.toml`, `runner.py`, and `stage.yml` `audit` before `azure/login`) and exact reviewer
+    matching on `preprod`/`prod` in `scripts/setup_repo.py`.
+  - Fixed P1-2 external-table catalog column names (`et.[remote_schema_name]`,
+    `et.[remote_object_name]`, `eds.[data_source_id]`), P1-3 separate security deploy release
+    binding and approved `security_plan_sha256` verification, P1-4 `--tool-sha` OIDC subject
+    alignment, and P1-5/P1-6 immutable-release-safe `evidence-mode` (`artifact` default, `branch`,
+    `release`) with multi-target retry completeness across attempts.
 
 ### Still not proven live (as of 2026-12-14)
 
-- None of the 1.0.0 additions above have run against a live Azure SQL Database yet (they are proven
-  by offline unit tests and `FakeDatabase`). Run `scripts/live_cli_e2e.py` against a disposable
-  Azure SQL Database to prove them live (`docs/live-testing.md`, section 14).
-- Post-login GitHub Actions steps (gate, environment approvals, rejected-approval suppression,
-  `<env>-security` job, runner groups, OIDC subject matching against Entra, managed-identity runner
-  split) have not yet run on live GitHub Actions runners (G1 to G7, W1 to W15, B1 to B6).
+- None of the 1.0.0 additions or review hardening fixes above have run against a live Azure SQL
+  Database yet (they are proven by offline unit tests and `FakeDatabase`, including the corrected
+  `sys.external_tables` / `sys.external_data_sources` query). Run `scripts/live_cli_e2e.py` against
+  a disposable Azure SQL Database to prove them live (`docs/live-testing.md`, section 14).
+- Post-login GitHub Actions steps (gate, environment approvals, fail-closed `require-approval` and
+  `prevent-self-review` enforcement, rejected-approval suppression, `<env>-security` job,
+  `evidence-mode` `artifact`/`branch` storage, runner groups, OIDC subject matching against Entra
+  for tags and SHAs, managed-identity runner split) have not yet run on live GitHub Actions runners
+  (G1 to G7, W1 to W15, B1 to B6).
+- Private-repository environment required reviewers depend on GitHub Enterprise; consumer
+  repositories, runner isolation, and production point-in-time restore cutover rehearsals remain
+  operator responsibilities prior to production cutover.
 - Live database execution on Windows and Python 3.14 remains unproven (only the offline unit tests
   run on `windows-latest` and Python 3.14 in `ci.yml`).

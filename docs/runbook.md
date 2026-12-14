@@ -259,9 +259,14 @@ plan job (PROMOTE), or, when the row says so, RERUN.
 
 | Reason code | Meaning | State of the database | What to do |
 |---|---|---|---|
-| `STALE_PLAN` | The deploy job computed the plan again under the lock and it differs from the approved plan: state, release, target or tool changed after the plan job | Untouched | See "Stale plan" below. `gh workflow run db.yml --ref main -f release=r<n> -f from_stage=<stage>` |
+| `STALE_PLAN` | The deploy job computed the plan again under the lock and it differs from the approved plan: state, release, target or tool changed after the plan job (for `deploy --security`, the security plan digest or target binding changed) | Untouched | See "Stale plan" below. `gh workflow run db.yml --ref main -f release=r<n> -f from_stage=<stage>` |
 | `PLAN_INVALID` | The plan file cannot be read, is not a plan of this format, or was changed (its hash is not the hash of its content) | Untouched | PROMOTE, for a new plan job. If it repeats, the plan artefact was changed between the jobs: treat as a security event |
-| `INLINE_PLAN_GATED` | `deploy --inline-plan` for an environment that `azsqlcd.toml` marks `gated = true`. A gated deploy needs the approved plan | Untouched | By pull request: make `gated` of the stage in `.github/workflows/db.yml` equal to `azsqlcd.toml` |
+| `INLINE_PLAN_GATED` | `deploy --inline-plan` (including `deploy --security --inline-plan`) for an environment that `azsqlcd.toml` marks `gated = true`. A gated deploy needs the approved plan | Untouched | By pull request: make `gated` of the stage in `.github/workflows/db.yml` equal to `azsqlcd.toml` |
+| `APPROVAL_REQUIRED` | `azsqlcd.toml` sets `require_approval = true` on this environment, but `--approved-by` was empty (no GitHub environment reviewer approved the run) | Untouched | Configure required reviewers on the GitHub environment (`preprod`, `prod`, or `<env>-security`) and re-run through the approval gate. Private repositories need GitHub Enterprise for environment required reviewers |
+| `SELF_APPROVAL_REFUSED` | `azsqlcd.toml` sets `prevent_self_review = true` on this environment, and the triggering actor was the sole approver in `--approved-by` (or `--triggering-actor` was missing) | Untouched | Turn on "Prevent self-review" on the GitHub environment and have an independent DBA approve a new run |
+| `SECURITY_PLAN_REQUIRED` | `deploy --security` on a `gated = true` environment was called without `--expect-plan-file` | Untouched | Pass `--expect-plan-file` pointing to the approved `plan.json` from the `plan` job (automatic in `stage.yml`) |
+| `SECURITY_STALE_RELEASE` | `deploy --security` was invoked for a release older than the recorded release of the database (`release_seq < recorded_release_seq`) | Untouched | Do not apply permissions from an older release. Promote the current release instead |
+| `SECURITY_SCHEMA_PENDING` | `deploy --security` was invoked for a release ahead of the recorded schema release (`release_seq > recorded_release_seq`) while schema migrations, modules or drops are still pending | Untouched | Run the schema deploy for this release first, then run the security deploy |
 
 ### Resolve
 

@@ -103,10 +103,44 @@ number and date. Version numbers follow semantic versioning.
 - `WP2-2`: attempt-scoped report and triage log artefacts plus `attempt=` checks in `record` and
   `incident` so `gh run rerun --failed` never mislabels earlier attempts while keeping `plan`
   artefacts available to retried `deploy` jobs.
-- `WP2-3`: `setup_repo.py` apply mode merges rulesets and reviewers without weakening stricter
-  existing repository settings.
+- `WP2-3`: `setup_repo.py` apply mode merges rulesets without weakening stricter existing settings
+  while requiring exact reviewer matching on reviewed environments (`preprod`, `prod`) because
+  GitHub environment required reviewers use ANY-1 (OR) semantics.
 - `WP2-4`: `action.yml` distinguishes signal kills (`exit >= 128`, e.g. OOM or timeout) from
   startup/usage failures instead of reporting "tool did not start" for killed processes.
+- End-to-end review hardening:
+  - **P0-1 (silent module drop)**: fixed `plan.compute_plan` with `table_model = true` so
+    multi-chunk `first_converge` deployments above `module_chunk` (100) preserve every transaction
+    unit instead of discarding chunks after the first; added plan completeness (`TOOL_DEFECT`) and
+    execution completeness (`TOOL_DEFECT_AFTER_DISPATCH`) invariants in `plan.py` and `runner.py`,
+    sweeping dependants across all deployed chunks on the final object-changing unit.
+  - **P0-2 (`ALREADY_PAST` promotion proof)**: `plan.compute_plan` now verifies via
+    `state.has_ok_release` whether the exact `(release_seq, manifest_sha256, tool_digest)` ended
+    `ok` on the target (`exact_release_applied` in `plan.json` and `action.yml` outputs;
+    `EXACT_RELEASE_NOT_PROVEN` note when absent). `stage.yml` `gate` and ungated `deploy`
+    `verify_promotion` fail closed when an upstream target is `ALREADY_PAST` without that proof.
+  - **P0-3 (fail-closed approvals and exact DBA reviewers)**: added `require_approval` and
+    `prevent_self_review` environment config keys, `stage.yml` inputs and fail-closed `audit`
+    checks before `azure/login`, runner-side enforcement (`APPROVAL_REQUIRED`,
+    `SELF_APPROVAL_REFUSED`), and exact reviewer matching on `preprod`/`prod` in
+    `scripts/setup_repo.py`.
+  - **P1-2 (external-table catalog columns)**: corrected `catalog_tables._external_tables_sql` to
+    select `et.[remote_schema_name]`, `et.[remote_object_name]`, and join on `eds.[data_source_id]`.
+  - **P1-3 (separate security deploy binding)**: `deploy --security` now rejects stale releases
+    (`SECURITY_STALE_RELEASE`), rejects releases ahead of pending schema changes
+    (`SECURITY_SCHEMA_PENDING`), and requires/verifies approved `security_plan_sha256` under the
+    deploy lock on gated environments (`SECURITY_PLAN_REQUIRED`, `INLINE_PLAN_GATED`, `STALE_PLAN`).
+  - **P1-4 (SHA-pinned OIDC alignment)**: added `--tool-sha <40-hex-sha>` to `scripts/setup_repo.py`
+    (`--print-azure`, `--check-runners`, `--managed-identity`) and SHA support to `--bump`, aligned
+    with `scripts/port_to_org.py --pin-sha`.
+  - **P1-5 and P1-6 (immutable-release-safe evidence and multi-target retry completeness)**:
+    `stage.yml` `record` now collects every target's latest-attempt `plan.json` and `report.json`
+    under its own attempt number across retries, and supports `evidence-mode` = `'artifact'`
+    (default, compatible with GitHub Immutable Releases), `'branch'` (append-only orphan branch
+    `azsqlcd-evidence`), or `'release'` (legacy GitHub Release attachment without duplicates).
+  - Documented post-stage application validation hooks in `templates/db-repo/.github/workflows/db.yml`
+    (and `examples/demo-db/`), GitHub private-repository environment-reviewer licensing, and
+    `table_model = true` production onboarding requirements.
 
 ## 0.3.0 - 2026-10-28
 

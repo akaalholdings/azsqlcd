@@ -27,9 +27,28 @@ on:
         type: string
         required: true
       gated:
-        description: Must equal `gated` of this environment in azsqlcd.toml. true = the environment has reviewers.
+        description: Must equal `gated` of this environment in azsqlcd.toml. true = plan then deploy that plan.
         type: boolean
         required: true
+      require-approval:
+        description: >-
+          Must equal `require_approval` of this environment in azsqlcd.toml. true = fail closed in the
+          audit step before Azure sign-in unless at least one GitHub environment approval exists.
+        type: boolean
+        default: false
+      prevent-self-review:
+        description: >-
+          Must equal `prevent_self_review` of this environment in azsqlcd.toml. true = require at least
+          one approver distinct from github.triggering_actor.
+        type: boolean
+        default: false
+      evidence-mode:
+        description: >-
+          Where the record job stores plan.json and report.json evidence: 'artifact' (default, compatible
+          with GitHub Immutable Releases), 'branch' (append-only orphan branch azsqlcd-evidence), or
+          'release' (attach to the GitHub Release; incompatible with immutable releases).
+        type: string
+        default: 'artifact'
       runs-on:
         description: >-
           JSON. Runner of the database jobs, for example {"group":"azsql-nonprod"}. Ephemeral runners only.
@@ -61,6 +80,13 @@ on:
           enabled = true and mode = "separate_identity" in azsqlcd.toml).
         type: boolean
         default: false
+    outputs:
+      pending:
+        description: "'true' when a gated or check-only stage had pending schema work"
+        value: ${{ jobs.gate.outputs.pending }}
+      security_pending:
+        description: "'true' when a gated or check-only stage had pending security work"
+        value: ${{ jobs.gate.outputs.security_pending }}
 
 permissions: {}
 
@@ -99,12 +125,15 @@ jobs:
             --ci
             github
       - id: agree
-        name: The gated and security inputs must agree with azsqlcd.toml
+        name: The gated, approval, security and evidence inputs must agree with azsqlcd.toml
         shell: bash
         env:
           MATRIX: ${{ steps.targets.outputs.matrix }}
           GATED: ${{ inputs.gated }}
+          REQUIRE_APPROVAL: ${{ inputs.require-approval }}
+          PREVENT_SELF_REVIEW: ${{ inputs.prevent-self-review }}
           SECURITY: ${{ inputs.security }}
+          EVIDENCE_MODE: ${{ inputs.evidence-mode }}
         run: |
           set -euo pipefail
           differs=$(jq -r --argjson gated "$GATED" '[.[] | select(.gated != $gated) | .id] | join(" ")' <<< "$MATRIX" | tr -d '\r')
@@ -112,6 +141,20 @@ jobs:
             echo "::error::input gated=$GATED differs from azsqlcd.toml for: $differs"
             exit 1
           fi
+          differs_req=$(jq -r --argjson req "${REQUIRE_APPROVAL:-false}" '[.[] | select((.require_approval // false) != $req) | .id] | join(" ")' <<< "$MATRIX" | tr -d '\r')
+          if [ -n "$differs_req" ]; then
+            echo "::error::input require-approval=${REQUIRE_APPROVAL:-false} differs from azsqlcd.toml for: $differs_req"
+            exit 1
+          fi
+          differs_self=$(jq -r --argjson self "${PREVENT_SELF_REVIEW:-false}" '[.[] | select((.prevent_self_review // false) != $self) | .id] | join(" ")' <<< "$MATRIX" | tr -d '\r')
+          if [ -n "$differs_self" ]; then
+            echo "::error::input prevent-self-review=${PREVENT_SELF_REVIEW:-false} differs from azsqlcd.toml for: $differs_self"
+            exit 1
+          fi
+          case "${EVIDENCE_MODE:-artifact}" in
+            artifact|branch|release) ;;
+            *) echo "::error::input evidence-mode must be one of: artifact, branch, release"; exit 1 ;;
+          esac
           if [ "${SECURITY:-false}" = "true" ]; then
             bad_sec=$(jq -r '[.[] | select(.security_enabled != true or .security_mode != "separate_identity" or ((.security_client_id // "") == "")) | .id] | join(" ")' <<< "$MATRIX" | tr -d '\r')
             if [ -n "$bad_sec" ]; then
@@ -188,19 +231,24 @@ jobs:
           EXIT_CODE: ${{ steps.plan.outputs.exit_code }}
           REASON_CODE: ${{ steps.plan.outputs.reason_code }}
           PENDING: ${{ steps.plan.outputs.pending }}
+          PLAN_OUTCOME: ${{ steps.plan.outputs.plan_outcome }}
+          EXACT_RELEASE_APPLIED: ${{ steps.plan.outputs.exact_release_applied }}
         run: |
           set -euo pipefail
-          id='^[A-Za-z0-9_-]+$'; number='^[0-9]+$'; code='^[A-Z0-9_]+$'; word='^[a-z]+$'; flag='^(true|false)$'
+          id='^[A-Za-z0-9_-]+$'; number='^[0-9]+$'; code='^[A-Z0-9_]+$'; word='^[a-z_]+$'; flag='^(true|false)$'
           if ! [[ "$TARGET" =~ $id ]]; then echo "::error::the target id holds a character that is not allowed"; exit 1; fi
           [[ "$OUTCOME" =~ $word ]] || OUTCOME=none
           [[ "$EXIT_CODE" =~ $number ]] || EXIT_CODE=none
           [[ "$REASON_CODE" =~ $code ]] || REASON_CODE=none
           [[ "$PENDING" =~ $flag ]] || PENDING=none
+          [[ "${PLAN_OUTCOME:-}" =~ $word ]] || PLAN_OUTCOME=none
+          [[ "${EXACT_RELEASE_APPLIED:-}" =~ $flag ]] || EXACT_RELEASE_APPLIED=none
           attempt="${GITHUB_RUN_ATTEMPT:-1}"
           [[ "$attempt" =~ $number ]] || attempt=none
           mkdir -p "$DIR"
           printf '%s\n' "job=$JOB" "target=$TARGET" "outcome=$OUTCOME" "exit_code=$EXIT_CODE" \
-            "reason_code=$REASON_CODE" "pending=$PENDING" "attempt=$attempt" > "$DIR/outcome.txt"
+            "reason_code=$REASON_CODE" "pending=$PENDING" "attempt=$attempt" \
+            "plan_outcome=$PLAN_OUTCOME" "exact_release_applied=$EXACT_RELEASE_APPLIED" > "$DIR/outcome.txt"
       # The artefact holds one directory that has the name of the artefact. A download by pattern
       # with merge-multiple then gives <path>/<artefact name>/ for one target and for several.
       # Without it, download-artifact puts a single matching artefact into <path> itself.
@@ -250,14 +298,27 @@ jobs:
           security_pending=false
           for file in plans/*/outcome.txt; do
             count=$((count + 1))
+            target_id=$(sed -n 's/^target=//p' "$file" | tr -d '\r')
             case "$(sed -n 's/^pending=//p' "$file" | tr -d '\r')" in
               true) pending=true ;;
               false) ;;
               *) echo "::error::$file: the plan did not report if work is pending"; exit 1 ;;
             esac
             plan_file="${file%outcome.txt}plan.json"
-            if [ -f "$plan_file" ] && jq -e '(.notes // []) | any(startswith("SECURITY_PENDING:"))' "$plan_file" > /dev/null 2>&1; then
-              security_pending=true
+            plan_outcome=$(sed -n 's/^plan_outcome=//p' "$file" | tr -d '\r')
+            exact_applied=$(sed -n 's/^exact_release_applied=//p' "$file" | tr -d '\r')
+            if [ -f "$plan_file" ]; then
+              json_outcome=$(jq -r '.outcome // ""' "$plan_file" | tr -d '\r')
+              json_exact=$(jq -r 'if .exact_release_applied == true then "true" elif .exact_release_applied == false then "false" else "" end' "$plan_file" | tr -d '\r')
+              [ -n "$json_outcome" ] && plan_outcome="$json_outcome"
+              [ -n "$json_exact" ] && exact_applied="$json_exact"
+              if jq -e '(.notes // []) | any(startswith("SECURITY_PENDING:"))' "$plan_file" > /dev/null 2>&1; then
+                security_pending=true
+              fi
+            fi
+            if [ "$plan_outcome" = "already_past" ] && [ "$exact_applied" != "true" ]; then
+              echo "::error::$ENVIRONMENT target ${target_id:-unknown} is ALREADY_PAST this release without a recorded ok run of this exact release digest and tool revision. Cannot prove upstream promotion."
+              exit 1
             fi
           done
           if [ "$count" -eq 0 ]; then echo "::error::no plan result was found"; exit 1; fi
@@ -320,11 +381,14 @@ jobs:
       # has no reviewers. Uses the latest approval timestamp from the approvals API when present,
       # otherwise falls back to the UTC time when this job read the record.
       - id: audit
-        name: Read the approvers of this run
+        name: Read and verify the approvers of this run
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           ENVIRONMENT: ${{ inputs.environment }}
+          REQUIRE_APPROVAL: ${{ inputs.require-approval }}
+          PREVENT_SELF_REVIEW: ${{ inputs.prevent-self-review }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
         run: |
           set -euo pipefail
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/approvals" \
@@ -334,6 +398,30 @@ jobs:
           approved_utc=$(awk -F '\t' -v e="$ENVIRONMENT" '$1 == e && $3 != "" { print $3 }' "$RUNNER_TEMP/approvals.tsv" | sort | tail -n 1)
           login='^[][A-Za-z0-9_,-]*$'
           if ! [[ "$approved_by" =~ $login ]]; then echo "::error::an approver login holds a character that is not allowed"; exit 1; fi
+          if [ "${REQUIRE_APPROVAL:-false}" = "true" ] && [ -z "$approved_by" ]; then
+            echo "::error::$ENVIRONMENT requires at least one GitHub environment approval (require-approval=true), but no approved review was found for this run. Configure required reviewers on environment $ENVIRONMENT (private repositories require GitHub Enterprise for environment reviewers)."
+            exit 1
+          fi
+          if [ "${PREVENT_SELF_REVIEW:-false}" = "true" ]; then
+            if [ -z "$approved_by" ]; then
+              echo "::error::$ENVIRONMENT requires an independent approval (prevent-self-review=true), but no approved review was found for this run."
+              exit 1
+            fi
+            if [ -z "${TRIGGERING_ACTOR:-}" ]; then
+              echo "::error::$ENVIRONMENT requires github.triggering_actor when prevent-self-review=true."
+              exit 1
+            fi
+            independent=$(awk -v list="$approved_by" -v actor="$TRIGGERING_ACTOR" 'BEGIN {
+              n = split(list, a, ",")
+              for (i = 1; i <= n; i++) {
+                if (a[i] != "" && tolower(a[i]) != tolower(actor)) { print a[i]; exit }
+              }
+            }')
+            if [ -z "$independent" ]; then
+              echo "::error::$ENVIRONMENT refuses self-approval (prevent-self-review=true): triggering actor $TRIGGERING_ACTOR cannot be the sole approver ($approved_by)."
+              exit 1
+            fi
+          fi
           ts_re='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$'
           if ! [[ "$approved_utc" =~ $ts_re ]]; then
             approved_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)
@@ -377,6 +465,20 @@ jobs:
             ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
             --ci
             github
+      - id: verify_promotion
+        name: Verify promotion proof
+        shell: bash
+        env:
+          ENVIRONMENT: ${{ inputs.environment }}
+          TARGET: ${{ matrix.target.id }}
+          PLAN_OUTCOME: ${{ steps.deploy.outputs.plan_outcome }}
+          EXACT_RELEASE_APPLIED: ${{ steps.deploy.outputs.exact_release_applied }}
+        run: |
+          set -euo pipefail
+          if [ "${PLAN_OUTCOME:-}" = "already_past" ] && [ "${EXACT_RELEASE_APPLIED:-}" != "true" ]; then
+            echo "::error::$ENVIRONMENT target $TARGET is ALREADY_PAST this release without a recorded ok run of this exact release digest and tool revision. Cannot prove upstream promotion."
+            exit 1
+          fi
       - id: outcome
         name: Record the outcome
         if: ${{ always() }}
@@ -389,19 +491,24 @@ jobs:
           EXIT_CODE: ${{ steps.deploy.outputs.exit_code }}
           REASON_CODE: ${{ steps.deploy.outputs.reason_code }}
           PENDING: ''
+          PLAN_OUTCOME: ${{ steps.deploy.outputs.plan_outcome }}
+          EXACT_RELEASE_APPLIED: ${{ steps.deploy.outputs.exact_release_applied }}
         run: |
           set -euo pipefail
-          id='^[A-Za-z0-9_-]+$'; number='^[0-9]+$'; code='^[A-Z0-9_]+$'; word='^[a-z]+$'; flag='^(true|false)$'
+          id='^[A-Za-z0-9_-]+$'; number='^[0-9]+$'; code='^[A-Z0-9_]+$'; word='^[a-z_]+$'; flag='^(true|false)$'
           if ! [[ "$TARGET" =~ $id ]]; then echo "::error::the target id holds a character that is not allowed"; exit 1; fi
           [[ "$OUTCOME" =~ $word ]] || OUTCOME=none
           [[ "$EXIT_CODE" =~ $number ]] || EXIT_CODE=none
           [[ "$REASON_CODE" =~ $code ]] || REASON_CODE=none
           [[ "$PENDING" =~ $flag ]] || PENDING=none
+          [[ "${PLAN_OUTCOME:-}" =~ $word ]] || PLAN_OUTCOME=none
+          [[ "${EXACT_RELEASE_APPLIED:-}" =~ $flag ]] || EXACT_RELEASE_APPLIED=none
           attempt="${GITHUB_RUN_ATTEMPT:-1}"
           [[ "$attempt" =~ $number ]] || attempt=none
           mkdir -p "$DIR"
           printf '%s\n' "job=$JOB" "target=$TARGET" "outcome=$OUTCOME" "exit_code=$EXIT_CODE" \
-            "reason_code=$REASON_CODE" "pending=$PENDING" "attempt=$attempt" > "$DIR/outcome.txt"
+            "reason_code=$REASON_CODE" "pending=$PENDING" "attempt=$attempt" \
+            "plan_outcome=$PLAN_OUTCOME" "exact_release_applied=$EXACT_RELEASE_APPLIED" > "$DIR/outcome.txt"
       # WP2-2: attempt-scoped name prevents record/incident from picking up an earlier attempt's report.
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: ${{ always() }}
@@ -457,12 +564,20 @@ jobs:
           name='^r[0-9]+$'
           if ! [[ "$RELEASE" =~ $name ]]; then echo "::error::input release must match ^r[0-9]+\$"; exit 1; fi
           gh release download "$RELEASE" -R "$GITHUB_REPOSITORY" -p bundle.tar -p manifest.json -D release
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        if: ${{ inputs.gated }}
+        with:
+          name: plan-${{ inputs.environment }}-${{ matrix.target.id }}
+          path: plan
       - id: audit
-        name: Read the security approvers of this run
+        name: Read and verify the security approvers of this run
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           ENVIRONMENT: ${{ inputs.environment }}-security
+          REQUIRE_APPROVAL: ${{ inputs.require-approval }}
+          PREVENT_SELF_REVIEW: ${{ inputs.prevent-self-review }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
         run: |
           set -euo pipefail
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/approvals" \
@@ -472,6 +587,30 @@ jobs:
           approved_utc=$(awk -F '\t' -v e="$ENVIRONMENT" '$1 == e && $3 != "" { print $3 }' "$RUNNER_TEMP/approvals.tsv" | sort | tail -n 1)
           login='^[][A-Za-z0-9_,-]*$'
           if ! [[ "$approved_by" =~ $login ]]; then echo "::error::an approver login holds a character that is not allowed"; exit 1; fi
+          if [ "${REQUIRE_APPROVAL:-false}" = "true" ] && [ -z "$approved_by" ]; then
+            echo "::error::$ENVIRONMENT requires at least one GitHub environment approval (require-approval=true), but no approved review was found for this run. Configure required reviewers on environment $ENVIRONMENT (private repositories require GitHub Enterprise for environment reviewers)."
+            exit 1
+          fi
+          if [ "${PREVENT_SELF_REVIEW:-false}" = "true" ]; then
+            if [ -z "$approved_by" ]; then
+              echo "::error::$ENVIRONMENT requires an independent approval (prevent-self-review=true), but no approved review was found for this run."
+              exit 1
+            fi
+            if [ -z "${TRIGGERING_ACTOR:-}" ]; then
+              echo "::error::$ENVIRONMENT requires github.triggering_actor when prevent-self-review=true."
+              exit 1
+            fi
+            independent=$(awk -v list="$approved_by" -v actor="$TRIGGERING_ACTOR" 'BEGIN {
+              n = split(list, a, ",")
+              for (i = 1; i <= n; i++) {
+                if (a[i] != "" && tolower(a[i]) != tolower(actor)) { print a[i]; exit }
+              }
+            }')
+            if [ -z "$independent" ]; then
+              echo "::error::$ENVIRONMENT refuses self-approval (prevent-self-review=true): triggering actor $TRIGGERING_ACTOR cannot be the sole approver ($approved_by)."
+              exit 1
+            fi
+          fi
           ts_re='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$'
           if ! [[ "$approved_utc" =~ $ts_re ]]; then
             approved_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)
@@ -501,6 +640,8 @@ jobs:
             ${{ inputs.environment }}
             --target
             ${{ matrix.target.id }}
+            ${{ inputs.gated && '--expect-plan-file' || '--inline-plan' }}
+            ${{ inputs.gated && format('plan/plan-{0}-{1}/plan.json', inputs.environment, matrix.target.id) || '' }}
             --out
             report/report-${{ inputs.environment }}-${{ matrix.target.id }}-security-a${{ github.run_attempt }}
             ${{ steps.audit.outputs.approved_by && '--approved-by' || '' }}
@@ -525,19 +666,24 @@ jobs:
           EXIT_CODE: ${{ steps.security.outputs.exit_code }}
           REASON_CODE: ${{ steps.security.outputs.reason_code }}
           PENDING: ''
+          PLAN_OUTCOME: ''
+          EXACT_RELEASE_APPLIED: ''
         run: |
           set -euo pipefail
-          id='^[A-Za-z0-9_-]+$'; number='^[0-9]+$'; code='^[A-Z0-9_]+$'; word='^[a-z]+$'; flag='^(true|false)$'
+          id='^[A-Za-z0-9_-]+$'; number='^[0-9]+$'; code='^[A-Z0-9_]+$'; word='^[a-z_]+$'; flag='^(true|false)$'
           if ! [[ "$TARGET" =~ $id ]]; then echo "::error::the target id holds a character that is not allowed"; exit 1; fi
           [[ "$OUTCOME" =~ $word ]] || OUTCOME=none
           [[ "$EXIT_CODE" =~ $number ]] || EXIT_CODE=none
           [[ "$REASON_CODE" =~ $code ]] || REASON_CODE=none
           [[ "$PENDING" =~ $flag ]] || PENDING=none
+          [[ "${PLAN_OUTCOME:-}" =~ $word ]] || PLAN_OUTCOME=none
+          [[ "${EXACT_RELEASE_APPLIED:-}" =~ $flag ]] || EXACT_RELEASE_APPLIED=none
           attempt="${GITHUB_RUN_ATTEMPT:-1}"
           [[ "$attempt" =~ $number ]] || attempt=none
           mkdir -p "$DIR"
           printf '%s\n' "job=$JOB" "target=$TARGET" "outcome=$OUTCOME" "exit_code=$EXIT_CODE" \
-            "reason_code=$REASON_CODE" "pending=$PENDING" "attempt=$attempt" > "$DIR/outcome.txt"
+            "reason_code=$REASON_CODE" "pending=$PENDING" "attempt=$attempt" \
+            "plan_outcome=$PLAN_OUTCOME" "exact_release_applied=$EXACT_RELEASE_APPLIED" > "$DIR/outcome.txt"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: ${{ always() }}
         with:
@@ -553,7 +699,9 @@ jobs:
           if-no-files-found: ignore
           overwrite: true
 
-  # A28. plan.json and report.json outlive the artefact retention as assets of the release.
+  # A28 + immutable-release-safe evidence storage.
+  # Collects the latest-attempt plan.json and report.json for EVERY target across run attempts
+  # (preserving each artefact's own attempt number so partial-failure retries never lose reports).
   record:
     needs: [plan, deploy, security]
     if: >-
@@ -572,42 +720,170 @@ jobs:
           merge-multiple: true
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          pattern: report-${{ inputs.environment }}-*-a${{ github.run_attempt }}
+          pattern: report-${{ inputs.environment }}-*
           path: out
           merge-multiple: true
       - id: attach
-        name: Attach plan.json and report.json to the release
+        name: Collect and store plan.json and report.json evidence
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE: ${{ inputs.release }}
+          ENVIRONMENT: ${{ inputs.environment }}
+          EVIDENCE_MODE: ${{ inputs.evidence-mode }}
         run: |
           set -euo pipefail
           shopt -s nullglob
           name='^r[0-9]+$'
           if ! [[ "$RELEASE" =~ $name ]]; then echo "::error::input release must match ^r[0-9]+\$"; exit 1; fi
+          mode="${EVIDENCE_MODE:-artifact}"
+          case "$mode" in
+            artifact|branch|release) ;;
+            *) echo "::error::evidence-mode must be one of: artifact, branch, release"; exit 1 ;;
+          esac
+
           mkdir -p assets
-          count=0
+          candidates="$RUNNER_TEMP/evidence-candidates.tsv"
+          : > "$candidates"
           for dir in out/plan-* out/report-*; do
+            [ -d "$dir" ] || continue
+            base=${dir#out/}
+            case "$base" in
+              plan-*) kind=plan; rest=${base#plan-} ;;
+              report-*) kind=report; rest=${base#report-} ;;
+              *) continue ;;
+            esac
+            [ -f "$dir/$kind.json" ] || continue
+            suffix="$rest"
+            dir_attempt=""
+            if [[ "$rest" =~ ^(.+)-a([0-9]+)$ ]]; then
+              suffix="${BASH_REMATCH[1]}"
+              dir_attempt="${BASH_REMATCH[2]}"
+            fi
             if [ -f "$dir/outcome.txt" ]; then
               recorded_attempt=$(sed -n 's/^attempt=//p' "$dir/outcome.txt" | tr -d '\r')
-              if [ -n "$recorded_attempt" ] && [ "$recorded_attempt" != "$GITHUB_RUN_ATTEMPT" ]; then
-                continue
+              if [[ "$recorded_attempt" =~ ^[0-9]+$ ]]; then
+                dir_attempt="$recorded_attempt"
               fi
             fi
-            suffix=${dir#out/}
-            suffix=${suffix#plan-}
-            suffix=${suffix#report-}
-            suffix=${suffix%-a"$GITHUB_RUN_ATTEMPT"}
-            for kind in plan report; do
-              if [ -f "$dir/$kind.json" ]; then
-                cp "$dir/$kind.json" "assets/$kind-$suffix-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.json"
-                count=$((count + 1))
+            if ! [[ "$dir_attempt" =~ ^[0-9]+$ ]]; then
+              dir_attempt="${GITHUB_RUN_ATTEMPT:-1}"
+            fi
+            printf '%s\t%s\t%s\t%s\n' "$kind" "$suffix" "$dir_attempt" "$dir" >> "$candidates"
+          done
+
+          selected="$RUNNER_TEMP/evidence-selected.tsv"
+          if [ -s "$candidates" ]; then
+            sort -t $'\t' -k1,1 -k2,2 -k3,3nr "$candidates" \
+              | awk -F '\t' '!seen[$1 FS $2]++ { print }' > "$selected"
+          else
+            : > "$selected"
+          fi
+
+          count=0
+          files=()
+          while IFS=$'\t' read -r kind suffix attempt dir; do
+            [ -n "$kind" ] || continue
+            dest="assets/$kind-$suffix-$GITHUB_RUN_ID-$attempt.json"
+            cp "$dir/$kind.json" "$dest"
+            files+=("$dest")
+            count=$((count + 1))
+          done < "$selected"
+
+          if [ "$count" -eq 0 ]; then echo "no plan.json or report.json to attach"; exit 0; fi
+
+          if [ "$mode" = "artifact" ] || [ "$mode" = "branch" ]; then
+            manifest_files=$(printf '%s\n' "${files[@]#assets/}" | jq -R . | jq -s .)
+            jq -n \
+              --arg release "$RELEASE" \
+              --arg environment "${ENVIRONMENT:-}" \
+              --arg run_id "$GITHUB_RUN_ID" \
+              --arg run_attempt "${GITHUB_RUN_ATTEMPT:-1}" \
+              --arg evidence_mode "$mode" \
+              --argjson files "$manifest_files" \
+              '{release: $release, environment: $environment, run_id: $run_id, run_attempt: $run_attempt, evidence_mode: $evidence_mode, files: $files}' \
+              > "assets/evidence-manifest-$GITHUB_RUN_ID-${GITHUB_RUN_ATTEMPT:-1}.json"
+          fi
+
+          if [ "$mode" = "artifact" ]; then
+            echo "prepared $count evidence file(s) for workflow artefact upload (immutable-release safe)"
+            exit 0
+          fi
+
+          if [ "$mode" = "branch" ]; then
+            env_name="${ENVIRONMENT:-unknown}"
+            if ! [[ "$env_name" =~ ^[a-z][a-z0-9_-]*$ ]]; then
+              echo "::error::invalid environment name for evidence branch: $env_name"
+              exit 1
+            fi
+            branch="azsqlcd-evidence"
+            work="$RUNNER_TEMP/evidence-branch"
+            rm -rf "$work"
+            mkdir -p "$work"
+            host="${GITHUB_SERVER_URL#https://}"
+            host="${host#http://}"
+            remote="${EVIDENCE_GIT_REMOTE:-https://x-access-token:${GH_TOKEN}@${host}/${GITHUB_REPOSITORY}.git}"
+            git -C "$work" init -q
+            git -C "$work" config user.name "github-actions[bot]"
+            git -C "$work" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git -C "$work" remote add origin "$remote"
+            for try in 1 2 3; do
+              if git -C "$work" fetch -q --depth=1 origin "$branch" 2>/dev/null; then
+                git -C "$work" checkout -q -B "$branch" FETCH_HEAD
+              else
+                git -C "$work" checkout -q --orphan "$branch"
+                git -C "$work" rm -rfq --ignore-unmatch . || true
+              fi
+              dest_dir="$work/evidence/$RELEASE/$env_name"
+              mkdir -p "$dest_dir"
+              copied=0
+              for f in assets/*.json; do
+                base=$(basename "$f")
+                if [ ! -f "$dest_dir/$base" ]; then
+                  cp "$f" "$dest_dir/$base"
+                  copied=$((copied + 1))
+                fi
+              done
+              if [ "$copied" -eq 0 ]; then
+                echo "all evidence files already recorded on branch $branch"
+                exit 0
+              fi
+              git -C "$work" add "evidence/$RELEASE/$env_name"
+              git -C "$work" commit -q -m "Record $env_name evidence for $RELEASE (run $GITHUB_RUN_ID attempt ${GITHUB_RUN_ATTEMPT:-1})"
+              if git -C "$work" push -q origin "HEAD:refs/heads/$branch"; then
+                echo "pushed $copied evidence file(s) to branch $branch"
+                exit 0
+              fi
+              if [ "$try" -eq 3 ]; then
+                echo "::error::failed to push evidence to branch $branch after 3 attempts"
+                exit 1
               fi
             done
+          fi
+
+          # Legacy mode: release (incompatible with GitHub Immutable Releases).
+          existing=$(gh release view "$RELEASE" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' 2>/dev/null | tr -d '\r' || true)
+          to_upload=()
+          for f in "${files[@]}"; do
+            base=$(basename "$f")
+            if ! awk -v target="$base" '$0 == target { found = 1; exit } END { exit !found }' <<< "$existing"; then
+              to_upload+=("$f")
+            fi
           done
-          if [ "$count" -eq 0 ]; then echo "no plan.json or report.json to attach"; exit 0; fi
-          gh release upload "$RELEASE" -R "$GITHUB_REPOSITORY" assets/*.json
+          if [ "${#to_upload[@]}" -eq 0 ]; then
+            echo "all $count evidence file(s) are already attached to release $RELEASE"
+            exit 0
+          fi
+          gh release upload "$RELEASE" -R "$GITHUB_REPOSITORY" "${to_upload[@]}"
+      - id: upload_evidence
+        name: Upload deployment evidence artefact
+        if: ${{ inputs.evidence-mode == 'artifact' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: evidence-${{ inputs.environment }}-${{ inputs.release }}-run${{ github.run_id }}-a${{ github.run_attempt }}
+          path: assets
+          if-no-files-found: ignore
+          overwrite: true
 
   # A29. One open issue per target, label azsqlcd-incident. The issue holds codes and links; never
   # SQL text and never engine error text.

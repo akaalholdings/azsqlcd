@@ -81,7 +81,10 @@ Do this on the machine that holds the source checkout.
      - `--runs-on-nonprod '<json>'` and `--runs-on-prod '<json>'`: override default nonprod and
        prod runner groups in template and example workflows.
      - `--pin-sha <40-hex-sha>`: pin `uses:` references to your tool repository by commit SHA
-       (keeping `# v1.0.0` version comments) instead of tag references.
+       (keeping `# v1.0.0` version comments) instead of tag references. When using `--pin-sha`,
+       pass `--tool-sha <40-hex-sha>` to `scripts/setup_repo.py --print-azure` (and
+       `--check-runners`) so Entra OIDC `job_workflow_ref` subjects and runner-group checks match
+       `@<sha>` instead of `@refs/tags/v1.0.0`.
      - `--stages <csv>`: tailor the template and example pipelines to a canonical ordered subset of
        the five stages (for example `--stages dev,test,prod`).
    - The script never changes `src/azsqlcd`. No source file holds the owner name today, and a

@@ -495,9 +495,9 @@ def test_gated_deploy_uses_the_approved_plan_and_ungated_deploy_plans_under_the_
     for flag in ("--approved-by", "--approved-utc", "--triggering-actor", "--ci-run-url"):
         assert any(flag in line for line in deploy), flag
     (security,) = [lines for where, lines in tool_calls() if where == ".github/workflows/stage.yml: security"]
-    assert (
-        "--security" in security and "--inline-plan" not in security and "--expect-plan-file" not in security
-    )
+    assert "--security" in security
+    assert "${{ inputs.gated && '--expect-plan-file' || '--inline-plan' }}" in security
+    assert f"${{{{ inputs.gated && {plan_file} || '' }}}}" in security
 
 
 def result_uploads(steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -548,9 +548,10 @@ def test_an_artefact_holds_one_directory_of_its_name_and_a_download_by_pattern_m
     assert len(by_pattern) == 5
     assert all(values.get("merge-multiple") is True and "name" not in values for values in by_pattern)
     # a download by name is one artefact: its content goes into `path`, so the plan of the deploy
-    # job is plan/<artefact name>/plan.json
-    (approved,) = [values for values in downloads if values.get("path") == "plan"]
-    assert approved["name"] == "plan-${{ inputs.environment }}-${{ matrix.target.id }}"
+    # and security jobs is plan/<artefact name>/plan.json
+    approved = [values for values in downloads if values.get("path") == "plan"]
+    assert len(approved) == 2
+    assert all(a["name"] == "plan-${{ inputs.environment }}-${{ matrix.target.id }}" for a in approved)
     assert all("name" in values for values in downloads if "pattern" not in values)
 
 
@@ -564,6 +565,8 @@ def test_action_outputs_are_the_keys_that_the_tool_writes():
         "digest",
         "plan_sha256",
         "pending",
+        "plan_outcome",
+        "exact_release_applied",
         "exit_code",
         "reason_code",
     }
@@ -599,17 +602,28 @@ def test_template_config_is_accepted_by_the_tool_and_holds_every_key():
         "prod_deploy",
     }
     assert tuple(raw["env"]) == STAGES
+    base_env_keys = {
+        "plan_identity",
+        "deploy_identity",
+        "drift",
+        "lock_timeout_ms",
+        "applock_wait_s",
+        "job_timeout_minutes",
+        "gated",
+        "targets",
+    }
+    expected_extra = {
+        "dev": set(),
+        "sandbox": set(),
+        "test": set(),
+        "preprod": {"require_approval"},
+        "prod": {"require_approval", "prevent_self_review"},
+    }
     for name, env in raw["env"].items():
-        assert set(env) == {
-            "plan_identity",
-            "deploy_identity",
-            "drift",
-            "lock_timeout_ms",
-            "applock_wait_s",
-            "job_timeout_minutes",
-            "gated",
-            "targets",
-        }, name
+        assert set(env) == base_env_keys | expected_extra[name], name
+    assert raw["env"]["preprod"]["require_approval"] is True
+    assert raw["env"]["prod"]["require_approval"] is True
+    assert raw["env"]["prod"]["prevent_self_review"] is True
     assert set(raw["unmanaged"]) == {"objects"} and set(raw["ack"]) == {"unmanaged_dependants"}
     config = load_config(template_text("azsqlcd.toml"))
     assert set(STAGES) < set(ENVIRONMENTS)
@@ -1428,6 +1442,8 @@ def test_outcome_file_holds_only_checked_values(tmp_path: Path, job_id: str):
         "reason_code=none",
         "pending=none",
         "attempt=2",
+        "plan_outcome=none",
+        "exact_release_applied=none",
     ]
     assert run_step(script, tmp_path, outcome_env(TARGET="a/../b")).returncode != 0
 
@@ -1492,6 +1508,7 @@ def test_incident_job_runs_only_for_a_failure_in_a_gated_stage():
 
 
 @needs_bash
+@needs_jq
 def test_record_attaches_plan_and_report_under_names_that_cannot_collide(tmp_path: Path):
     for artefact, files in (
         ("plan-prod-sales-prod", ["plan.json"]),
@@ -1501,12 +1518,37 @@ def test_record_attaches_plan_and_report_under_names_that_cannot_collide(tmp_pat
         for name in files:
             (tmp_path / "out" / artefact / name).write_text("{}", encoding="utf-8")
     script = step_script(WORKFLOWS / "stage.yml", "record", "attach")
-    done = run_step(script, tmp_path, {"RELEASE": "r57"}, {"gh": FAKE_GH})
+    # Default mode is artifact (immutable-release safe): writes assets/ and makes no gh release upload.
+    done = run_step(script, tmp_path, {"RELEASE": "r57", "ENVIRONMENT": "prod"}, {"gh": FAKE_GH})
     assert done.returncode == 0, done.stderr
-    assert log(tmp_path).strip() == (
+    assert log(tmp_path) == ""
+    assert sorted(p.name for p in (tmp_path / "assets").iterdir()) == [
+        "evidence-manifest-900-2.json",
+        "plan-prod-sales-prod-900-2.json",
+        "report-prod-sales-prod-900-2.json",
+    ]
+
+    # Legacy mode=release uploads only missing assets to the GitHub release without --clobber.
+    rel_dir = tmp_path / "rel"
+    for artefact, files in (
+        ("plan-prod-sales-prod", ["plan.json"]),
+        ("report-prod-sales-prod", ["report.json", "outcome.txt"]),
+    ):
+        (rel_dir / "out" / artefact).mkdir(parents=True)
+        for name in files:
+            (rel_dir / "out" / artefact / name).write_text("{}", encoding="utf-8")
+    done_rel = run_step(
+        script,
+        rel_dir,
+        {"RELEASE": "r57", "ENVIRONMENT": "prod", "EVIDENCE_MODE": "release"},
+        {"gh": FAKE_GH},
+    )
+    assert done_rel.returncode == 0, done_rel.stderr
+    uploads = [line for line in log(rel_dir).splitlines() if line.startswith("gh release upload ")]
+    assert uploads == [
         "gh release upload r57 -R akaalholdings/db-sales "
         "assets/plan-prod-sales-prod-900-2.json assets/report-prod-sales-prod-900-2.json"
-    )
+    ]
 
 
 @needs_bash
@@ -2056,8 +2098,11 @@ PINNED_INPUTS = {
         "check-only",
         "digest",
         "environment",
+        "evidence-mode",
         "gated",
+        "prevent-self-review",
         "release",
+        "require-approval",
         "runs-on",
         "runs-on-deploy",
         "runs-on-light",
@@ -2342,27 +2387,60 @@ def test_incident_suppresses_issue_when_approval_was_rejected_by_reviewer(tmp_pa
 
 
 @needs_bash
+@needs_jq
 def test_record_and_incident_ignore_stale_artefacts_from_earlier_attempts(tmp_path: Path):
-    """WP2-2: after `gh run rerun --failed`, attempt 2 skips attempt-1 plan/outcome files."""
-    # Plan ran on attempt 1; report ran on attempt 2 (with -a2 suffix).
-    (tmp_path / "out" / "plan-prod-sales-prod").mkdir(parents=True)
-    (tmp_path / "out" / "plan-prod-sales-prod" / "plan.json").write_text("{}", encoding="utf-8")
-    (tmp_path / "out" / "plan-prod-sales-prod" / "outcome.txt").write_text(
-        "job=plan\ntarget=sales-prod\noutcome=success\nexit_code=0\nreason_code=OK\npending=true\nattempt=1\n",
+    """P1-5 + WP2-2: record keeps each target's latest attempt under its own attempt number across retries,
+    while incident only alerts on failures from the current attempt."""
+    # Plan ran on attempt 1; sales-uk succeeded on attempt 1;
+    # sales-eu failed on attempt 1 and succeeded on attempt 2.
+    (tmp_path / "out" / "plan-prod-sales-uk").mkdir(parents=True)
+    (tmp_path / "out" / "plan-prod-sales-uk" / "plan.json").write_text(
+        '{"target":"sales-uk"}', encoding="utf-8"
+    )
+    (tmp_path / "out" / "plan-prod-sales-uk" / "outcome.txt").write_text(
+        "job=plan\ntarget=sales-uk\noutcome=success\nexit_code=0\nreason_code=OK\npending=true\nattempt=1\n",
         encoding="utf-8",
     )
-    (tmp_path / "out" / "report-prod-sales-prod-a2").mkdir(parents=True)
-    (tmp_path / "out" / "report-prod-sales-prod-a2" / "report.json").write_text("{}", encoding="utf-8")
-    (tmp_path / "out" / "report-prod-sales-prod-a2" / "outcome.txt").write_text(
-        "job=deploy\ntarget=sales-prod\noutcome=success\nexit_code=0\nreason_code=OK\npending=none\nattempt=2\n",
+    (tmp_path / "out" / "report-prod-sales-uk-a1").mkdir(parents=True)
+    (tmp_path / "out" / "report-prod-sales-uk-a1" / "report.json").write_text(
+        '{"target":"sales-uk","attempt":1}', encoding="utf-8"
+    )
+    (tmp_path / "out" / "report-prod-sales-uk-a1" / "outcome.txt").write_text(
+        "job=deploy\ntarget=sales-uk\noutcome=success\nexit_code=0\nreason_code=OK\npending=none\nattempt=1\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "out" / "report-prod-sales-eu-a1").mkdir(parents=True)
+    (tmp_path / "out" / "report-prod-sales-eu-a1" / "report.json").write_text(
+        '{"target":"sales-eu","attempt":1}', encoding="utf-8"
+    )
+    (tmp_path / "out" / "report-prod-sales-eu-a1" / "outcome.txt").write_text(
+        "job=deploy\ntarget=sales-eu\noutcome=failure\nexit_code=24\nreason_code=LOCK_TIMEOUT\npending=none\nattempt=1\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "out" / "report-prod-sales-eu-a2").mkdir(parents=True)
+    (tmp_path / "out" / "report-prod-sales-eu-a2" / "report.json").write_text(
+        '{"target":"sales-eu","attempt":2}', encoding="utf-8"
+    )
+    (tmp_path / "out" / "report-prod-sales-eu-a2" / "outcome.txt").write_text(
+        "job=deploy\ntarget=sales-eu\noutcome=success\nexit_code=0\nreason_code=OK\npending=none\nattempt=2\n",
         encoding="utf-8",
     )
     script = step_script(WORKFLOWS / "stage.yml", "record", "attach")
-    done = run_step(script, tmp_path, {"RELEASE": "r57", "GITHUB_RUN_ATTEMPT": "2"}, {"gh": FAKE_GH})
-    assert done.returncode == 0, done.stderr
-    assert log(tmp_path).strip() == (
-        "gh release upload r57 -R akaalholdings/db-sales assets/report-prod-sales-prod-900-2.json"
+    done = run_step(
+        script,
+        tmp_path,
+        {"RELEASE": "r57", "ENVIRONMENT": "prod", "GITHUB_RUN_ATTEMPT": "2", "EVIDENCE_MODE": "artifact"},
+        {"gh": FAKE_GH},
     )
+    assert done.returncode == 0, done.stderr
+    assert sorted(p.name for p in (tmp_path / "assets").iterdir()) == [
+        "evidence-manifest-900-2.json",
+        "plan-prod-sales-uk-900-1.json",
+        "report-prod-sales-eu-900-2.json",
+        "report-prod-sales-uk-900-1.json",
+    ]
+    assert json.loads((tmp_path / "assets" / "report-prod-sales-eu-900-2.json").read_text())["attempt"] == 2
+    assert json.loads((tmp_path / "assets" / "report-prod-sales-uk-900-1.json").read_text())["attempt"] == 1
 
     # In incident on attempt 2: a failed plan outcome from attempt 1 is ignored.
     inc_dir = tmp_path / "inc"

@@ -31,6 +31,12 @@ outputs:
   pending:
     description: "plan: 'true' when a deploy would write to the database"
     value: ${{ steps.run.outputs.pending }}
+  plan_outcome:
+    description: 'plan, deploy: outcome of the plan (work, noop, already_past)'
+    value: ${{ steps.run.outputs.plan_outcome }}
+  exact_release_applied:
+    description: "plan, deploy: 'true' when ALREADY_PAST proved this exact release, digest and tool ran ok"
+    value: ${{ steps.run.outputs.exact_release_applied }}
   exit_code:
     description: Exit code of the tool
     value: ${{ steps.run.outputs.exit_code }}
