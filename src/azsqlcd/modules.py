@@ -16,9 +16,10 @@ from collections import deque
 from collections.abc import Collection, Iterable, Iterator
 from dataclasses import dataclass
 
-from azsqlcd import lex, names
+from azsqlcd import lex, names, parse
 from azsqlcd.errors import ToolError, refused
 from azsqlcd.lex import LexError, Tok
+from azsqlcd.model import AddExtendedProperty, CreateIndex, fold
 
 _IDENT = ("word", "bident", "qident")
 # Tie order of a deploy (design (d) step 2). A drop uses the reverse.
@@ -138,11 +139,27 @@ class ModuleFile:
     schema: str  # decoded
     name: str  # decoded
     path: str  # 'schema/views/sales.vw_x.sql'
-    text: str  # the file text, BOM removed, line ends as in the file: the batch that is sent
+    text: str  # the full file text, BOM removed, line ends as in the file
     checksum: str  # sha256 hex of the normal form
     schema_bound: bool  # SCHEMABINDING is in a WITH option list of the header
     after: tuple[tuple[str, str], ...]  # (schema, name) of each `-- azsqlcd:after [s].[n]` line
     ignore_dep: tuple[tuple[str, str], ...]  # (schema, name) of each `-- azsqlcd:ignore-dep [s].[n]` line
+    definition_text: str = ""  # first batch (CREATE OR ALTER ...); defaults to text
+    view_indexes: tuple[str, ...] = ()  # trailing CREATE INDEX batches for a SCHEMABINDING view
+    view_index_names: tuple[str, ...] = ()  # names of the declared view indexes, in order
+    extended_properties: tuple[str, ...] = ()  # trailing EXEC sys.sp_addextendedproperty batches
+
+    def __post_init__(self) -> None:
+        if not self.definition_text:
+            object.__setattr__(self, "definition_text", self.text)
+
+    @property
+    def extra_batches(self) -> tuple[str, ...]:
+        return (*self.view_indexes, *self.extended_properties)
+
+    @property
+    def all_batches(self) -> tuple[str, ...]:
+        return (self.definition_text, *self.view_indexes, *self.extended_properties)
 
 
 def _two_part(directive: lex.Directive) -> _Name:
@@ -191,9 +208,12 @@ def read_module(path: str, data: bytes) -> ModuleFile:
         batches = lex.split_batches(text)
         if not batches:
             raise LexError("empty module file", 1)
-        if len(batches) > 1 or batches[0].text != text.strip("\r\n"):
+        if batches[0].repeat != 1:
+            raise LexError("GO separator with a count is not allowed", _first_go_line(text))
+        if len(batches) == 1 and batches[0].text != text.strip("\r\n"):
             raise LexError("GO separator: a module file is exactly one batch", _first_go_line(text))
-        head = _head(text)
+        definition_text = text if len(batches) == 1 else batches[0].text
+        head = _head(definition_text)
         header = head.header
         line = head.toks[0].line
         if header.verb != "CREATE OR ALTER":
@@ -205,7 +225,81 @@ def read_module(path: str, data: bytes) -> ModuleFile:
         if f"{header.schema}.{header.name}" != stem:
             found = names.qualified(header.schema, header.name)
             raise LexError(f"the name {found} is not the file name {stem!r}", line)
-        found_directives = lex.directives(text)
+        schema_bound = _schemabinding(head) is not None
+        view_indexes: list[str] = []
+        view_index_names: list[str] = []
+        ext_props: list[str] = []
+        seen_idx: set[str] = set()
+        for trailing in batches[1:]:
+            if trailing.repeat != 1:
+                raise LexError("GO separator with a count is not allowed", trailing.first_line)
+            try:
+                op = parse.parse_statement(trailing.text)
+            except parse.ParseError:
+                raise LexError(
+                    "GO separator: a module file is one batch (only view indexes on a SCHEMABINDING view "
+                    "or sys.sp_addextendedproperty for this module may follow GO)",
+                    _first_go_line(text),
+                ) from None
+            if isinstance(op, CreateIndex):
+                if kind != "VIEW" or not schema_bound:
+                    raise LexError(
+                        "GO separator: CREATE INDEX after GO is only allowed on a WITH SCHEMABINDING view",
+                        trailing.first_line,
+                    )
+                if (fold(op.schema), fold(op.table)) != (fold(header.schema), fold(header.name)):
+                    target = names.qualified(header.schema, header.name)
+                    raise LexError(
+                        f"view index {names.quote(op.index.name)} must target {target}",
+                        trailing.first_line,
+                    )
+                if op.index.columnstore or op.exec_options:
+                    raise LexError(
+                        "indexed views support rowstore indexes without execution options only",
+                        trailing.first_line,
+                    )
+                if not view_indexes and not (op.index.unique and op.index.clustered):
+                    raise LexError(
+                        "the first index on an indexed view must be UNIQUE CLUSTERED",
+                        trailing.first_line,
+                    )
+                if view_indexes and op.index.clustered:
+                    raise LexError(
+                        "an indexed view can have only one CLUSTERED index",
+                        trailing.first_line,
+                    )
+                if fold(op.index.name) in seen_idx:
+                    raise LexError(
+                        f"duplicate view index {names.quote(op.index.name)}",
+                        trailing.first_line,
+                    )
+                seen_idx.add(fold(op.index.name))
+                view_indexes.append(trailing.text)
+                view_index_names.append(op.index.name)
+            elif isinstance(op, AddExtendedProperty):
+                if (
+                    op.obj_type != kind
+                    or op.obj_name is None
+                    or fold(op.schema) != fold(header.schema)
+                    or fold(op.obj_name) != fold(header.name)
+                ):
+                    raise LexError(
+                        f"extended property must target {kind} {names.qualified(header.schema, header.name)}",
+                        trailing.first_line,
+                    )
+                if op.level2_type is not None and not (kind == "VIEW" and op.level2_type == "COLUMN"):
+                    raise LexError(
+                        f"extended property @level2type {op.level2_type} is not supported on {kind}",
+                        trailing.first_line,
+                    )
+                ext_props.append(trailing.text)
+            else:
+                raise LexError(
+                    "GO separator: a module file is one batch (only view indexes on a SCHEMABINDING view "
+                    "or sys.sp_addextendedproperty for this module may follow GO)",
+                    _first_go_line(text),
+                )
+        found_directives = lex.directives(definition_text)
         return ModuleFile(
             key=names.object_key(kind, header.schema, header.name),
             kind=kind,
@@ -214,9 +308,13 @@ def read_module(path: str, data: bytes) -> ModuleFile:
             path=path,
             text=text,
             checksum=checksum(data),
-            schema_bound=_schemabinding(head) is not None,
+            schema_bound=schema_bound,
             after=tuple(_two_part(d) for d in found_directives if d.name == "after"),
             ignore_dep=tuple(_two_part(d) for d in found_directives if d.name == "ignore-dep"),
+            definition_text=definition_text,
+            view_indexes=tuple(view_indexes),
+            view_index_names=tuple(view_index_names),
+            extended_properties=tuple(ext_props),
         )
     except LexError as e:
         raise refused("MODULE_INVALID", f"{path}: {e}", path=path, line=e.line) from e
@@ -227,8 +325,8 @@ def trigger_table(m: ModuleFile) -> str | None:
     """The key of the table (or view) of a trigger file: the name after ON in its header. A name of
     one part is in the schema of the trigger, as the engine reads it. None when it cannot be read."""
     try:
-        end = lex.module_header(m.text).name_span[1]
-        toks = [t for t in lex.significant(lex.tokenize(m.text)) if t.pos >= end][:4]
+        end = lex.module_header(m.definition_text).name_span[1]
+        toks = [t for t in lex.significant(lex.tokenize(m.definition_text)) if t.pos >= end][:4]
     except lex.LexError:
         return None
     if not toks or _word(toks[0]) != "ON" or len(toks) < 2 or toks[1].kind not in _IDENT:
@@ -393,7 +491,7 @@ def _names(text: str) -> list[tuple[_Name, bool]]:
 
 def _scan(module: ModuleFile, index: _Index) -> set[str]:
     found: set[str] = set()
-    for name, _ in _names(module.text):
+    for name, _ in _names(module.definition_text):
         found |= index.get(_fold(name), set())
     found.discard(module.key)
     return found

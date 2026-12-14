@@ -727,13 +727,29 @@ def _compare(
         if catalog_key is not None:
             named.add(catalog_key)
         if key.casefold() in indexed:
-            # no capture, so no row: the view stays unmanaged in this target
-            items.append(BaselineItem(key, ONLY_HERE, note=f"{INDEXED_VIEW}. Its file is not recorded"))
-            continue
+            if not module.view_indexes:
+                # no capture, so no row: the view stays unmanaged in this target
+                items.append(BaselineItem(key, ONLY_HERE, note=f"{INDEXED_VIEW}. Its file is not recorded"))
+                continue
+            live_ix = catalog.view_indexes(session, [key]).get(key, [])
+            declared_names = {fold(n) for n in module.view_index_names}
+            live_names = {fold(ix["name"]) for ix in live_ix}
+            if not live_names <= declared_names:
+                items.append(BaselineItem(key, ONLY_HERE, note=f"{INDEXED_VIEW}. Its file is not recorded"))
+                continue
+            capture = {**capture, "view_indexes": live_ix}
         captures[key] = capture
         text, as_exported = _live_text(capture, catalog_key)
         data = _utf8(text)
-        if as_exported and data is not None and modules.checksum(data) == module.checksum:
+        expected_def_sha = (
+            modules.checksum(module.definition_text.encode("utf-8"))
+            if module.view_indexes or module.extended_properties
+            else module.checksum
+        )
+        indexes_match = not module.view_indexes or {
+            fold(ix["name"]) for ix in capture.get("view_indexes", [])
+        } == {fold(n) for n in module.view_index_names}
+        if as_exported and data is not None and modules.checksum(data) == expected_def_sha and indexes_match:
             other = _not_as_deployed(capture)
             if other:
                 # the text is the text of the file and the module is not the module of a deploy:
@@ -1274,6 +1290,11 @@ def drift(
     managed = {key: row for key, row in recorded.objects.items() if row.status == "managed"}
     module_keys = [key for key in managed if names.parse_object_key(key)[0] in names.MODULE_KINDS]
     live = catalog.capture_modules(session, module_keys)
+    managed_indexed = [key for key in module_keys if key in live and "view_indexes" in managed[key].capture]
+    if managed_indexed:
+        live_view_ix = catalog.view_indexes(session, managed_indexed)
+        for key in managed_indexed:
+            live[key] = {**live[key], "view_indexes": live_view_ix.get(key, [])}
     differing = {
         key: catalog.capture_differences(managed[key].capture, live[key])
         for key in module_keys
@@ -1291,7 +1312,8 @@ def drift(
         for key in module_keys
         if key not in live
     ]
-    # a managed view that has an index now: the capture does not hold the index, the catalog does
+    # a managed plain view that acquired an undeclared index is drift; managed indexed views
+    # compare their declared indexes via "view_indexes" above
     indexed = {key.casefold() for key in catalog.indexed_views(session)}
     items += [
         DriftItem(
@@ -1302,7 +1324,7 @@ def drift(
             MANAGED,
         )
         for key in module_keys
-        if key in live and key.casefold() in indexed
+        if key in live and "view_indexes" not in managed[key].capture and key.casefold() in indexed
     ]
     kinds = names.MODULE_KINDS + (() if table_hooks is None else ("TABLE", "SEQUENCE", "SYNONYM"))
     managed_without_case = {key.casefold() for key in managed}

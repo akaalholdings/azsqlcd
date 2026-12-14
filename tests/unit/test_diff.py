@@ -29,11 +29,15 @@ from azsqlcd.lex import split_batches
 from azsqlcd.model import (
     AddColumn,
     AddConstraint,
+    AddExtendedProperty,
     AlterColumn,
     AlterColumnProperty,
+    AlterConstraintState,
     AlterExternalDataSource,
+    AlterIndexState,
     AlterPartitionSchemeNextUsed,
     AlterSequence,
+    AlterTriggerState,
     Check,
     Column,
     Constraint,
@@ -51,6 +55,7 @@ from azsqlcd.model import (
     DefaultConstraint,
     DropColumn,
     DropConstraint,
+    DropExtendedProperty,
     DropExternalDataSource,
     DropExternalFileFormat,
     DropExternalTable,
@@ -71,11 +76,13 @@ from azsqlcd.model import (
     PrimaryKey,
     RebuildTable,
     Rename,
+    SetChangeTracking,
     SetSystemVersioning,
     SplitPartitionFunction,
     SwitchPartition,
     Table,
     Unique,
+    UpdateExtendedProperty,
     fold,
 )
 from azsqlcd.parse import ParseError, parse_statement
@@ -157,8 +164,16 @@ def test_every_refusal_code_has_a_fixture():
     assert recorded == set(REFUSALS)
 
 
-# Runtime partition operations that are hand-written in migrations rather than generated from a model diff.
-NON_DIFF_OPERATIONS = frozenset({SwitchPartition, AlterPartitionSchemeNextUsed})
+# Runtime / operational DDL statements hand-written in migrations rather than generated from a diff.
+NON_DIFF_OPERATIONS = frozenset(
+    {
+        SwitchPartition,
+        AlterPartitionSchemeNextUsed,
+        AlterConstraintState,
+        AlterTriggerState,
+        AlterIndexState,
+    }
+)
 
 
 def test_every_operation_class_is_generated_by_some_fixture():
@@ -173,8 +188,10 @@ def test_every_operation_class_is_generated_by_some_fixture():
 # drop sequences, types, partition/external prerequisites. DROP SCHEMA is last.
 def design_step(op: Operation, before: Model) -> int:
     match op:
-        case Rename():
+        case Rename() | DropExtendedProperty():
             return 1
+        case SetChangeTracking():
+            return 1 if not op.enabled else 10
         case DropConstraint():
             table = before[f"TABLE:[{op.schema}].[{op.table}]"]
             assert isinstance(table, Table)
@@ -205,7 +222,14 @@ def design_step(op: Operation, before: Model) -> int:
             return 7
         case AddColumn():
             return 8
-        case AlterColumnProperty() | RebuildTable() | SwitchPartition():
+        case (
+            AlterColumnProperty()
+            | RebuildTable()
+            | SwitchPartition()
+            | AlterConstraintState()
+            | AlterTriggerState()
+            | AlterIndexState()
+        ):
             return 9  # DROP of a property before the ALTER of the column, ADD after it; then REBUILD
         case AlterColumn() | masking.MaskColumn() | masking.UnmaskColumn():
             return 9  # ADD MASKED and DROP MASKED are ALTER COLUMN statements, around the ALTER of the column
@@ -218,7 +242,7 @@ def design_step(op: Operation, before: Model) -> int:
             return 11
         case CreateExternalTable():
             return 13
-        case DropSynonym() | CreateSynonym():
+        case DropSynonym() | CreateSynonym() | UpdateExtendedProperty() | AddExtendedProperty():
             return 14
         case (
             DropSequence()

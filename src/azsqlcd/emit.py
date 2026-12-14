@@ -33,12 +33,16 @@ from azsqlcd.model import (
     RETENTION_UNITS,
     AddColumn,
     AddConstraint,
+    AddExtendedProperty,
     AliasType,
     AlterColumn,
     AlterColumnProperty,
+    AlterConstraintState,
     AlterExternalDataSource,
+    AlterIndexState,
     AlterPartitionSchemeNextUsed,
     AlterSequence,
+    AlterTriggerState,
     Check,
     Column,
     Constraint,
@@ -56,6 +60,7 @@ from azsqlcd.model import (
     DefaultConstraint,
     DropColumn,
     DropConstraint,
+    DropExtendedProperty,
     DropExternalDataSource,
     DropExternalFileFormat,
     DropExternalTable,
@@ -68,6 +73,7 @@ from azsqlcd.model import (
     DropTable,
     DropType,
     Expression,
+    ExtendedProperty,
     ExternalDataSource,
     ExternalFileFormat,
     ExternalTable,
@@ -89,6 +95,7 @@ from azsqlcd.model import (
     Rename,
     Schema,
     Sequence,
+    SetChangeTracking,
     SetSystemVersioning,
     SplitPartitionFunction,
     SwitchPartition,
@@ -100,6 +107,7 @@ from azsqlcd.model import (
     Unique,
     UnmaskColumn,
     UnversionedTable,
+    UpdateExtendedProperty,
     fold,
     is_reserved,
 )
@@ -597,6 +605,56 @@ def _add_constraint(op: AddConstraint) -> str:
     return f"ALTER TABLE {qualified(op.schema, op.table)}{check} ADD {text}"
 
 
+def _ext_prop_args(
+    schema: str,
+    name: str,
+    value: str | None,
+    obj_type: str | None,
+    obj_name: str | None,
+    level2_type: str | None,
+    level2_name: str | None,
+) -> str:
+    parts = [f"@name = {sql_literal(name)}"]
+    if value is not None:
+        parts.append(f"@value = {sql_literal(value)}")
+    parts.append("@level0type = N'SCHEMA'")
+    parts.append(f"@level0name = {sql_literal(schema)}")
+    if obj_type is not None and obj_name is not None:
+        parts.append(f"@level1type = {sql_literal(obj_type)}")
+        parts.append(f"@level1name = {sql_literal(obj_name)}")
+    if level2_type is not None and level2_name is not None:
+        parts.append(f"@level2type = {sql_literal(level2_type)}")
+        parts.append(f"@level2name = {sql_literal(level2_name)}")
+    return ", ".join(parts)
+
+
+def _obj_extended_property_ops(obj: ModelObject) -> list[AddExtendedProperty]:
+    if not isinstance(obj, Schema | Table | ExternalTable | TableType | AliasType | Sequence | Synonym):
+        return []
+    if not obj.extended_properties:
+        return []
+    if isinstance(obj, Schema):
+        schema, l1_type, l1_name = obj.name, None, None
+    else:
+        l1_map = {
+            Table: "TABLE",
+            ExternalTable: "TABLE",
+            TableType: "TYPE",
+            AliasType: "TYPE",
+            Sequence: "SEQUENCE",
+            Synonym: "SYNONYM",
+        }
+        schema, l1_type, l1_name = obj.schema, l1_map[type(obj)], obj.name
+
+    def sort_key(p: ExtendedProperty) -> tuple[str, str, str]:
+        return (p.level2_type or "", fold(p.level2_name or ""), fold(p.name))
+
+    return [
+        AddExtendedProperty(schema, p.name, p.value, l1_type, l1_name, p.level2_type, p.level2_name)
+        for p in sorted(obj.extended_properties, key=sort_key)
+    ]
+
+
 def _statement(op: Operation) -> str:
     match op:
         case CreateSchema():
@@ -706,6 +764,48 @@ def _statement(op: Operation) -> str:
                 return f"{head} (SYSTEM_VERSIONING = OFF)"
             assert op.history_schema is not None and op.history_table is not None  # checked by the class
             return f"{head} ({_versioning_on(op.history_schema, op.history_table, op.retention)})"
+        case SetChangeTracking():
+            head = f"ALTER TABLE {qualified(op.schema, op.table)}"
+            if not op.enabled:
+                return f"{head} DISABLE CHANGE_TRACKING"
+            flag = "ON" if op.track_columns_updated else "OFF"
+            return f"{head} ENABLE CHANGE_TRACKING WITH (TRACK_COLUMNS_UPDATED = {flag})"
+        case AddExtendedProperty():
+            args = _ext_prop_args(
+                op.schema, op.name, op.value, op.obj_type, op.obj_name, op.level2_type, op.level2_name
+            )
+            return f"EXEC sys.sp_addextendedproperty {args}"
+        case UpdateExtendedProperty():
+            args = _ext_prop_args(
+                op.schema, op.name, op.value, op.obj_type, op.obj_name, op.level2_type, op.level2_name
+            )
+            return f"EXEC sys.sp_updateextendedproperty {args}"
+        case DropExtendedProperty():
+            args = _ext_prop_args(
+                op.schema, op.name, None, op.obj_type, op.obj_name, op.level2_type, op.level2_name
+            )
+            return f"EXEC sys.sp_dropextendedproperty {args}"
+        case AlterConstraintState():
+            wc = "" if op.with_check is None else (" WITH CHECK" if op.with_check else " WITH NOCHECK")
+            action = "CHECK" if op.check else "NOCHECK"
+            target = "ALL" if op.name is None else quote(op.name)
+            return f"ALTER TABLE {qualified(op.schema, op.table)}{wc} {action} CONSTRAINT {target}"
+        case AlterTriggerState():
+            verb = "ENABLE" if op.enabled else "DISABLE"
+            target = "ALL" if op.name is None else qualified(op.schema, op.name)
+            return f"{verb} TRIGGER {target} ON {qualified(op.schema, op.table)}"
+        case AlterIndexState():
+            target = "ALL" if op.name is None else quote(op.name)
+            if op.action == "DISABLE":
+                return f"ALTER INDEX {target} ON {qualified(op.schema, op.table)} DISABLE"
+            if op.all_partitions:
+                part = " PARTITION = ALL"
+            elif op.partition_number is not None:
+                part = f" PARTITION = {_int(op.partition_number)}"
+            else:
+                part = ""
+            opts = _with(op.options, op.exec_options)
+            return f"ALTER INDEX {target} ON {qualified(op.schema, op.table)} REBUILD{part}{opts}"
         case MaskColumn():
             head = f"ALTER TABLE {qualified(op.schema, op.table)} ALTER COLUMN {quote(op.column)}"
             return f"{head} ADD {_masked(op.function)}"
@@ -728,9 +828,11 @@ def emit_object_file(obj: ModelObject) -> str:
     A table file is CREATE TABLE (columns with their DEFAULT constraints, then PRIMARY KEY,
     UNIQUE, CHECK and FOREIGN KEY constraints, then PERIOD FOR SYSTEM_TIME and, after the body,
     ON [scheme]([column]) for a partitioned table and WITH (SYSTEM_VERSIONING = ON (HISTORY_TABLE
-    = ...)) for a temporal table), then one GO and one CREATE INDEX batch for each index. Every
-    other file is one statement. parse_object_file reads the text back as an equal object when the
-    path is names.path_for() of the object.
+    = ...)) for a temporal table), then one GO and one CREATE INDEX batch for each index, optional
+    ENABLE CHANGE_TRACKING, and optional EXEC sys.sp_addextendedproperty batches. Every other file
+    is its CREATE statement plus optional EXEC sys.sp_addextendedproperty batches.
+    parse_object_file reads the text back as an equal object when the path is names.path_for() of
+    the object.
     """
     if isinstance(obj, Table):
         separator = "\n" + _INDENT
@@ -738,8 +840,15 @@ def emit_object_file(obj: ModelObject) -> str:
         batches += [
             _create_index(obj.schema, obj.name, i, (), separator) for i in _ordered_indexes(obj.indexes)
         ]
+        if obj.change_tracking is not None:
+            batches.append(
+                _statement(
+                    SetChangeTracking(obj.schema, obj.name, True, obj.change_tracking.track_columns_updated)
+                )
+            )
     else:
         batches = [_create(obj)]
+    batches += [_statement(prop_op) for prop_op in _obj_extended_property_ops(obj)]
     return "\nGO\n".join(batch + ";" for batch in batches) + "\n"
 
 
@@ -770,23 +879,29 @@ def emit_create_script(model: Model) -> list[str]:
 
     def alone(table: Table) -> Table:
         kept = tuple(c for c in table.constraints if not isinstance(c, ForeignKey))
-        return replace(table, constraints=kept, indexes=())
+        return replace(table, constraints=kept, indexes=(), change_tracking=None, extended_properties=())
 
     tables = of(Table)
     operations: list[Operation] = [
-        *(CreateSchema(schema) for schema in of(Schema)),
+        *(CreateSchema(replace(schema, extended_properties=())) for schema in of(Schema)),
         *(CreatePartitionFunction(pf) for pf in of(PartitionFunction)),
         *(CreatePartitionScheme(ps) for ps in of(PartitionScheme)),
         *(CreateExternalDataSource(ds) for ds in of(ExternalDataSource)),
         *(CreateExternalFileFormat(ff) for ff in of(ExternalFileFormat)),
-        *(CreateType(alias) for alias in of(AliasType)),
-        *(CreateType(table_type) for table_type in of(TableType)),
-        *(CreateSequence(sequence) for sequence in of(Sequence)),
+        *(CreateType(replace(alias, extended_properties=())) for alias in of(AliasType)),
+        *(CreateType(replace(table_type, extended_properties=())) for table_type in of(TableType)),
+        *(CreateSequence(replace(sequence, extended_properties=())) for sequence in of(Sequence)),
         *(CreateTable(alone(table)) for table in tables),
         *(CreateIndex(t.schema, t.name, index) for t in tables for index in _ordered_indexes(t.indexes)),
         *(AddConstraint(t.schema, t.name, key) for t in tables for key in foreign_keys(t)),
-        *(CreateExternalTable(et) for et in of(ExternalTable)),
-        *(CreateSynonym(synonym) for synonym in of(Synonym)),
+        *(
+            SetChangeTracking(t.schema, t.name, True, t.change_tracking.track_columns_updated)
+            for t in tables
+            if t.change_tracking is not None
+        ),
+        *(CreateExternalTable(replace(et, extended_properties=())) for et in of(ExternalTable)),
+        *(CreateSynonym(replace(synonym, extended_properties=())) for synonym in of(Synonym)),
+        *(prop_op for obj in model.values() for prop_op in _obj_extended_property_ops(obj)),
     ]
     return [emit_operation(op) for op in operations]
 

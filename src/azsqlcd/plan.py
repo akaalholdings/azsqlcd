@@ -874,6 +874,42 @@ def module_files(files: Mapping[str, bytes]) -> dict[str, ModuleFile]:
     return found
 
 
+def step_batches(
+    bundle: Bundle,
+    unit: Unit,
+    *,
+    env_vars: Mapping[str, str] | None = None,
+    env_name: str = "",
+) -> dict[str, tuple[str, ...]]:
+    """step id -> ordered batch texts for every batch and deploy_module step of the unit."""
+    batches: dict[str, tuple[str, ...]] = {}
+    parsed: dict[str, Migration] = {}
+    for step in unit.steps:
+        path, migration, number = step.path, step.migration, step.batch
+        if step.kind == "deploy_module" and path is not None:
+            module = modules.read_module(path, bundle.files[path])
+            batches[step.id] = tuple(
+                resolve_env_vars(part, env_vars, env_name=env_name, where=path)
+                if env_vars is not None
+                else part
+                for part in module.all_batches
+            )
+        elif step.kind == "batch" and path is not None and migration is not None and number is not None:
+            if migration not in parsed:
+                raw = _utf8(bundle.files, path, "MIGRATION_INVALID")
+                parsed[migration] = chain.parse_migration(raw, migration)
+            text = parsed[migration].batches[number - 1].text
+            resolved = (
+                resolve_env_vars(text, env_vars, env_name=env_name, where=path)
+                if env_vars is not None
+                else text
+            )
+            batches[step.id] = (resolved,)
+        elif step.kind in ("batch", "deploy_module"):
+            raise ValueError(f"step {step.id} does not name its text")
+    return batches
+
+
 def step_texts(
     bundle: Bundle,
     unit: Unit,
@@ -881,31 +917,11 @@ def step_texts(
     env_vars: Mapping[str, str] | None = None,
     env_name: str = "",
 ) -> dict[str, str]:
-    """step id -> the exact batch text, for every batch and deploy_module step of the unit."""
-    texts: dict[str, str] = {}
-    parsed: dict[str, Migration] = {}
-    for step in unit.steps:
-        path, migration, number = step.path, step.migration, step.batch
-        if step.kind == "deploy_module" and path is not None:
-            text = modules.read_module(path, bundle.files[path]).text
-            texts[step.id] = (
-                resolve_env_vars(text, env_vars, env_name=env_name, where=path)
-                if env_vars is not None
-                else text
-            )
-        elif step.kind == "batch" and path is not None and migration is not None and number is not None:
-            if migration not in parsed:
-                raw = _utf8(bundle.files, path, "MIGRATION_INVALID")
-                parsed[migration] = chain.parse_migration(raw, migration)
-            text = parsed[migration].batches[number - 1].text
-            texts[step.id] = (
-                resolve_env_vars(text, env_vars, env_name=env_name, where=path)
-                if env_vars is not None
-                else text
-            )
-        elif step.kind in ("batch", "deploy_module"):
-            raise ValueError(f"step {step.id} does not name its text")
-    return texts
+    """step id -> the exact main batch text, for every batch and deploy_module step of the unit."""
+    return {
+        step_id: parts[0]
+        for step_id, parts in step_batches(bundle, unit, env_vars=env_vars, env_name=env_name).items()
+    }
 
 
 # ------------------------------------------------------------------ pending work
@@ -1590,15 +1606,17 @@ def _parse_only(
     env_name: str = "",
 ) -> None:
     """Plan step 9: every pending batch and module through parse_check, on a session of its own."""
-    pending: dict[str, tuple[Step, str, int | None]] = {}  # step id -> step, text, line of the text
+    pending: dict[str, tuple[Step, str, int | None]] = {}  # batch key -> step, text, line of the text
     for unit in units:
-        texts = step_texts(bundle, unit, env_vars=env_vars, env_name=env_name)
-        # a module file is one batch, so its text starts at line 1
-        pending |= {
-            step.id: (step, texts[step.id], step.line if step.kind == "batch" else 1)
-            for step in unit.steps
-            if step.id in texts
-        }
+        by_step = step_batches(bundle, unit, env_vars=env_vars, env_name=env_name)
+        for step in unit.steps:
+            if step.id not in by_step:
+                continue
+            line = step.line if step.kind == "batch" else 1
+            parts = by_step[step.id]
+            pending[step.id] = (step, parts[0], line)
+            for idx, extra in enumerate(parts[1:], start=1):
+                pending[f"{step.id}:extra:{idx}"] = (step, extra, line)
     for step, text, line in pending.values():
         if names_parseonly(text):
             raise refused(
@@ -2133,6 +2151,13 @@ def compute_plan(
 
     # step 6: drift
     captured = catalog.capture_modules(cached, list(managed_modules))
+    managed_indexed = [
+        key for key, row in managed_modules.items() if key in captured and "view_indexes" in row.capture
+    ]
+    if managed_indexed:
+        live_vix = catalog.view_indexes(cached, managed_indexed)
+        for key in managed_indexed:
+            captured[key] = {**captured[key], "view_indexes": live_vix.get(key, [])}
     live = {fold(key): capture for key, capture in captured.items()}
     absent = {fold(key) for key in managed_modules if key not in captured}
     tombstoned = {fold(key) for key in work.drops}
@@ -2252,19 +2277,43 @@ def compute_plan(
             objects=legacy,
         )
     # ALTER VIEW drops every index of the view, and CREATE OR ALTER VIEW is that ALTER when the
-    # view exists. No read-back and no capture would show the loss. So a managed view that has an
-    # index is never altered and never unbound: the release is refused. A view that the release
-    # creates has no index to lose (step 5 refused a name that is taken); a drop is a tombstone.
+    # view exists. When a WITH SCHEMABINDING view file declares all of its live indexes after GO,
+    # the runner recreates them in the same transaction; any undeclared live index is still refused.
     altered_views = sorted(
         key
         for key in {*(c.key for c in work.module_changes if c.action != "create"), *work.unbinds}
         if names.parse_object_key(key)[0] == "VIEW"
     )
-    if len(altered_views) > 1:
+    in_release_mods = module_files(bundle.files) if altered_views else {}
+    unbound_folded = {fold(k) for k in work.unbinds}
+    declared_indexed = [
+        key
+        for key in altered_views
+        if fold(key) not in unbound_folded
+        and key in in_release_mods
+        and bool(in_release_mods[key].view_indexes)
+    ]
+    plain_altered = [key for key in altered_views if key not in declared_indexed]
+    if len(plain_altered) > 1:
         with_index = {fold(key) for key in catalog.indexed_views(cached)}
-        indexed = [key for key in altered_views if fold(key) in with_index]
+        indexed = [key for key in plain_altered if fold(key) in with_index]
     else:
-        indexed = [key for key in altered_views if catalog.has_index(cached, key)]
+        indexed = [key for key in plain_altered if catalog.has_index(cached, key)]
+    if declared_indexed:
+        live_ix = catalog.view_indexes(cached, declared_indexed)
+        for key in declared_indexed:
+            mod = in_release_mods[key]
+            declared_names = {fold(n) for n in mod.view_index_names}
+            live_names = {fold(ix["name"]) for ix in live_ix.get(key, [])}
+            if not live_names <= declared_names:
+                indexed.append(key)
+            else:
+                notes.append(
+                    f"REBUILD_INDEXED_VIEW {key}: ALTER VIEW drops and recreates "
+                    f"{len(mod.view_indexes)} declared index(es) in the same transaction "
+                    "(holds a schema modification lock)"
+                )
+    indexed = sorted(set(indexed))
     if indexed:
         raise refused(
             "INDEXED_VIEW",

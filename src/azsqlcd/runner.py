@@ -903,18 +903,25 @@ def _refresh_sql(key: str) -> str:
     return f"EXEC sys.sp_refreshsqlmodule @name = {state.literal(names.qualified(schema, name))};"
 
 
-def _refuse_indexed_view(run: _Run, key: str) -> None:
+def _refuse_indexed_view(run: _Run, key: str, declared_indexes: Collection[str] = ()) -> None:
     """Before an ALTER of a view (a module step of a view that exists, an unbind): ALTER VIEW drops
-    every index of the view, and nothing that the tool reads back would show the loss. The plan
-    refuses an indexed view that the release alters; this is the same rule for an index that a
-    batch of this unit of work created after the plan."""
-    if names.parse_object_key(key)[0] == "VIEW" and catalog.has_index(run.db, key):
-        raise failed(
-            "INDEXED_VIEW",
-            f"{key} has an index, and the next step alters the view. ALTER VIEW drops every index of a "
-            "view, so the step was not sent",
-            object=key,
-        )
+    every index of the view. When the view file declares all live indexes (declared_indexes), the
+    runner recreates them in the same transaction; any undeclared live index is refused."""
+    if names.parse_object_key(key)[0] != "VIEW":
+        return
+    if declared_indexes:
+        live_ix = catalog.view_indexes(run.db, [key]).get(key, [])
+        declared = {fold(name) for name in declared_indexes}
+        if all(fold(ix["name"]) in declared for ix in live_ix):
+            return
+    elif not catalog.has_index(run.db, key):
+        return
+    raise failed(
+        "INDEXED_VIEW",
+        f"{key} has an index, and the next step alters the view. ALTER VIEW drops every index of a "
+        "view, so the step was not sent",
+        object=key,
+    )
 
 
 def _unbind(run: _Run, step: Step, sent: _Sent) -> None:
@@ -987,14 +994,14 @@ def _send_steps(run: _Run, unit: Unit, sent: _Sent) -> None:
     """Design (d): the steps of the unit in the order of the plan, the guard after each one."""
     job = run.job
     env_vars = job.config.env[job.env].vars_map if job.env in job.config.env else {}
-    texts = plan.step_texts(job.bundle, unit, env_vars=env_vars, env_name=job.env)
+    by_step = plan.step_batches(job.bundle, unit, env_vars=env_vars, env_name=job.env)
     for step in unit.steps:
         if step.kind == "readback":
             continue
         run.step = step.id
         if step.kind == "batch":
             sent.options_asserted = False  # a batch can hold a SET statement
-            _send(run, step.id, texts[step.id])
+            _send(run, step.id, by_step[step.id][0])
             sent.migrations[_have(step.migration)] = step.sha256
         elif step.kind == "deploy_module":
             # CREATE OR ALTER stores the module with the ANSI_NULLS and QUOTED_IDENTIFIER of the
@@ -1003,9 +1010,13 @@ def _send_steps(run: _Run, unit: Unit, sent: _Sent) -> None:
                 _recheck_session_options(run)
                 sent.options_asserted = True
             path = _have(step.path)
-            _refuse_indexed_view(run, _have(step.object_key))
-            _send(run, step.id, texts[step.id])
-            sent.modules[_have(step.object_key)] = modules.read_module(path, job.bundle.files[path])
+            module = modules.read_module(path, job.bundle.files[path])
+            _refuse_indexed_view(run, _have(step.object_key), module.view_index_names)
+            parts = by_step[step.id]
+            _send(run, step.id, parts[0])
+            for idx, extra in enumerate(parts[1:], start=1):
+                _send(run, f"{step.id}:extra:{idx}", extra)
+            sent.modules[_have(step.object_key)] = module
         elif step.kind == "unbind":
             _unbind(run, step, sent)
         elif step.kind == "drop_module":
@@ -1183,6 +1194,11 @@ def _snapshot(run: _Run, hooks: TableHooks | None) -> _Snapshot:
     recorded = _have(run.recorded)
     managed = _watched(run)
     live = catalog.capture_modules(run.db, [key for key in managed if _is_module(key)])
+    managed_indexed = [key for key, row in managed.items() if key in live and "view_indexes" in row.capture]
+    if managed_indexed:
+        live_vix = catalog.view_indexes(run.db, managed_indexed)
+        for key in managed_indexed:
+            live[key] = {**live[key], "view_indexes": live_vix.get(key, [])}
     other = sorted(key for key in managed if not _is_module(key))
     drift = hooks.table_drift(run.db, recorded, other) if hooks is not None and other else {}
     return live, drift
@@ -1238,7 +1254,7 @@ def _module_problems(module: ModuleFile, capture: dict[str, Any] | None) -> list
     # the engine does not keep the verb as it was sent: CREATE OR ALTER is stored as CREATE
     definition = capture.get("definition")
     if MODULE_TEXT_READBACK and isinstance(definition, str):
-        if modules.checksum(definition.encode("utf-8")) != modules.stored_checksum(module.text):
+        if modules.checksum(definition.encode("utf-8")) != modules.stored_checksum(module.definition_text):
             problems.append("definition")
     return problems
 
@@ -1250,11 +1266,21 @@ def _read_back(
     module_keys = [key for key in step.keys if _is_module(key)]
     table_keys = [key for key in step.keys if not _is_module(key)]
     live = catalog.capture_modules(run.db, module_keys)
+    indexed_views_sent = [
+        key for key in module_keys if key in sent.modules and bool(sent.modules[key].view_indexes)
+    ]
+    live_view_ix = catalog.view_indexes(run.db, indexed_views_sent) if indexed_views_sent else {}
     problems: list[dict[str, Any]] = []
     for key in module_keys:
         if key not in sent.modules:
             raise RuntimeError(f"the plan reads back {key}, and this unit of work did not send it")
-        found = _module_problems(sent.modules[key], live.get(key))
+        mod = sent.modules[key]
+        found = _module_problems(mod, live.get(key))
+        if mod.view_indexes:
+            live_names = {fold(ix["name"]) for ix in live_view_ix.get(key, [])}
+            declared_names = {fold(name) for name in mod.view_index_names}
+            if live_names != declared_names:
+                found.append("view_indexes")
         if found:
             problems.append({"object": key, "properties": found})
     if problems:
@@ -1265,7 +1291,12 @@ def _read_back(
             f"({', '.join(first['properties'])}; {len(problems)} object(s) in all)",
             objects=problems,
         )
-    captures: Captures = {key: live[key] for key in module_keys}
+    captures: Captures = {}
+    for key in module_keys:
+        cap = dict(live[key])
+        if sent.modules[key].view_indexes:
+            cap["view_indexes"] = live_view_ix.get(key, [])
+        captures[key] = cap
     if table_keys:
         if hooks is None:
             raise RuntimeError("the plan reads back table-class objects, and this run has no table model")

@@ -85,6 +85,7 @@ from azsqlcd.lex import significant, tokenize
 from azsqlcd.model import (
     ON_PRIMARY,
     AliasType,
+    ChangeTracking,
     Check,
     Column,
     Computed,
@@ -92,6 +93,7 @@ from azsqlcd.model import (
     DatabaseObject,
     DefaultConstraint,
     Expression,
+    ExtendedProperty,
     ExternalDataSource,
     ExternalFileFormat,
     ExternalTable,
@@ -251,6 +253,7 @@ def _scopes(
                 tuple(ids["EXTERNAL_DATA_SOURCE"]),
                 tuple(ids["EXTERNAL_FILE_FORMAT"]),
                 tuple(ids["EXTERNAL_TABLE"]),
+                include_extended=include_extended,
             )
         )
     return scopes
@@ -713,6 +716,89 @@ _QUERIES: dict[str, tuple[Callable[[_Scope], str | None], int]] = {
     "synonyms": (_synonyms_sql, 3),
 }
 
+
+def _change_tracking_sql(scope: _Scope) -> str | None:
+    """Tag azsqlcd:read_change_tracking. One row per change-tracked table:
+    (object_id, is_track_columns_updated_on)."""
+    if not (scope.include_extended and (scope.everything or scope.tables)):
+        return None
+    where = "t.[is_ms_shipped] = 0" if scope.everything else _in("t.[object_id]", scope.tables)
+    where += _within(scope, "t.[schema_id]")
+    return (
+        "/* azsqlcd:read_change_tracking */ SELECT ct.[object_id], ct.[is_track_columns_updated_on] "
+        "FROM sys.change_tracking_tables AS ct "
+        f"JOIN sys.tables AS t ON t.[object_id] = ct.[object_id] WHERE {where};"
+    )
+
+
+def _extended_properties_sql(scope: _Scope) -> str | None:
+    """Tag azsqlcd:read_extended_properties. One row per extended property on a table-class object:
+    (kind, schema_name, object_name, level2_type, level2_name, prop_name, prop_value)."""
+    has_any = (
+        scope.everything
+        or scope.tables
+        or scope.schemas
+        or scope.types
+        or scope.sequences
+        or scope.synonyms
+        or scope.external_tables
+    )
+    if not (scope.include_extended and has_any):
+        return None
+    schema_where = "" if scope.everything else f" AND {_in('s.[schema_id]', scope.schemas)}"
+    schema_where += _within(scope, "s.[schema_id]")
+    obj_ids = (*scope.tables, *scope.sequences, *scope.synonyms, *scope.external_tables)
+    obj_where = "o.[is_ms_shipped] = 0" if scope.everything else _in("o.[object_id]", obj_ids)
+    obj_where += _within(scope, "o.[schema_id]")
+    tbl_where = "pt.[is_ms_shipped] = 0" if scope.everything else _in("pt.[object_id]", scope.tables)
+    tbl_where += _within(scope, "pt.[schema_id]")
+    type_where = "ty.[is_user_defined] = 1" if scope.everything else _in("ty.[user_type_id]", scope.types)
+    type_where += _within(scope, "ty.[schema_id]")
+    tt_where = "tt.[is_user_defined] = 1" if scope.everything else _in("tt.[user_type_id]", scope.types)
+    tt_where += _within(scope, "tt.[schema_id]")
+    return (
+        "/* azsqlcd:read_extended_properties */ "
+        "SELECT N'SCHEMA', s.[name], s.[name], CAST(NULL AS nvarchar(20)), CAST(NULL AS nvarchar(128)), "
+        "ep.[name], CAST(ep.[value] AS nvarchar(max)) "
+        "FROM sys.extended_properties AS ep JOIN sys.schemas AS s ON s.[schema_id] = ep.[major_id] "
+        f"WHERE ep.[class] = 3{schema_where} "
+        "UNION ALL SELECT CASE RTRIM(o.[type]) WHEN N'U' THEN N'TABLE' WHEN N'SO' THEN N'SEQUENCE' "
+        "WHEN N'SN' THEN N'SYNONYM' WHEN N'ET' THEN N'EXTERNAL_TABLE' END, "
+        "s.[name], o.[name], CASE WHEN ep.[minor_id] > 0 THEN N'COLUMN' END, c.[name], "
+        "ep.[name], CAST(ep.[value] AS nvarchar(max)) "
+        "FROM sys.extended_properties AS ep JOIN sys.objects AS o ON o.[object_id] = ep.[major_id] "
+        "JOIN sys.schemas AS s ON s.[schema_id] = o.[schema_id] "
+        "LEFT JOIN sys.columns AS c ON c.[object_id] = o.[object_id] AND c.[column_id] = ep.[minor_id] "
+        f"WHERE ep.[class] = 1 AND o.[type] IN (N'U', N'SO', N'SN', N'ET') AND {obj_where} "
+        "UNION ALL SELECT N'TABLE', ps.[name], pt.[name], N'CONSTRAINT', o.[name], "
+        "ep.[name], CAST(ep.[value] AS nvarchar(max)) "
+        "FROM sys.extended_properties AS ep JOIN sys.objects AS o ON o.[object_id] = ep.[major_id] "
+        "JOIN sys.tables AS pt ON pt.[object_id] = o.[parent_object_id] "
+        "JOIN sys.schemas AS ps ON ps.[schema_id] = pt.[schema_id] "
+        f"WHERE ep.[class] = 1 AND o.[type] IN (N'PK', N'UQ', N'F', N'C', N'D') AND {tbl_where} "
+        "UNION ALL SELECT N'TABLE', ps.[name], pt.[name], N'INDEX', i.[name], "
+        "ep.[name], CAST(ep.[value] AS nvarchar(max)) "
+        "FROM sys.extended_properties AS ep JOIN sys.tables AS pt ON pt.[object_id] = ep.[major_id] "
+        "JOIN sys.schemas AS ps ON ps.[schema_id] = pt.[schema_id] "
+        "JOIN sys.indexes AS i ON i.[object_id] = ep.[major_id] AND i.[index_id] = ep.[minor_id] "
+        f"WHERE ep.[class] = 7 AND {tbl_where} "
+        "UNION ALL SELECT N'TYPE', s.[name], ty.[name], CAST(NULL AS nvarchar(20)), "
+        "CAST(NULL AS nvarchar(128)), "
+        "ep.[name], CAST(ep.[value] AS nvarchar(max)) "
+        "FROM sys.extended_properties AS ep JOIN sys.types AS ty ON ty.[user_type_id] = ep.[major_id] "
+        "JOIN sys.schemas AS s ON s.[schema_id] = ty.[schema_id] "
+        f"WHERE ep.[class] = 6 AND {type_where} "
+        "UNION ALL SELECT N'TYPE', s.[name], tt.[name], CASE WHEN ep.[minor_id] > 0 THEN N'COLUMN' END, "
+        "c.[name], ep.[name], CAST(ep.[value] AS nvarchar(max)) "
+        "FROM sys.extended_properties AS ep "
+        "JOIN sys.table_types AS tt ON tt.[type_table_object_id] = ep.[major_id] "
+        "JOIN sys.schemas AS s ON s.[schema_id] = tt.[schema_id] "
+        "LEFT JOIN sys.columns AS c ON c.[object_id] = tt.[type_table_object_id] "
+        "AND c.[column_id] = ep.[minor_id] "
+        f"WHERE ep.[class] = 1 AND {tt_where};"
+    )
+
+
 _EXTENDED_QUERIES: dict[str, tuple[Callable[[_Scope], str | None], int]] = {
     "partition_functions": (_partition_functions_sql, 8),
     "partition_schemes": (_partition_schemes_sql, 4),
@@ -720,6 +806,8 @@ _EXTENDED_QUERIES: dict[str, tuple[Callable[[_Scope], str | None], int]] = {
     "external_file_formats": (_external_file_formats_sql, 10),
     "external_tables": (_external_tables_sql, 11),
     "external_columns": (_external_columns_sql, 12),
+    "change_tracking": (_change_tracking_sql, 2),
+    "extended_properties": (_extended_properties_sql, 7),
 }
 
 
@@ -1273,7 +1361,10 @@ def _retention(period: object, unit: object) -> tuple[int, str] | None:
 
 
 def _tabular(
-    head: tuple[Any, ...], child: dict[str, Rows], part_comp_rows: dict[int, Rows] | None = None
+    head: tuple[Any, ...],
+    child: dict[str, Rows],
+    part_comp_rows: dict[int, Rows] | None = None,
+    change_tracking: ChangeTracking | None = None,
 ) -> _Built:
     """The model object and the capture of one table or table type. ValueError: outside the model."""
     kind, schema, name, temporal_type, ledger, memory, node, edge, external, fulltext = head[1:11]
@@ -1348,8 +1439,19 @@ def _tabular(
             "history_table": history_table,
             "retention": None if retention is None else list(retention),
         }
+    if change_tracking is not None:
+        parts.capture["change_tracking"] = {"track_columns_updated": change_tracking.track_columns_updated}
     table = Table(
-        schema, name, columns, tuple(constraints), tuple(indexes), temporal, heap, table_on, heap_part_comp
+        schema,
+        name,
+        columns,
+        tuple(constraints),
+        tuple(indexes),
+        temporal,
+        heap,
+        table_on,
+        heap_part_comp,
+        change_tracking=change_tracking,
     )
     return table, parts.capture, parts.system_named
 
@@ -1796,6 +1898,9 @@ def read_model(
         for row in found[name]:
             by_parent[row[0]].append(row)
         children[name] = by_parent
+    ct_by_obj: dict[Any, ChangeTracking] = {
+        row[0]: ChangeTracking(flag(row[1])) for row in found["change_tracking"]
+    }
     history: list[tuple[str, str]] = []
     for head in found["tabulars"]:
         child = {name: by_parent[head[0]] for name, by_parent in children.items()}
@@ -1815,11 +1920,12 @@ def read_model(
             outside.add((fold(head[2]), fold(head[3])))
             continue
         pc = part_comp_by_obj.get(head[0])
+        ct = ct_by_obj.get(head[0]) if head[1] == "TABLE" else None
         if not add(
             head[1],
             head[2],
             head[3],
-            lambda head=head, child=child, pc=pc: _tabular(head, child, pc),
+            lambda head=head, child=child, pc=pc, ct=ct: _tabular(head, child, pc, ct),
         ):
             # outside the model, and its constraints still hold their names in the schema
             used = [row[2] for row in child["defaults"]] + [row[1] for row in child["checks"]]
@@ -1888,6 +1994,39 @@ def read_model(
             continue
         objects[key] = Schema(name, None if fold(owner) == "dbo" else owner)
         captures[key] = {"kind": "SCHEMA", "owner": owner}
+
+    if found["extended_properties"]:
+        ep_by_key: dict[str, list[ExtendedProperty]] = defaultdict(list)
+        for kind, schema_name, obj_name, l2_type, l2_name, pname, pvalue in found["extended_properties"]:
+            if kind is None or pname is None:
+                continue
+            okey = names.object_key(str(kind), None if kind == "SCHEMA" else str(schema_name), str(obj_name))
+            ep_by_key[fold(okey)].append(
+                ExtendedProperty(
+                    str(pname),
+                    "" if pvalue is None else str(pvalue),
+                    str(l2_type).upper() if l2_type is not None else None,
+                    str(l2_name) if l2_name is not None else None,
+                )
+            )
+        for key, obj in list(objects.items()):
+            props = ep_by_key.get(fold(key))
+            if not props or not isinstance(
+                obj, Schema | Table | ExternalTable | TableType | AliasType | Sequence | Synonym
+            ):
+                continue
+            ordered = tuple(
+                sorted(props, key=lambda p: (p.level2_type or "", fold(p.level2_name or ""), fold(p.name)))
+            )
+            objects[key] = replace(obj, extended_properties=ordered)
+            captures[key]["extended_properties"] = [
+                {
+                    "name": p.name,
+                    "value": p.value,
+                    **({"level2_type": p.level2_type, "level2_name": p.level2_name} if p.level2_type else {}),
+                }
+                for p in ordered
+            ]
 
     return CatalogRead(
         Model(objects.values()),

@@ -138,13 +138,11 @@ def test_a_statement_with_trailing_tokens_is_rejected(sql: str):
         "UPDATE [sales].[Order] SET [Stat] = 1;",
         "CREATE OR ALTER PROCEDURE [dbo].[p] AS SELECT 1;",
         "CREATE VIEW [dbo].[v] AS SELECT 1 AS [x];",
-        "ALTER INDEX [IX] ON [sales].[Order] REBUILD;",
+        "ALTER INDEX [IX] ON [sales].[Order] REORGANIZE;",
         "DROP VIEW [dbo].[v];",
         "TRUNCATE TABLE [sales].[Order];",
         "GRANT SELECT ON SCHEMA::[sales] TO [reader];",
-        "ALTER TABLE [sales].[Order] SWITCH TO [sales].[OrderArchive];",
         "ALTER TABLE [sales].[Order] REBUILD;",
-        "ALTER TABLE [sales].[Order] ENABLE TRIGGER ALL;",
         "ALTER TABLE [sales].[Order] ADD COLUMN [Note] int NULL;",
         "ALTER TABLE [sales].[Order] DROP [DF_Order_Stat];",
         "EXEC sys.sp_executesql N'DROP TABLE [sales].[Order]';",
@@ -424,7 +422,6 @@ def test_a_refused_feature_is_refused_in_alter_table_as_well():
             "temporal tables",
         ),
         ("ALTER TABLE [dbo].[T] ADD [a] xml COLUMN_SET FOR ALL_SPARSE_COLUMNS;", "column sets"),
-        ("ALTER TABLE [dbo].[T] REBUILD PARTITION = 2 WITH (DATA_COMPRESSION = ROW);", "partitioned tables"),
     ):
         error = rejected(sql)
         assert (error.code, feature in error.message) == ("UNSUPPORTED", True), sql
@@ -982,20 +979,24 @@ def test_create_table_of_a_migration_places_its_keys_as_the_object_file_does():
     assert (error.code, "must be one of its key columns" in error.message) == ("SYNTAX", True)
 
 
-def test_rebuild_of_all_partitions_is_the_rebuild_of_a_partitioned_table_and_one_partition_is_refused():
+def test_rebuild_of_all_partitions_is_the_rebuild_of_a_partitioned_table_and_one_partition_is_recorded():
     operation = parse_statement(
         "ALTER TABLE [sales].[OrderLine] REBUILD PARTITION = ALL WITH (DATA_COMPRESSION = ROW, MAXDOP = 4);"
     )
     assert operation == RebuildTable("sales", "OrderLine", "ROW", (("MAXDOP", "4"),), all_partitions=True)
     assert operation != RebuildTable("sales", "OrderLine", "ROW", (("MAXDOP", "4"),))
     assert "maintenance" in rejected("ALTER TABLE [sales].[OrderLine] REBUILD PARTITION = ALL;").message
-    for sql in (
-        "ALTER TABLE [sales].[OrderLine] REBUILD PARTITION = 3 WITH (DATA_COMPRESSION = ROW);",
-        "ALTER TABLE [sales].[OrderLine] REBUILD PARTITION = ALL "
-        "WITH (DATA_COMPRESSION = ROW ON PARTITIONS (1));",
-    ):
-        error = rejected(sql)
-        assert (error.code, "partitioned tables" in error.message) == ("UNSUPPORTED", True), sql
+    one_part = parse_statement(
+        "ALTER TABLE [sales].[OrderLine] REBUILD PARTITION = 3 WITH (DATA_COMPRESSION = ROW);"
+    )
+    assert one_part == RebuildTable("sales", "OrderLine", "ROW", partition_number=3)
+    assert (
+        rejected(
+            "ALTER TABLE [sales].[OrderLine] REBUILD PARTITION = ALL "
+            "WITH (DATA_COMPRESSION = ROW ON PARTITIONS (1));"
+        ).code
+        == "SYNTAX"
+    )
     assert (
         rejected("ALTER TABLE [sales].[OrderLine] REBUILD PARTITION ALL WITH (DATA_COMPRESSION = ROW);").code
         == "SYNTAX"
@@ -1005,18 +1006,6 @@ def test_rebuild_of_all_partitions_is_the_rebuild_of_a_partitioned_table_and_one
 @pytest.mark.parametrize(
     ("sql", "code"),
     [
-        (
-            "CREATE PARTITION FUNCTION [PF_OrderYear] (date) AS RANGE RIGHT FOR VALUES ('2026-01-01');",
-            "UNSUPPORTED",
-        ),
-        (
-            "CREATE PARTITION SCHEME [PS_OrderYear] AS PARTITION [PF_OrderYear] ALL TO ([PRIMARY]);",
-            "UNSUPPORTED",
-        ),
-        ("ALTER PARTITION FUNCTION [PF_OrderYear]() SPLIT RANGE ('2027-01-01');", "SYNTAX"),
-        ("ALTER PARTITION SCHEME [PS_OrderYear] NEXT USED [PRIMARY];", "SYNTAX"),
-        ("DROP PARTITION SCHEME [PS_OrderYear];", "SYNTAX"),
-        ("ALTER TABLE [sales].[OrderLine] SWITCH PARTITION 1 TO [sales].[OrderLineOld];", "SYNTAX"),
         ("ALTER TABLE [sales].[OrderLine] SPLIT RANGE ('2027-01-01');", "SYNTAX"),
         ("TRUNCATE TABLE [sales].[OrderLine] WITH (PARTITIONS (1));", "SYNTAX"),
         (
@@ -1027,7 +1016,6 @@ def test_rebuild_of_all_partitions_is_the_rebuild_of_a_partitioned_table_and_one
         ("ALTER TABLE [sales].[OrderLine] DROP CONSTRAINT [PK] WITH (MOVE TO [PRIMARY]);", "SYNTAX"),
     ],
 )
-def test_a_partition_function_a_scheme_and_a_partition_operation_are_no_model_statements(sql: str, code: str):
-    """Functions and schemes are prerequisites that a DBA owns; SPLIT, MERGE, SWITCH and a move by
-    DROP_EXISTING or MOVE TO are operations. None of them is in the closed grammar."""
+def test_unmodelled_partition_operations_are_refused(sql: str, code: str):
+    """TRUNCATE WITH PARTITIONS and moves by DROP_EXISTING or MOVE TO are outside the closed grammar."""
     assert rejected(sql).code == code

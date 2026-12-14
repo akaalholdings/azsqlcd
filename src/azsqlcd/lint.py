@@ -208,23 +208,19 @@ _MODEL_WORDS = frozenset(
     "REFERENCES CASCADE NO ACTION SET DELETE UPDATE FOR REPLICATION IDENTITY COLLATE SPARSE PERSISTED "
     "ROWGUIDCOL FILESTREAM COLUMN_SET MASKED ENCRYPTED GENERATED ALWAYS AS ROW START END HIDDEN NEXT "
     "VALUE INCLUDE WHERE AND OR IS IN LIKE BETWEEN ORDER ASC DESC AUTHORIZATION FROM INCREMENT BY "
-    "MINVALUE MAXVALUE CYCLE CACHE RESTART TEXTIMAGE_ON FILESTREAM_ON PRECISION VARYING FILLFACTOR "
-    "PARTITION FUNCTION SCHEME RANGE LEFT RIGHT ALL TO SPLIT MERGE USED SWITCH EXTERNAL DATA SOURCE "
-    "FILE FORMAT LOCATION DATABASE_NAME CREDENTIAL SHARD_MAP_NAME PUSHDOWN".split()
+    "MINVALUE MAXVALUE CYCLE CACHE RESTART TEXTIMAGE_ON FILESTREAM_ON PRECISION VARYING FILLFACTOR".split()
 )
 # The words of the list after which a name can start.
 _MODEL_NAME_AFTER = frozenset(
     "ADD DROP TABLE INDEX SEQUENCE SCHEMA TYPE SYNONYM COLUMN CONSTRAINT EXISTS ON REFERENCES FOR COLLATE AS "
-    "FROM AUTHORIZATION DEFAULT WHERE AND OR NOT TEXTIMAGE_ON FILESTREAM_ON "
-    "FUNCTION SCHEME PARTITION TO USED SOURCE FORMAT CREDENTIAL".split()
+    "FROM AUTHORIZATION DEFAULT WHERE AND OR NOT TEXTIMAGE_ON FILESTREAM_ON".split()
 )
 # The reserved words of the list. In the place of a name they are the keyword (ADD CONSTRAINT,
 # ON DELETE); any other word there is a name (ADD [Value] and ADD Value are one column).
 _MODEL_RESERVED = frozenset(
-    "ADD ALTER AND AS AUTHORIZATION BETWEEN BY CASCADE CHECK CLUSTERED COLLATE COLUMN CONSTRAINT DATA "
-    "DEFAULT DELETE DROP EXISTS EXTERNAL FILE FOR FOREIGN FORMAT FROM FUNCTION IF IN INDEX IS KEY LIKE "
-    "NOCHECK NONCLUSTERED NOT NULL ON OR ORDER PARTITION PRIMARY RANGE REFERENCES SCHEME SET SOURCE TABLE "
-    "TO UNIQUE UPDATE USED VALUES WHERE WITH".split()
+    "ADD ALTER AND AS AUTHORIZATION BETWEEN BY CASCADE CHECK CLUSTERED COLLATE COLUMN CONSTRAINT DEFAULT "
+    "DELETE DROP EXISTS FOR FOREIGN FROM IF IN INDEX IS KEY LIKE NOCHECK NONCLUSTERED NOT NULL ON OR ORDER "
+    "PRIMARY REFERENCES SCHEMA SET TABLE UNIQUE UPDATE VALUES WHERE WITH".split()
 )
 # '(' and ')' are read apart; ';' ends the statement.
 _MODEL_OPS = frozenset(", . = < > <= >= <> != !< !> + - * / % & | ^ ~".split())
@@ -246,7 +242,10 @@ _MODEL_NO_GROUP = frozenset(
         "CREATE SCHEMA",
         "CREATE SYNONYM",
         "ALTER SEQUENCE",
+        "ENABLE TRIGGER",
+        "DISABLE TRIGGER",
         "EXEC sp_rename",
+        "EXEC sp_extendedproperty",
     }
 )
 # ALTER TABLE ... SET (SYSTEM_VERSIONING = ...) is read whole (system_versioning): the closed rule
@@ -892,6 +891,9 @@ class _Classifier:
                     statement = "CREATE EXTERNAL FILE FORMAT"
                 elif w2 == "TABLE":
                     statement = "CREATE EXTERNAL TABLE"
+        elif w0 == "ALTER" and w1 == "INDEX":
+            statement = "ALTER INDEX"
+            action = self.alter_index(mode, created)
         elif w0 == "ALTER" and w1 == "SEQUENCE":
             statement = "ALTER SEQUENCE"
         elif w0 == "ALTER" and w1 == "PARTITION":
@@ -908,6 +910,13 @@ class _Classifier:
         elif w0 == "ALTER" and w1 == "TABLE":
             statement = "ALTER TABLE"
             action = self.alter_table(mode, created)
+        elif w0 in ("ENABLE", "DISABLE") and w1 == "TRIGGER":
+            statement = f"{w0} TRIGGER"
+            # ENABLE | DISABLE TRIGGER [name] | ALL ON [schema].[table]
+            j = 3 if self.word(2) == "ALL" else _dotted(self.sig, 2)[1]
+            if self.word(j) != "ON" or not _dotted(self.sig, j + 1)[0]:
+                self.outside = True
+                self.report("MODEL_STATEMENT", 0, f"{w0} TRIGGER ...: {_MODEL_HINT}")
         elif w0 == "DROP" and w1 == "PARTITION" and self.word(2) in ("FUNCTION", "SCHEME"):
             statement = f"DROP PARTITION {self.word(2)}"
         elif w0 == "DROP" and w1 == "EXTERNAL":
@@ -929,7 +938,8 @@ class _Classifier:
             self.drop(w1, mode, created)
         elif w0 in _EXEC:
             procedure, j = _dotted(self.sig, 1)
-            if tuple(p.casefold() for p in procedure) in (("sp_rename",), ("sys", "sp_rename")):
+            folded_proc = tuple(p.casefold() for p in procedure)
+            if folded_proc in (("sp_rename",), ("sys", "sp_rename")):
                 statement = "EXEC sp_rename"
 
                 # the old name: the first argument, a literal (the closed grammar has no other form)
@@ -938,6 +948,15 @@ class _Classifier:
                     self.item("RENAME", _show(old), 0)
                 else:
                     self.unreadable(0)
+            elif folded_proc in (
+                ("sp_addextendedproperty",),
+                ("sys", "sp_addextendedproperty"),
+                ("sp_updateextendedproperty",),
+                ("sys", "sp_updateextendedproperty"),
+                ("sp_dropextendedproperty",),
+                ("sys", "sp_dropextendedproperty"),
+            ):
+                statement = "EXEC sp_extendedproperty"
         if not statement:
             self.report("MODEL_STATEMENT", 0, f"{self.sig[0].text} ...: {_MODEL_HINT}")
             return "", ()
@@ -957,18 +976,70 @@ class _Classifier:
         if table and mode == "tx" and not any(_same(_show(table), other) for other in created):
             self.may_lock.append(_show(table))
 
+    def alter_index(self, mode: str, created: Collection[str]) -> int:
+        """ALTER INDEX [name]|ALL ON [s].[t] DISABLE | REBUILD [PARTITION = ALL|<n>] [WITH (...)]."""
+        j = 3 if self.word(2) == "ALL" else _dotted(self.sig, 2)[1]
+        if self.word(j) != "ON":
+            self.outside = True
+            self.report("MODEL_STATEMENT", j, f"ALTER INDEX ...: {_MODEL_HINT}")
+            return -1
+        table, k = _dotted(self.sig, j + 1)
+        if not table:
+            self.unreadable(0)
+            return -1
+        act = self.word(k)
+        if act == "DISABLE":
+            self.ends_at(k)
+            return k
+        if act == "REBUILD":
+            self.long_lock(table, mode, created)
+            m = k + 1
+            if (
+                self.word(m) == "PARTITION"
+                and self.op(m + 1, "=")
+                and (self.word(m + 2) == "ALL" or self.kind(m + 2) == "number")
+            ):
+                m += 3
+            self.rebuild_words = range(k, m)
+            if self.word(m) == "WITH":
+                end = self.close(m + 1)
+                if end is None:
+                    self.outside = True
+                    self.report("MODEL_STATEMENT", k, f"ALTER INDEX ... REBUILD: {_MODEL_HINT}")
+                    return k
+                self.ends_at(end)
+            else:
+                self.ends_at(m - 1)
+            return k
+        self.outside = True
+        self.report(
+            "MODEL_STATEMENT", k, f"ALTER INDEX ... {self.sig[min(k, len(self.sig) - 1)].text}: {_MODEL_HINT}"
+        )
+        return -1
+
     def alter_table(self, mode: str, created: Collection[str]) -> int:
-        """ALTER TABLE: ADD, ALTER COLUMN, DROP, REBUILD or SET. Returns the index of that action word."""
+        """ALTER TABLE: ADD, ALTER COLUMN, DROP, REBUILD, CHECK/NOCHECK, ENABLE/DISABLE or SET."""
         table, j = _dotted(self.sig, 2)
         if not table:
             self.unreadable(0)
             return -1
-        nocheck = False
+        with_check: bool | None = None
         if self.word(j) == "WITH" and self.word(j + 1) in ("CHECK", "NOCHECK"):
-            nocheck = self.word(j + 1) == "NOCHECK"
+            with_check = self.word(j + 1) == "CHECK"
             j += 2
+        nocheck = with_check is False
         action = self.word(j)
-        if action == "ADD":
+        if action in ("CHECK", "NOCHECK") and self.word(j + 1) == "CONSTRAINT":
+            if with_check is True and action == "NOCHECK":
+                self.outside = True
+                self.report("MODEL_STATEMENT", j, "WITH CHECK cannot be combined with NOCHECK CONSTRAINT")
+            elif with_check is True and action == "CHECK":
+                self.long_lock(table, mode, created)
+            if self.word(j + 2) != "ALL" and self.kind(j + 2) not in _IDENT:
+                self.unreadable(j + 2)
+            else:
+                self.ends_at(j + 2)
+        elif action == "ADD":
             # the engine reads every row for a key; for CHECK and FOREIGN KEY unless WITH NOCHECK
             locking = (
                 ("PRIMARY", "UNIQUE") if nocheck else ("PRIMARY", "UNIQUE", "CHECK", "FOREIGN", "REFERENCES")
@@ -993,6 +1064,29 @@ class _Classifier:
             self.rebuild(table, j, mode, created)
         elif action == "SWITCH":
             self.long_lock(table, mode, created)
+        elif action in ("ENABLE", "DISABLE") and self.word(j + 1) == "CHANGE_TRACKING":
+            if action == "ENABLE" and self.word(j + 2) == "WITH":
+                end = self.close(j + 3)
+                ok = (
+                    end == j + 7
+                    and self.word(j + 4) == "TRACK_COLUMNS_UPDATED"
+                    and self.op(j + 5, "=")
+                    and self.word(j + 6) in ("ON", "OFF")
+                )
+                if not ok or end is None:
+                    self.outside = True
+                    self.report(
+                        "MODEL_STATEMENT", j, f"ALTER TABLE ... ENABLE CHANGE_TRACKING: {_MODEL_HINT}"
+                    )
+                else:
+                    self.ends_at(end)
+            else:
+                self.ends_at(j + 1)
+        elif action in ("ENABLE", "DISABLE") and self.word(j + 1) == "TRIGGER":
+            if self.word(j + 2) != "ALL" and self.kind(j + 2) not in _IDENT:
+                self.unreadable(j + 2)
+            else:
+                self.ends_at(j + 2)
         elif action == "SET":
             self.system_versioning(table, j)
         else:
@@ -1287,6 +1381,7 @@ class _Classifier:
                             and self.word(j + 1) == "RANGE"
                         )
                     )
+                    or (w in ("ENABLE", "DISABLE") and self.word(j + 1) == "TRIGGER")
                     or (w in ("UPDATE", "DELETE") and not self.fk_action(j))  # ON DELETE CASCADE
                     or (
                         w == "SET" and not self.fk_action(j - 1) and statement != "ALTER EXTERNAL DATA SOURCE"
@@ -1322,8 +1417,43 @@ class _Classifier:
         '(' has a place after a word or a name only (a type, a column list, an option list); in a
         DROP only after WITH; in a statement of _MODEL_NO_GROUP nowhere.
         """
-        rename = statement == "EXEC sp_rename"
+        rename = statement in ("EXEC sp_rename", "EXEC sp_extendedproperty")
         act = self.word(action) if action >= 0 else ""
+        words = _MODEL_WORDS
+        name_after = _MODEL_NAME_AFTER
+        reserved = _MODEL_RESERVED
+        if "PARTITION" in statement:
+            words = words | frozenset(
+                "PARTITION FUNCTION SCHEME RANGE LEFT RIGHT ALL TO SPLIT MERGE NEXT USED".split()
+            )
+            name_after = name_after | frozenset("PARTITION FUNCTION SCHEME TO USED".split())
+            reserved = reserved | frozenset("PARTITION FUNCTION SCHEME RANGE ALL TO USED".split())
+        elif "EXTERNAL" in statement:
+            words = words | frozenset(
+                "EXTERNAL DATA SOURCE FILE FORMAT LOCATION DATABASE_NAME CREDENTIAL "
+                "SHARD_MAP_NAME PUSHDOWN".split()
+            )
+            name_after = name_after | frozenset("SOURCE FORMAT CREDENTIAL".split())
+            reserved = reserved | frozenset("EXTERNAL DATA SOURCE FILE FORMAT".split())
+        elif statement in ("ENABLE TRIGGER", "DISABLE TRIGGER"):
+            words = words | frozenset("TRIGGER ALL".split())
+            name_after = name_after | frozenset("TRIGGER".split())
+            reserved = reserved | frozenset("TRIGGER ALL".split())
+        elif statement == "ALTER INDEX":
+            words = words | frozenset("DISABLE REBUILD ALL".split())
+            reserved = reserved | frozenset("DISABLE REBUILD ALL".split())
+        elif statement == "ALTER TABLE":
+            if act == "SWITCH":
+                words = words | frozenset("SWITCH PARTITION TO".split())
+                name_after = name_after | frozenset("TO".split())
+                reserved = reserved | frozenset("SWITCH PARTITION TO".split())
+            elif act in ("ENABLE", "DISABLE"):
+                words = words | frozenset("ENABLE DISABLE CHANGE_TRACKING TRIGGER ALL".split())
+                name_after = name_after | frozenset("TRIGGER".split())
+                reserved = reserved | frozenset("CHANGE_TRACKING TRIGGER ALL".split())
+            elif act in ("CHECK", "NOCHECK"):
+                words = words | frozenset("ALL".split())
+                reserved = reserved | frozenset("ALL".split())
         with_only = statement == "DROP INDEX" or act == "DROP"
         # the names that are columns with a type after them: ADD c int, ALTER COLUMN c int
         typed = {"ADD": ("ADD", ","), "ALTER": ("COLUMN",)}.get(act, ())
@@ -1362,8 +1492,8 @@ class _Classifier:
                 w = self.word(j)  # '' for a quoted identifier: never a keyword
                 if state == "dot":
                     state = ""
-                elif w in (_MODEL_RESERVED if state == "name" else _MODEL_WORDS):
-                    state, opener = ("name" if w in _MODEL_NAME_AFTER else ""), w
+                elif w in (reserved if state == "name" else words):
+                    state, opener = ("name" if w in name_after else ""), w
                     if w == "DEFAULT" and self.word(j - 1) == "SET":
                         state = ""  # ON DELETE SET DEFAULT is the whole action: no expression follows
                 elif state == "name":

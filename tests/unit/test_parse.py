@@ -66,6 +66,8 @@ LATER_FIELDS = frozenset(
         "all_partitions",
         "partition_compressions",
         "partition_number",
+        "change_tracking",
+        "extended_properties",
     }
 )
 

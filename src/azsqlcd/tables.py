@@ -622,6 +622,30 @@ class Hooks:
             return None
         return found
 
+    def _needs_extended(self, keys: Collection[str], recorded: State | None = None) -> bool:
+        for key in keys:
+            obj = self.model.get(key)
+            if obj is not None:
+                if isinstance(obj, Table) and obj.change_tracking is not None:
+                    return True
+                if getattr(obj, "extended_properties", ()):
+                    return True
+                if obj.kind in (
+                    "PARTITION_FUNCTION",
+                    "PARTITION_SCHEME",
+                    "EXTERNAL_DATA_SOURCE",
+                    "EXTERNAL_FILE_FORMAT",
+                    "EXTERNAL_TABLE",
+                ):
+                    return True
+            if recorded is not None:
+                row = next((r for k, r in recorded.objects.items() if fold(k) == fold(key)), None)
+                if row is not None and (
+                    "change_tracking" in row.capture or "extended_properties" in row.capture
+                ):
+                    return True
+        return False
+
     def table_drift(
         self, session: Session, state: State, keys: Collection[str]
     ) -> dict[str, list[Difference]]:
@@ -640,7 +664,7 @@ class Hooks:
         """
         if not keys:
             return {}
-        found = catalog_tables.read_model(session, keys)
+        found = catalog_tables.read_model(session, keys, include_extended=self._needs_extended(keys, state))
         live = {fold(key): capture for key, capture in found.captures.items()}
         outside = {fold(item.object_key) for item in found.unsupported}
         engine_named: dict[str, list[SystemNamed]] = defaultdict(list)
@@ -983,7 +1007,7 @@ class Hooks:
             raise ValueError("read_back was given another release than the one of these hooks")
         if through is not None:
             self._refuse_later_changes(keys, through)
-        found = catalog_tables.read_model(session, keys)
+        found = catalog_tables.read_model(session, keys, include_extended=self._needs_extended(keys))
         live_captures = {fold(key): capture for key, capture in found.captures.items()}
         outside = {fold(item.object_key): item for item in found.unsupported}
         engine_named: dict[str, list[str]] = defaultdict(list)

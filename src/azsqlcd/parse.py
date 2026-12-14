@@ -41,6 +41,8 @@ from azsqlcd import names
 from azsqlcd.lex import BOM, LexError, Tok, significant, split_batches, tokenize
 from azsqlcd.model import (
     COLUMNSTORE_OPTION_VALUES,
+    EXTENDED_PROP_LEVEL1_TYPES,
+    EXTENDED_PROP_LEVEL2_TYPES,
     FK_ACTIONS,
     INDEX_OPTION_VALUES,
     ON_PRIMARY,
@@ -48,12 +50,17 @@ from azsqlcd.model import (
     RESERVED_WORDS,
     AddColumn,
     AddConstraint,
+    AddExtendedProperty,
     AliasType,
     AlterColumn,
     AlterColumnProperty,
+    AlterConstraintState,
     AlterExternalDataSource,
+    AlterIndexState,
     AlterPartitionSchemeNextUsed,
     AlterSequence,
+    AlterTriggerState,
+    ChangeTracking,
     Check,
     Column,
     Computed,
@@ -73,6 +80,7 @@ from azsqlcd.model import (
     DefaultConstraint,
     DropColumn,
     DropConstraint,
+    DropExtendedProperty,
     DropExternalDataSource,
     DropExternalFileFormat,
     DropExternalTable,
@@ -85,6 +93,7 @@ from azsqlcd.model import (
     DropTable,
     DropType,
     Expression,
+    ExtendedProperty,
     ExternalDataSource,
     ExternalFileFormat,
     ExternalTable,
@@ -106,6 +115,7 @@ from azsqlcd.model import (
     Rename,
     Schema,
     Sequence,
+    SetChangeTracking,
     SetSystemVersioning,
     SplitPartitionFunction,
     SwitchPartition,
@@ -116,6 +126,7 @@ from azsqlcd.model import (
     TypeRef,
     Unique,
     UnmaskColumn,
+    UpdateExtendedProperty,
     builtin_shape,
     fold,
     is_reserved,
@@ -1840,6 +1851,8 @@ class _Parser:
     def alter(self) -> Operation:
         if self.accept("TABLE"):
             return self.alter_table()
+        if self.accept("INDEX"):
+            return self.alter_index()
         if self.accept("SEQUENCE"):
             schema, name = self.qualified("the sequence name")
             clauses = self.sequence_clauses(create=False)
@@ -1859,7 +1872,49 @@ class _Parser:
                 return AlterExternalDataSource(ExternalDataSource(name=name, **opts))
             except ValueError as e:
                 raise self.error("SYNTAX", str(e), tok) from e
-        self.fail("TABLE, SEQUENCE, PARTITION or EXTERNAL after ALTER")
+        self.fail("TABLE, INDEX, SEQUENCE, PARTITION or EXTERNAL after ALTER")
+
+    def alter_index(self) -> AlterIndexState:
+        tok = self.peek()
+        name = None if self.accept("ALL") else self.ident("an index name or ALL")
+        self.expect("ON")
+        schema, table = self.qualified("the table name")
+        if self.accept("DISABLE"):
+            return AlterIndexState(schema, table, name, "DISABLE")
+        if self.accept("REBUILD"):
+            all_partitions = False
+            partition_number: int | None = None
+            if self.accept("PARTITION"):
+                self.op("=")
+                if self.accept("ALL"):
+                    all_partitions = True
+                else:
+                    ptok = self.peek()
+                    partition_number = self.integer("ALL or a partition number")
+                    if partition_number < 1:
+                        raise self.error("SYNTAX", "partition number must be at least 1", ptok)
+            execution = EXECUTION_OPTIONS if self.migration else frozenset()
+            options, exec_options, _ = self.with_options(
+                True,
+                execution,
+                values=INDEX_OPTION_VALUES,
+                statement="ALTER INDEX REBUILD",
+                allow_partition_compression=False,
+            )
+            try:
+                return AlterIndexState(
+                    schema,
+                    table,
+                    name,
+                    "REBUILD",
+                    partition_number=partition_number,
+                    all_partitions=all_partitions,
+                    options=options,
+                    exec_options=exec_options,
+                )
+            except ValueError as e:
+                raise self.error("SYNTAX", str(e), tok) from e
+        self.fail("DISABLE or REBUILD after ALTER INDEX ... ON [schema].[table]")
 
     def alter_partition(self) -> Operation:
         if self.accept("FUNCTION"):
@@ -1894,11 +1949,20 @@ class _Parser:
             with_check = self.kw(1) == "CHECK"
             self.i += 2
         if self.kw() in ("CHECK", "NOCHECK"):
-            self.unsupported("CHECK CONSTRAINT and NOCHECK CONSTRAINT (enable or disable)", self.peek())
-        if self.accept("ADD"):
+            check_tok = self.peek()
+            check = self.kw() == "CHECK"
+            if with_check is True and not check:
+                raise self.error("SYNTAX", "WITH CHECK cannot be combined with NOCHECK CONSTRAINT", check_tok)
+            self.i += 1
+            self.expect("CONSTRAINT")
+            cname = None if self.accept("ALL") else self.ident("a constraint name or ALL")
+            operation: Operation = AlterConstraintState(
+                schema, table, cname, check=check, with_check=with_check
+            )
+        elif self.accept("ADD"):
             operation = self.alter_add(schema, table, with_check)
         elif with_check is not None:
-            self.fail("ADD CONSTRAINT after WITH CHECK or WITH NOCHECK")
+            self.fail("ADD CONSTRAINT or CHECK CONSTRAINT after WITH CHECK or WITH NOCHECK")
         elif self.accept("ALTER"):
             self.expect("COLUMN")
             operation = self.alter_column(schema, table)
@@ -1922,6 +1986,27 @@ class _Parser:
             self.op(")")
             history_schema, history_table = history if history is not None else (None, None)
             operation = SetSystemVersioning(schema, table, on, history_schema, history_table, retention)
+        elif self.kw() in ("ENABLE", "DISABLE"):
+            enabled = self.kw() == "ENABLE"
+            self.i += 1
+            if self.accept("CHANGE_TRACKING"):
+                track_cols = False
+                if enabled and self.accept("WITH"):
+                    self.op("(")
+                    self.expect("TRACK_COLUMNS_UPDATED")
+                    self.op("=")
+                    track_cols = self.option_value("TRACK_COLUMNS_UPDATED", ("ON", "OFF")) == "ON"
+                    self.op(")")
+                elif not enabled and self.kw() == "WITH":
+                    raise self.error("SYNTAX", "DISABLE CHANGE_TRACKING takes no WITH clause", self.peek())
+                operation = SetChangeTracking(
+                    schema, table, enabled=enabled, track_columns_updated=track_cols
+                )
+            elif self.accept("TRIGGER"):
+                trg = None if self.accept("ALL") else self.ident("a trigger name or ALL")
+                operation = AlterTriggerState(schema, table, trg, enabled=enabled)
+            else:
+                self.fail("CHANGE_TRACKING or TRIGGER after ENABLE or DISABLE")
         elif self.kw() == "REBUILD":
             operation = self.rebuild(schema, table)
         elif self.accept("SWITCH"):
@@ -1941,7 +2026,10 @@ class _Parser:
                     raise self.error("SYNTAX", "partition number must be at least 1", ptok)
             operation = SwitchPartition(schema, table, dst_schema, dst_table, src_part, dst_part)
         else:
-            self.fail("ADD, ALTER COLUMN, DROP, REBUILD, SWITCH or SET (SYSTEM_VERSIONING = ...)")
+            self.fail(
+                "ADD, ALTER COLUMN, DROP, REBUILD, SWITCH, CHECK/NOCHECK CONSTRAINT, "
+                "ENABLE/DISABLE CHANGE_TRACKING or TRIGGER, or SET (SYSTEM_VERSIONING = ...)"
+            )
         if self.is_op(","):
             raise self.error("SYNTAX", "one action per statement: write another ALTER TABLE", self.peek())
         return operation
@@ -2126,11 +2214,108 @@ class _Parser:
             raise bad
         return parts
 
-    def sp_rename(self) -> Rename:
+    def exec_stmt(self) -> Operation:
         tok = self.peek()
         procedure = self.dotted("sys.sp_rename")
-        if [fold(p) for p in procedure] != ["sys", "sp_rename"]:
-            raise self.error("SYNTAX", f"expected sys.sp_rename, found {'.'.join(procedure)}", tok)
+        folded = [fold(p) for p in procedure]
+        if folded == ["sys", "sp_rename"]:
+            return self._sp_rename_args()
+        if folded in (["sys", "sp_addextendedproperty"], ["sp_addextendedproperty"]):
+            return self._extended_property("add", tok)
+        if folded in (["sys", "sp_updateextendedproperty"], ["sp_updateextendedproperty"]):
+            return self._extended_property("update", tok)
+        if folded in (["sys", "sp_dropextendedproperty"], ["sp_dropextendedproperty"]):
+            return self._extended_property("drop", tok)
+        raise self.error(
+            "SYNTAX",
+            f"expected sys.sp_rename or sys.sp_add/update/dropextendedproperty, found {'.'.join(procedure)}",
+            tok,
+        )
+
+    def _extended_property(
+        self, action: Literal["add", "update", "drop"], start_tok: Tok | None
+    ) -> AddExtendedProperty | UpdateExtendedProperty | DropExtendedProperty:
+        allowed = {
+            "@name",
+            "@level0type",
+            "@level0name",
+            "@level1type",
+            "@level1name",
+            "@level2type",
+            "@level2name",
+        }
+        if action != "drop":
+            allowed.add("@value")
+        params: dict[str, str] = {}
+        while True:
+            ptok = self.peek()
+            if ptok is None or ptok.kind != "var":
+                self.fail("a named parameter (@name, @value, @level0type, @level0name, ...)")
+            pname = ptok.text.lower()
+            if pname not in allowed:
+                raise self.error(
+                    "SYNTAX", f"unsupported parameter {ptok.text} for sp_{action}extendedproperty", ptok
+                )
+            if pname in params:
+                raise self.error("SYNTAX", f"parameter {ptok.text} is written twice", ptok)
+            self.i += 1
+            self.op("=")
+            params[pname] = self.string_literal(f"a string literal for {pname}")
+            if self.accept_op(","):
+                continue
+            break
+        for req in ("@name", "@level0type", "@level0name"):
+            if req not in params:
+                raise self.error("SYNTAX", f"sp_{action}extendedproperty requires {req}", start_tok)
+        if action != "drop" and "@value" not in params:
+            raise self.error("SYNTAX", f"sp_{action}extendedproperty requires @value", start_tok)
+        if params["@level0type"].upper() != "SCHEMA":
+            raise self.error("SYNTAX", "@level0type must be N'SCHEMA'", start_tok)
+        obj_type = params.get("@level1type")
+        obj_name = params.get("@level1name")
+        l2_type = params.get("@level2type")
+        l2_name = params.get("@level2name")
+        if obj_type is not None:
+            obj_type = obj_type.upper()
+            if obj_type not in EXTENDED_PROP_LEVEL1_TYPES:
+                raise self.error("SYNTAX", f"unsupported @level1type {obj_type!r}", start_tok)
+        if l2_type is not None:
+            l2_type = l2_type.upper()
+            if l2_type not in EXTENDED_PROP_LEVEL2_TYPES:
+                raise self.error("SYNTAX", f"unsupported @level2type {l2_type!r}", start_tok)
+        try:
+            if action == "add":
+                return AddExtendedProperty(
+                    params["@level0name"],
+                    params["@name"],
+                    params["@value"],
+                    obj_type,
+                    obj_name,
+                    l2_type,
+                    l2_name,
+                )
+            if action == "update":
+                return UpdateExtendedProperty(
+                    params["@level0name"],
+                    params["@name"],
+                    params["@value"],
+                    obj_type,
+                    obj_name,
+                    l2_type,
+                    l2_name,
+                )
+            return DropExtendedProperty(
+                params["@level0name"],
+                params["@name"],
+                obj_type,
+                obj_name,
+                l2_type,
+                l2_name,
+            )
+        except ValueError as e:
+            raise self.error("SYNTAX", str(e), start_tok) from e
+
+    def _sp_rename_args(self) -> Rename:
         args: list[Tok] = []
         for n in range(3):
             if n:
@@ -2160,6 +2345,25 @@ class _Parser:
             raise self.error("SYNTAX", message, args[1])
         return Rename(kind, tuple(old), new_name)
 
+    def trigger_state(self, enabled: bool) -> AlterTriggerState:
+        self.expect("TRIGGER")
+        trg_schema: str | None = None
+        trg_name: str | None = None
+        if not self.accept("ALL"):
+            tok = self.peek()
+            parts = self.dotted("a trigger name")
+            if len(parts) == 1:
+                trg_name = parts[0]
+            elif len(parts) == 2:
+                trg_schema, trg_name = parts[0], parts[1]
+            else:
+                self.unsupported("three-part names (write [schema].[trigger])", tok)
+        self.expect("ON")
+        tbl_schema, tbl_name = self.qualified("the table name")
+        if trg_schema is not None and fold(trg_schema) != fold(tbl_schema):
+            raise self.error("SYNTAX", "trigger schema must match the target table schema", self.peek())
+        return AlterTriggerState(tbl_schema, tbl_name, trg_name, enabled=enabled)
+
     # -------------------------------------------------------------- one statement
     def statement(self) -> Operation:
         if self.accept("CREATE"):
@@ -2168,10 +2372,14 @@ class _Parser:
             operation = self.alter()
         elif self.accept("DROP"):
             operation = self.drop()
+        elif self.accept("ENABLE"):
+            operation = self.trigger_state(True)
+        elif self.accept("DISABLE"):
+            operation = self.trigger_state(False)
         elif self.accept("EXEC") or self.accept("EXECUTE"):
-            operation = self.sp_rename()
+            operation = self.exec_stmt()
         else:
-            self.fail("CREATE, ALTER, DROP or EXEC sys.sp_rename")
+            self.fail("CREATE, ALTER, DROP, ENABLE/DISABLE TRIGGER or EXEC sys.sp_rename")
         self.accept_op(";")
         if self.peek() is not None:
             self.fail("the end of the statement")
@@ -2245,11 +2453,72 @@ def parse_object_file(text: str, path: str) -> list[ModelObject]:
                 obj = replace(obj, indexes=(*obj.indexes, index))
             except ValueError as e:
                 raise parser.error("SYNTAX", str(e), first) from e
+        elif isinstance(obj, Table) and isinstance(operation, SetChangeTracking):
+            if (fold(operation.schema), fold(operation.table)) != (fold(obj.schema), fold(obj.name)):
+                on = names.qualified(operation.schema, operation.table)
+                raise parser.error(
+                    "SYNTAX", f"CHANGE_TRACKING targets {on}; this file holds {obj.key}", first
+                )
+            if not operation.enabled:
+                raise parser.error(
+                    "SYNTAX", "DISABLE CHANGE_TRACKING is not allowed in an object file", first
+                )
+            if obj.change_tracking is not None:
+                raise parser.error("SYNTAX", "ENABLE CHANGE_TRACKING is written twice", first)
+            try:
+                obj = replace(obj, change_tracking=ChangeTracking(operation.track_columns_updated))
+            except ValueError as e:
+                raise parser.error("SYNTAX", str(e), first) from e
+        elif isinstance(operation, AddExtendedProperty) and isinstance(
+            obj, Schema | Table | ExternalTable | TableType | AliasType | Sequence | Synonym
+        ):
+            _attach_extended_property = _validate_file_extended_property(obj, operation)
+            if _attach_extended_property is not None:
+                raise parser.error("SYNTAX", _attach_extended_property, first)
+            prop = ExtendedProperty(
+                operation.name, operation.value, operation.level2_type, operation.level2_name
+            )
+            try:
+                obj = replace(obj, extended_properties=(*obj.extended_properties, prop))
+            except ValueError as e:
+                raise parser.error("SYNTAX", str(e), first) from e
         else:
             message = (
-                "one object per file: a table file holds CREATE TABLE, then GO, then the CREATE INDEX "
-                "statements of that table; every other file holds one statement"
+                "one object per file: a table file holds CREATE TABLE, then GO, then the CREATE INDEX, "
+                "ENABLE CHANGE_TRACKING or sp_addextendedproperty statements of that table; every other "
+                "file holds one CREATE statement and optional sp_addextendedproperty statements"
             )
             raise parser.error("SYNTAX", message, first)
     assert obj is not None
     return [obj]
+
+
+def _validate_file_extended_property(
+    obj: Schema | Table | ExternalTable | TableType | AliasType | Sequence | Synonym,
+    op: AddExtendedProperty,
+) -> str | None:
+    if isinstance(obj, Schema):
+        if op.obj_type is not None or op.level2_type is not None or fold(op.schema) != fold(obj.name):
+            return f"extended property does not target {obj.key}"
+        return None
+    expected_l1 = {
+        Table: "TABLE",
+        ExternalTable: "TABLE",
+        TableType: "TYPE",
+        AliasType: "TYPE",
+        Sequence: "SEQUENCE",
+        Synonym: "SYNONYM",
+    }[type(obj)]
+    if (
+        op.obj_type != expected_l1
+        or op.obj_name is None
+        or fold(op.schema) != fold(obj.schema)
+        or fold(op.obj_name) != fold(obj.name)
+    ):
+        return f"extended property does not target {obj.key}"
+    if op.level2_type is not None:
+        if isinstance(obj, AliasType | Sequence | Synonym):
+            return f"{obj.key} does not support @level2type {op.level2_type}"
+        if isinstance(obj, ExternalTable) and op.level2_type != "COLUMN":
+            return f"{obj.key} supports @level2type COLUMN only"
+    return None

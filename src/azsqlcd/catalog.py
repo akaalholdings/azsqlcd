@@ -400,6 +400,27 @@ def indexed_views(session: Session) -> list[str]:
     return sorted(names.object_key("VIEW", schema, name) for schema, name in found)
 
 
+def view_indexes(session: Session, keys: Collection[str]) -> dict[str, list[dict[str, Any]]]:
+    """Index metadata for each requested view key that has indexes (index_id > 0).
+
+    Tag azsqlcd:view_indexes. Rows: (requested_key, index_name, is_unique, is_clustered).
+    """
+    out: dict[str, list[dict[str, Any]]] = {}
+    for chunk in _chunks(keys):
+        batch = (
+            "/* azsqlcd:view_indexes */ SELECT k.[requested_key], i.[name], i.[is_unique], "
+            "CASE WHEN i.[type] = 1 THEN 1 ELSE 0 END "
+            f"FROM {object_source(chunk)} JOIN sys.indexes AS i ON i.[object_id] = k.[object_id] "
+            "WHERE i.[index_id] > 0 "
+            "ORDER BY k.[requested_key], CASE WHEN i.[type] = 1 THEN 0 ELSE 1 END, i.[name];"
+        )
+        for req_key, idx_name, is_unique, is_clustered in rows(session, batch):
+            out.setdefault(str(req_key), []).append(
+                {"name": str(idx_name), "unique": flag(is_unique), "clustered": flag(is_clustered)}
+            )
+    return out
+
+
 # ------------------------------------------------------------------ export facts
 SIGNED, NUMBERED, CLR, DATABASE_TRIGGER = "SIGNED", "NUMBERED", "CLR", "DATABASE_TRIGGER"  # ExportFact.fact
 INDEXED_VIEW = "INDEXED_VIEW"  # ExportFact.fact

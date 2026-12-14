@@ -67,12 +67,16 @@ from azsqlcd.model import (
     TABLE_COMPRESSIONS,
     AddColumn,
     AddConstraint,
+    AddExtendedProperty,
     AliasType,
     AlterColumn,
     AlterColumnProperty,
+    AlterConstraintState,
     AlterExternalDataSource,
+    AlterIndexState,
     AlterPartitionSchemeNextUsed,
     AlterSequence,
+    AlterTriggerState,
     Check,
     Column,
     Constraint,
@@ -90,6 +94,7 @@ from azsqlcd.model import (
     DefaultConstraint,
     DropColumn,
     DropConstraint,
+    DropExtendedProperty,
     DropExternalDataSource,
     DropExternalFileFormat,
     DropExternalTable,
@@ -101,6 +106,7 @@ from azsqlcd.model import (
     DropSynonym,
     DropTable,
     DropType,
+    ExtendedProperty,
     ExternalDataSource,
     ExternalFileFormat,
     ExternalTable,
@@ -118,6 +124,7 @@ from azsqlcd.model import (
     Rename,
     Schema,
     Sequence,
+    SetChangeTracking,
     SetSystemVersioning,
     SplitPartitionFunction,
     SwitchPartition,
@@ -128,6 +135,7 @@ from azsqlcd.model import (
     Unique,
     UnmaskColumn,
     UnversionedTable,
+    UpdateExtendedProperty,
     fold,
 )
 from azsqlcd.replay import ReplayError, apply, column_dependants, only_widens, partitioned_on, replay
@@ -137,6 +145,8 @@ from azsqlcd.replay import ReplayError, apply, column_dependants, only_widens, p
 # type can use an alias type, so it is created after it and dropped before it.
 _STEPS = (
     "rename",
+    "drop extended property",
+    "disable change tracking",
     "drop foreign key",
     "drop check or default",
     "drop index",
@@ -162,12 +172,15 @@ _STEPS = (
     "add column property",
     "rebuild table",
     "add key",
+    "enable change tracking",
     "create index",
     "add check or default",
     "add foreign key",
     "create external table",
     "drop synonym",
     "create synonym",
+    "update extended property",
+    "add extended property",
     "drop sequence",
     "drop table type",
     "drop alias type",
@@ -400,7 +413,8 @@ class _TableChange:
         """The table when ALTER COLUMN runs: every drop is done, no constraint or index is added yet."""
         constraints, indexes = tuple(self.kept), tuple(self.kept_indexes)
         head = self.head
-        if head.temporal is not None and not any(isinstance(c, PrimaryKey) for c in constraints):
+        has_pk = any(isinstance(c, PrimaryKey) for c in constraints)
+        if head.temporal is not None and not has_pk:
             # The model holds no temporal table without its key. diff() refuses this change
             # (TEMPORAL_CHANGE); until then the table stands here with its columns and no versioning.
             return UnversionedTable(
@@ -412,7 +426,8 @@ class _TableChange:
                 compression=head.compression,
                 on=head.on,
             )
-        return replace(head, constraints=constraints, indexes=indexes)
+        change_tracking = head.change_tracking if has_pk else None
+        return replace(head, constraints=constraints, indexes=indexes, change_tracking=change_tracking)
 
     def drops_key(self, columns: Iterable[str]) -> bool:
         """True when the migration drops a PRIMARY KEY, a UNIQUE constraint or a unique index
@@ -440,9 +455,59 @@ def _clustered_first[T: PrimaryKey | Unique | Index](items: Iterable[T]) -> list
 
 
 def _bare(table: Table) -> Table:
-    """A new table as CREATE TABLE writes it: no foreign key, no index."""
+    """A new table as CREATE TABLE writes it: no FKs, indexes, change tracking or extended properties."""
     kept = tuple(c for c in table.constraints if not isinstance(c, ForeignKey))
-    return replace(table, constraints=kept, indexes=())
+    return replace(table, constraints=kept, indexes=(), change_tracking=None, extended_properties=())
+
+
+def _ext_prop_coords(obj: ModelObject) -> tuple[str, str | None, str | None]:
+    if isinstance(obj, Schema):
+        return obj.name, None, None
+    l1 = {
+        Table: "TABLE",
+        ExternalTable: "TABLE",
+        TableType: "TYPE",
+        AliasType: "TYPE",
+        Sequence: "SEQUENCE",
+        Synonym: "SYNONYM",
+    }[type(obj)]
+    assert not isinstance(obj, PartitionFunction | PartitionScheme | ExternalDataSource | ExternalFileFormat)
+    return obj.schema, l1, obj.name
+
+
+def _prop_key(p: ExtendedProperty) -> tuple[str, str, str]:
+    return (p.level2_type or "", fold(p.level2_name or ""), fold(p.name))
+
+
+def _diff_extended_properties(
+    old_props: tuple[ExtendedProperty, ...],
+    new_props: tuple[ExtendedProperty, ...],
+    obj: ModelObject,
+    out: _Out,
+) -> None:
+    if not old_props and not new_props:
+        return
+    schema, l1_type, l1_name = _ext_prop_coords(obj)
+    old_map = {_prop_key(p): p for p in old_props}
+    new_map = {_prop_key(p): p for p in new_props}
+    for k in sorted(old_map):
+        if k not in new_map:
+            p = old_map[k]
+            out.steps["drop extended property"].append(
+                DropExtendedProperty(schema, p.name, l1_type, l1_name, p.level2_type, p.level2_name)
+            )
+    for k in sorted(new_map):
+        p = new_map[k]
+        if k not in old_map:
+            out.steps["add extended property"].append(
+                AddExtendedProperty(schema, p.name, p.value, l1_type, l1_name, p.level2_type, p.level2_name)
+            )
+        elif old_map[k].value != p.value:
+            out.steps["update extended property"].append(
+                UpdateExtendedProperty(
+                    schema, p.name, p.value, l1_type, l1_name, p.level2_type, p.level2_name
+                )
+            )
 
 
 def _foreign_keys(found: Iterable[Constraint]) -> list[ForeignKey]:
@@ -546,7 +611,8 @@ def _drop(obj: ModelObject, gone: Collection[str], changes: Mapping[str, _TableC
 def _create(obj: ModelObject, out: _Out) -> None:
     match obj:
         case Schema():
-            out.steps["create schema"].append(CreateSchema(obj))
+            out.steps["create schema"].append(CreateSchema(replace(obj, extended_properties=())))
+            _diff_extended_properties((), obj.extended_properties, obj, out)
         case PartitionFunction():
             out.steps["create partition function"].append(CreatePartitionFunction(obj))
         case PartitionScheme():
@@ -556,15 +622,22 @@ def _create(obj: ModelObject, out: _Out) -> None:
         case ExternalFileFormat():
             out.steps["create external file format"].append(CreateExternalFileFormat(obj))
         case ExternalTable():
-            out.steps["create external table"].append(CreateExternalTable(obj))
+            out.steps["create external table"].append(
+                CreateExternalTable(replace(obj, extended_properties=()))
+            )
+            _diff_extended_properties((), obj.extended_properties, obj, out)
         case AliasType():
-            out.steps["create alias type"].append(CreateType(obj))
+            out.steps["create alias type"].append(CreateType(replace(obj, extended_properties=())))
+            _diff_extended_properties((), obj.extended_properties, obj, out)
         case TableType():
-            out.steps["create table type"].append(CreateType(obj))
+            out.steps["create table type"].append(CreateType(replace(obj, extended_properties=())))
+            _diff_extended_properties((), obj.extended_properties, obj, out)
         case Sequence():
-            out.steps["create sequence"].append(CreateSequence(obj))
+            out.steps["create sequence"].append(CreateSequence(replace(obj, extended_properties=())))
+            _diff_extended_properties((), obj.extended_properties, obj, out)
         case Synonym():
-            out.steps["create synonym"].append(CreateSynonym(obj))
+            out.steps["create synonym"].append(CreateSynonym(replace(obj, extended_properties=())))
+            _diff_extended_properties((), obj.extended_properties, obj, out)
         case Table():
             out.steps["create table"].append(CreateTable(_bare(obj)))
             out.steps["create index"] += [
@@ -573,6 +646,11 @@ def _create(obj: ModelObject, out: _Out) -> None:
             out.steps["add foreign key"] += [
                 AddConstraint(obj.schema, obj.name, key) for key in _foreign_keys(obj.constraints)
             ]
+            if obj.change_tracking is not None:
+                out.steps["enable change tracking"].append(
+                    SetChangeTracking(obj.schema, obj.name, True, obj.change_tracking.track_columns_updated)
+                )
+            _diff_extended_properties((), obj.extended_properties, obj, out)
         case _:
             assert_never(obj)
 
@@ -602,12 +680,23 @@ def _change(old: ModelObject, new: ModelObject, out: _Out) -> None:
     match new:
         case Sequence():
             assert isinstance(old, Sequence)  # one key, one kind
-            _alter_sequence(old, new, out)
+            if replace(old, extended_properties=()) != replace(new, extended_properties=()):
+                _alter_sequence(old, new, out)
+            _diff_extended_properties(old.extended_properties, new.extended_properties, new, out)
         case Synonym():
-            out.steps["drop synonym"].append(DropSynonym(new.schema, new.name))
-            out.steps["create synonym"].append(CreateSynonym(new))
+            assert isinstance(old, Synonym)
+            if replace(old, extended_properties=()) != replace(new, extended_properties=()):
+                out.steps["drop synonym"].append(DropSynonym(new.schema, new.name))
+                out.steps["create synonym"].append(CreateSynonym(replace(new, extended_properties=())))
+                _diff_extended_properties((), new.extended_properties, new, out)
+            else:
+                _diff_extended_properties(old.extended_properties, new.extended_properties, new, out)
         case Schema():
-            out.refuse("SCHEMA_OWNER_CHANGE", new.key, "the owner of the schema differs")
+            assert isinstance(old, Schema)
+            if replace(old, extended_properties=()) != replace(new, extended_properties=()):
+                out.refuse("SCHEMA_OWNER_CHANGE", new.key, "the owner of the schema differs")
+            else:
+                _diff_extended_properties(old.extended_properties, new.extended_properties, new, out)
         case PartitionFunction():
             assert isinstance(old, PartitionFunction)
             if old.input_type != new.input_type or old.range_side != new.range_side:
@@ -632,10 +721,21 @@ def _change(old: ModelObject, new: ModelObject, out: _Out) -> None:
         case ExternalFileFormat():
             out.refuse("EXTERNAL_FORMAT_CHANGE", new.key, "the external file format definition differs")
         case ExternalTable():
-            out.steps["drop external table"].append(DropExternalTable(new.schema, new.name))
-            out.steps["create external table"].append(CreateExternalTable(new))
+            assert isinstance(old, ExternalTable)
+            if replace(old, extended_properties=()) != replace(new, extended_properties=()):
+                out.steps["drop external table"].append(DropExternalTable(new.schema, new.name))
+                out.steps["create external table"].append(
+                    CreateExternalTable(replace(new, extended_properties=()))
+                )
+                _diff_extended_properties((), new.extended_properties, new, out)
+            else:
+                _diff_extended_properties(old.extended_properties, new.extended_properties, new, out)
         case AliasType() | TableType():
-            out.refuse("USER_TYPE_CHANGE", new.key, "the definition of the type differs")
+            assert isinstance(old, AliasType | TableType)
+            if replace(old, extended_properties=()) != replace(new, extended_properties=()):
+                out.refuse("USER_TYPE_CHANGE", new.key, "the definition of the type differs")
+            else:
+                _diff_extended_properties(old.extended_properties, new.extended_properties, new, out)
         case Table():
             raise AssertionError("diff() compares tables itself")
         case _:
@@ -996,6 +1096,15 @@ def _alter_table(change: _TableChange, middle: Model, out: _Out) -> None:
         [*added_checks, *added_defaults], key=lambda op: fold(op.constraint.name or "")
     )
     steps["add foreign key"] += [AddConstraint(schema, table, c) for c in _foreign_keys(change.added)]
+    # Change Tracking: disable if removed, changed, or if the PK is dropped and recreated
+    pk_replaced = any(isinstance(c, PrimaryKey) for c in change.dropped)
+    if base.change_tracking is not None and (head.change_tracking != base.change_tracking or pk_replaced):
+        steps["disable change tracking"].append(SetChangeTracking(schema, table, False))
+    if head.change_tracking is not None and (head.change_tracking != base.change_tracking or pk_replaced):
+        steps["enable change tracking"].append(
+            SetChangeTracking(schema, table, True, head.change_tracking.track_columns_updated)
+        )
+    _diff_extended_properties(base.extended_properties, head.extended_properties, head, out)
 
 
 # ------------------------------------------------------------------ public: diff
@@ -1192,6 +1301,16 @@ def classify(op: Operation, base: Model, *, created: Collection[str] = ()) -> li
         case SetSystemVersioning():
             # OFF: the history is no longer written, and the history table becomes a plain table
             return [] if op.on else ["TEMPORAL_OFF"]
+        case SetChangeTracking() | AddExtendedProperty() | UpdateExtendedProperty() | DropExtendedProperty():
+            return []
+        case AlterConstraintState():
+            return (
+                ["LONG_LOCK"] if op.check and op.with_check is True and existing(op.schema, op.table) else []
+            )
+        case AlterTriggerState():
+            return []
+        case AlterIndexState():
+            return ["LONG_LOCK"] if op.action == "REBUILD" and existing(op.schema, op.table) else []
         case UnmaskColumn():
             return ["UNMASK"]  # every reader of the column sees the real values after it
         case MaskColumn():
@@ -1361,10 +1480,27 @@ def touched_objects(ops: Iterable[Operation], model: Model | None = None) -> lis
                 | CreateIndex()
                 | DropIndex()
                 | SetSystemVersioning()
+                | SetChangeTracking()
+                | AlterConstraintState()
+                | AlterTriggerState()
+                | AlterIndexState()
                 | MaskColumn()
                 | UnmaskColumn()
             ):
                 keys = [_table_key(op.schema, op.table)]
+            case AddExtendedProperty() | UpdateExtendedProperty() | DropExtendedProperty():
+                if op.obj_type is None:
+                    keys = [names.object_key("SCHEMA", None, op.schema)]
+                elif op.obj_type == "TABLE":
+                    assert op.obj_name is not None
+                    ekey = names.object_key("EXTERNAL_TABLE", op.schema, op.obj_name)
+                    if model is not None and ekey in model:
+                        keys = [ekey]
+                    else:
+                        keys = [_table_key(op.schema, op.obj_name)]
+                else:
+                    assert op.obj_name is not None
+                    keys = [names.object_key(op.obj_type, op.schema, op.obj_name)]
             case Rename():
                 keys = _rename_touches(ops, at, model)
             case _:

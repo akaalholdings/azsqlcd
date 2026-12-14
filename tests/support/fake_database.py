@@ -101,11 +101,13 @@ from azsqlcd.catalog import APPLOCK_RESOURCE, INDEXED_VIEW, MODULE_TYPES
 from azsqlcd.lex import LexError, Tok
 from azsqlcd.model import (
     AddConstraint,
+    AliasType,
     AlterColumn,
     Check,
     CreateIndex,
     CreateTable,
     DropColumn,
+    DropIndex,
     DropSchema,
     DropTable,
     ForeignKey,
@@ -118,6 +120,7 @@ from azsqlcd.model import (
     Sequence,
     Synonym,
     Table,
+    TableType,
     Unique,
     fold,
 )
@@ -302,6 +305,8 @@ class _Snapshot:
     modules: dict[Name, Module]
     tables: dict[str, list[dict[str, Any]]] | None
     engine_named: frozenset[Name]
+    indexed_views: frozenset[str] = frozenset()
+    view_indexes: tuple[tuple[str, tuple[tuple[str, bool, bool], ...]], ...] = ()
 
 
 # ------------------------------------------------------------------ the database
@@ -319,6 +324,7 @@ class FakeDatabase:
         self.tables: dict[str, list[dict[str, Any]]] | None = None
         self.state_tables: dict[str, Table] = {}  # schema azsqlcd, as the setup script declares it
         self.indexed_views: set[str] = set()
+        self.view_indexes: dict[str, list[dict[str, Any]]] = {}
         self.partition_schemes: set[str] = set()
         self.external_tables: set[tuple[str, str]] = set()
         self.engine_named: set[Name] = set()
@@ -464,11 +470,27 @@ class FakeDatabase:
 
     def snapshot(self) -> _Snapshot:
         tables = copy.deepcopy(self.tables)
-        return _Snapshot(self.model, dict(self.modules), tables, frozenset(self.engine_named))
+        vix = tuple(
+            (k, tuple((ix["name"], ix["unique"], ix["clustered"]) for ix in v))
+            for k, v in sorted(self.view_indexes.items())
+        )
+        return _Snapshot(
+            self.model,
+            dict(self.modules),
+            tables,
+            frozenset(self.engine_named),
+            frozenset(self.indexed_views),
+            vix,
+        )
 
     def restore(self, saved: _Snapshot) -> None:
         self.model, self.modules, self.tables = saved.model, dict(saved.modules), copy.deepcopy(saved.tables)
         self.engine_named = set(saved.engine_named)
+        self.indexed_views = set(saved.indexed_views)
+        self.view_indexes = {
+            k: [{"name": n, "unique": u, "clustered": c} for n, u, c in items]
+            for k, items in saved.view_indexes
+        }
 
     # -------------------------------------------------------------- the catalog, from the state
     def schema_names(self) -> dict[str, str]:
@@ -638,6 +660,10 @@ class FakeDatabase:
             text,
         )
         self.modules[own] = self.bind(module)
+        if header.kind == "VIEW" and old is not None:
+            # ALTER VIEW / CREATE OR ALTER VIEW drops every index on the view
+            self.view_indexes.pop(fold(module.key), None)
+            self.indexed_views = {k for k in self.indexed_views if fold(k) != fold(module.key)}
 
     def drop_module(self, kind: str, name: Name) -> None:
         module = self.modules.get(name)
@@ -708,6 +734,49 @@ class FakeDatabase:
             raise AssertionError(
                 f"the fake cannot read a DDL batch ({error.code}, line {error.line}): {head(batch)}"
             ) from None
+        if isinstance(op, CreateIndex):
+            target_mod = self.modules.get((fold(op.schema), fold(op.table)))
+            if (
+                target_mod is not None
+                and target_mod.kind == "VIEW"
+                and self.table((fold(op.schema), fold(op.table))) is None
+            ):
+                if not target_mod.is_schema_bound:
+                    raise _engine(
+                        f"Cannot create index on view '{op.schema}.{op.table}' "
+                        "because the view is not schema bound.",
+                        1939,
+                    )
+                existing = self.view_indexes.setdefault(fold(target_mod.key), [])
+                if any(fold(ix["name"]) == fold(op.index.name) for ix in existing):
+                    raise _engine(
+                        "The operation failed because an index or statistics with name "
+                        f"'{op.index.name}' already exists.",
+                        1913,
+                    )
+                existing.append(
+                    {"name": op.index.name, "unique": op.index.unique, "clustered": op.index.clustered}
+                )
+                existing.sort(key=lambda ix: (not ix["clustered"], fold(ix["name"])))
+                self.indexed_views.add(target_mod.key)
+                return
+        if isinstance(op, DropIndex):
+            target_mod = self.modules.get((fold(op.schema), fold(op.table)))
+            if (
+                target_mod is not None
+                and target_mod.kind == "VIEW"
+                and self.table((fold(op.schema), fold(op.table))) is None
+            ):
+                existing = self.view_indexes.get(fold(target_mod.key), [])
+                kept = [ix for ix in existing if fold(ix["name"]) != fold(op.name)]
+                if len(kept) == len(existing):
+                    raise _engine(f"Cannot drop the index '{op.name}', because it does not exist.", 3701)
+                if kept:
+                    self.view_indexes[fold(target_mod.key)] = kept
+                else:
+                    self.view_indexes.pop(fold(target_mod.key), None)
+                    self.indexed_views = {k for k in self.indexed_views if fold(k) != fold(target_mod.key)}
+                return
         self._refuse_bound(op)
         self._refuse_missing_scheme(op)
         if isinstance(op, DropSchema) and any(fold(m.schema) == fold(op.name) for m in self.modules.values()):
@@ -720,8 +789,11 @@ class FakeDatabase:
             message = f"fake engine: the statement was refused: {error.object_key}: {error.message}"
             raise SqlError(message) from None
         for obj in model.values():  # the model does not know modules; the engine has one namespace
-            new = obj.key not in self.model and isinstance(obj, Table | Sequence | Synonym)
-            if new and (fold(obj.schema), fold(obj.name)) in self.modules:
+            if (
+                isinstance(obj, Table | Sequence | Synonym)
+                and obj.key not in self.model
+                and (fold(obj.schema), fold(obj.name)) in self.modules
+            ):
                 raise _engine(f"There is already an object named '{obj.name}' in the database.")
         self.model = model
         # a constraint that was dropped or renamed no longer has the name that the engine made
@@ -794,6 +866,41 @@ class FakeDatabase:
         ext = extended_rows_from_model(self.model)
         if query == "partition_compressions":
             return [tuple(row.values()) for row in ext["partition_compressions"]]
+        if query == "change_tracking":
+            rows_all = rows_from_model(self.model)
+            objects = set(_object_names(toks))
+            visible = _schema_filter(toks)
+            ids = {
+                row["object_id"]
+                for row in rows_all["tabulars"]
+                if row["kind"] == "TABLE"
+                and (
+                    visible(row["schema_name"])
+                    if not objects
+                    else (fold(row["schema_name"]), fold(row["name"])) in objects
+                )
+            }
+            return [tuple(row.values()) for row in ext["change_tracking"] if row["object_id"] in ids]
+        if query == "extended_properties":
+            objects = set(_object_names(toks))
+            types = {_parts(literal) for _, literal in _calls(toks, "TYPE_ID")}
+            schemas = {fold(literal) for _, literal in _calls(toks, "SCHEMA_ID")}
+            everything = not (objects or types or schemas)
+            visible = _schema_filter(toks)
+            out: Rows = []
+            for row in ext["extended_properties"]:
+                kind = row["kind"]
+                if everything:
+                    keep = visible(row["schema_name"])
+                elif kind == "SCHEMA":
+                    keep = fold(row["object_name"]) in schemas
+                elif kind == "TYPE":
+                    keep = (fold(row["schema_name"]), fold(row["object_name"])) in types
+                else:
+                    keep = (fold(row["schema_name"]), fold(row["object_name"])) in objects
+                if keep:
+                    out.append(tuple(row.values()))
+            return out
         if query in (
             "partition_functions",
             "partition_schemes",
@@ -851,8 +958,8 @@ class FakeDatabase:
         ):
             for row in rows[name]:
                 is_constraint = name != "indexes" or row["is_primary_key"] or row["is_unique_constraint"]
-                named = (schemas_of[row[parent]], fold(row["name"] or "")) in self.engine_named
-                if is_constraint and named:
+                is_engine_named = (schemas_of[row[parent]], fold(row["name"] or "")) in self.engine_named
+                if is_constraint and is_engine_named:
                     row[flag] = 1
         objects = set(_object_names(toks))
         types = {_parts(literal) for _, literal in _calls(toks, "TYPE_ID")}
@@ -952,6 +1059,21 @@ class FakeDatabase:
 
     def _q_indexed_views(self, toks: list[Tok]) -> Rows:
         return [(module.schema, module.name) for module in self._indexed()]
+
+    def _q_view_indexes(self, toks: list[Tok]) -> Rows:
+        out: Rows = []
+        indexed_keys = {fold(k) for k in self.indexed_views}
+        for req_key, name in self._requested(toks):
+            module = self.modules.get(name)
+            if module is None:
+                continue
+            declared = self.view_indexes.get(fold(module.key))
+            if declared is not None:
+                for ix in declared:
+                    out.append((req_key, ix["name"], int(ix["unique"]), int(ix["clustered"])))
+            elif fold(module.key) in indexed_keys:
+                out.append((req_key, f"IX_{module.name}", 1, 1))
+        return out
 
     def _q_export_facts(self, toks: list[Tok]) -> Rows:
         return [(INDEXED_VIEW, module.schema, module.name, "V") for module in self._indexed()]
@@ -1066,7 +1188,11 @@ class FakeDatabase:
     def _q_names_present(self, toks: list[Tok]) -> Rows:
         """(n) of each row (n, <id expression>) of the VALUES list whose expression is not NULL."""
         existing, schemas = self.objects(), self.schema_names()
-        types = {(fold(o.schema), fold(o.name)) for o in self.model.values() if o.kind == "TYPE" and o.schema}
+        types = {
+            (fold(o.schema), fold(o.name))
+            for o in self.model.values()
+            if isinstance(o, AliasType | TableType)
+        }
         rows: Rows = []
         for index in range(len(toks) - 5):
             tok, function = toks[index + 1], _word(toks[index + 3])
@@ -1344,8 +1470,18 @@ class FakeDbSession:
             parts = [fold(tok.value) for tok in toks[2:] if tok.kind in _IDENT]
             assert len(parts) == 2, f"the fake drops a module by its two-part name: {head(batch)}"
             db.drop_module(_MODULE_WORDS[words[1]], (parts[0], parts[1]))
-        elif words[:1] in (["CREATE"], ["ALTER"], ["DROP"]) or (
-            words[:1] in (["EXEC"], ["EXECUTE"]) and any(fold(tok.value) == "sp_rename" for tok in toks[:4])
+        elif words[:1] in (["CREATE"], ["ALTER"], ["DROP"], ["ENABLE"], ["DISABLE"]) or (
+            words[:1] in (["EXEC"], ["EXECUTE"])
+            and any(
+                fold(tok.value)
+                in (
+                    "sp_rename",
+                    "sp_addextendedproperty",
+                    "sp_updateextendedproperty",
+                    "sp_dropextendedproperty",
+                )
+                for tok in toks[:4]
+            )
         ):
             self._implicit()
             db.apply_ddl(batch)

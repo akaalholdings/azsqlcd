@@ -179,6 +179,11 @@ WORLD = model_of(
     "CREATE TABLE [s].[PartStage] ([Id] int NOT NULL, [D] date NOT NULL) ON [PS_Main]([D])",
     "CREATE TABLE [s].[PartLive] ([Id] int NOT NULL, [D] date NOT NULL) ON [PS_Main]([D])",
 )
+WORLD = run(
+    WORLD,
+    "EXEC sys.sp_addextendedproperty @name = N'MS_Description', @value = N'Live partition table', "
+    "@level0type = N'SCHEMA', @level0name = N's', @level1type = N'TABLE', @level1name = N'PartLive'",
+)
 ADD_FK = "ALTER TABLE [s].[U] ADD CONSTRAINT [FK_X] FOREIGN KEY "
 RENAME = "EXEC sys.sp_rename N'[s].{}', N'{}', N'{}'"
 NEW_SEQUENCE = "CREATE SEQUENCE {} AS int START WITH 1 INCREMENT BY 1 MINVALUE 1 MAXVALUE 9 NO CYCLE NO CACHE"
@@ -246,6 +251,34 @@ BLOCKED = [
         "does not exist",
     ),
     ("DROP EXTERNAL TABLE [s].[ExtMissing]", "EXTERNAL_TABLE:[s].[ExtMissing]", "does not exist"),
+    # ---- change tracking, extended properties, constraint/trigger/index state
+    ("ALTER TABLE [s].[One] ENABLE CHANGE_TRACKING", "TABLE:[s].[One]", "requires a PRIMARY KEY"),
+    ("ALTER TABLE [s].[P] DISABLE CHANGE_TRACKING", "TABLE:[s].[P]", "not enabled"),
+    (
+        "EXEC sys.sp_addextendedproperty @name = N'MS_Description', @value = N'Dup', "
+        "@level0type = N'SCHEMA', @level0name = N's', @level1type = N'TABLE', @level1name = N'PartLive'",
+        "TABLE:[s].[PartLive]",
+        "already exists",
+    ),
+    (
+        "EXEC sys.sp_updateextendedproperty @name = N'Missing', @value = N'Val', "
+        "@level0type = N'SCHEMA', @level0name = N's', @level1type = N'TABLE', @level1name = N'PartLive'",
+        "TABLE:[s].[PartLive]",
+        "does not exist",
+    ),
+    (
+        "EXEC sys.sp_dropextendedproperty @name = N'Missing', "
+        "@level0type = N'SCHEMA', @level0name = N's', @level1type = N'TABLE', @level1name = N'PartLive'",
+        "TABLE:[s].[PartLive]",
+        "does not exist",
+    ),
+    (
+        "ALTER TABLE [s].[T] NOCHECK CONSTRAINT [PK_T]",
+        "TABLE:[s].[T]",
+        "no CHECK or FOREIGN KEY constraint",
+    ),
+    ("DISABLE TRIGGER [s].[tr_Missing] ON [s].[Missing]", "TABLE:[s].[Missing]", "the table does not exist"),
+    ("ALTER INDEX [IX_Missing] ON [s].[T] DISABLE", "TABLE:[s].[T]", "no index or key"),
     (PROPERTY.format("Guid", "ADD ROWGUIDCOL"), "TABLE:[s].[Wide]", "[Guid] is already ROWGUIDCOL"),
     (PROPERTY.format("Other", "ADD ROWGUIDCOL"), "TABLE:[s].[Wide]", "more than one ROWGUIDCOL column"),
     (PROPERTY.format("Num", "ADD ROWGUIDCOL"), "TABLE:[s].[Wide]", "the data type uniqueidentifier"),
@@ -757,6 +790,17 @@ ACCEPTED = [
     "CREATE EXTERNAL TABLE [s].[ExtNew] ([Id] int NOT NULL) "
     "WITH (DATA_SOURCE = [EDS_Main], LOCATION = N'/new')",
     "DROP EXTERNAL TABLE [s].[ExtMain]",
+    # ---- change tracking, extended properties, constraint/trigger/index state
+    "ALTER TABLE [s].[P] ENABLE CHANGE_TRACKING WITH (TRACK_COLUMNS_UPDATED = ON)",
+    "EXEC sys.sp_addextendedproperty @name = N'MS_Description', @value = N'Order table', "
+    "@level0type = N'SCHEMA', @level0name = N's', @level1type = N'TABLE', @level1name = N'T'",
+    "EXEC sys.sp_updateextendedproperty @name = N'MS_Description', @value = N'Updated desc', "
+    "@level0type = N'SCHEMA', @level0name = N's', @level1type = N'TABLE', @level1name = N'PartLive'",
+    "EXEC sys.sp_dropextendedproperty @name = N'MS_Description', "
+    "@level0type = N'SCHEMA', @level0name = N's', @level1type = N'TABLE', @level1name = N'PartLive'",
+    "ALTER TABLE [s].[T] WITH CHECK CHECK CONSTRAINT [CK_T]",
+    "DISABLE TRIGGER [s].[tr_Audit] ON [s].[T]",
+    "ALTER INDEX [IX_T] ON [s].[T] REBUILD WITH (DATA_COMPRESSION = PAGE)",
 ]
 
 
@@ -782,6 +826,8 @@ def test_a_near_miss_of_a_precondition_replays_and_changes_the_model(statement: 
         RENAME.format("[T].[Free]", "FREE", "COLUMN"),
         "ALTER PARTITION SCHEME [PS_Main] NEXT USED [PRIMARY]",
         "ALTER TABLE [s].[PartStage] SWITCH PARTITION 1 TO [s].[PartLive] PARTITION 1",
+        "ALTER TABLE [s].[T] WITH CHECK CHECK CONSTRAINT [CK_T]",
+        "DISABLE TRIGGER [s].[tr_Audit] ON [s].[T]",
     )
     assert (after == WORLD) == same
 
@@ -1105,9 +1151,14 @@ def without_one_part(model: Model) -> Iterator[Model]:
                     smaller = replace(obj, **{part: items[:i] + items[i + 1 :]})
                 except ValueError:
                     # a temporal table without a period column or without its key is no table of the
-                    # model, and neither is a table or an index without its partitioning column
-                    assert obj.temporal is not None or part == "columns"
-                    assert obj.temporal is not None or items[i].name in partitioning_columns(obj)
+                    # model, a table with CHANGE_TRACKING needs a primary key, and neither is a table
+                    # or an index without its partitioning column
+                    assert obj.temporal is not None or obj.change_tracking is not None or part == "columns"
+                    assert (
+                        obj.temporal is not None
+                        or obj.change_tracking is not None
+                        or items[i].name in partitioning_columns(obj)
+                    )
                     continue
                 yield model.replace(smaller)
 

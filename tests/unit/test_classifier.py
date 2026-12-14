@@ -80,10 +80,9 @@ def test_the_statement_class_comes_from_the_leading_tokens(sql, statement):
         "DROP PROCEDURE [s].[p]",
         "CREATE OR ALTER VIEW [s].[v] AS SELECT 1 AS [a]",
         "CREATE UNIQUE TABLE [s].[t] ([a] int NOT NULL)",
-        "ALTER INDEX [ix] ON [s].[t] REBUILD",
-        "ALTER TABLE [s].[t] SWITCH TO [s].[u]",
+        "ALTER INDEX [ix] ON [s].[t] REORGANIZE",
         "ALTER TABLE [s].[t] REBUILD",
-        "ALTER TABLE [s].[t] NOCHECK CONSTRAINT [fk]",
+        "ALTER TABLE [s].[t] WITH CHECK NOCHECK CONSTRAINT [fk]",
         # SET has two forms in the list; the closed rule does not look inside parentheses, so
         # the option list is read whole
         "ALTER TABLE [s].[t] SET (LOCK_ESCALATION = AUTO)",
@@ -1175,7 +1174,6 @@ def test_a_rebuild_and_a_column_property_are_read_to_their_end(sql):
     "sql",
     [
         "ALTER TABLE [s].[t] REBUILD WITH (ONLINE = ON)",
-        "ALTER TABLE [s].[t] REBUILD PARTITION = 3 WITH (DATA_COMPRESSION = PAGE)",
         "ALTER TABLE [s].[t] REBUILD WITH (DATA_COMPRESSION = LZ4)",
         "ALTER TABLE [s].[t] REBUILD WITH (DATA_COMPRESSION = PAGE, FILLFACTOR = 90)",
         "ALTER TABLE [s].[t] REBUILD WITH (DATA_COMPRESSION = PAGE ON PARTITIONS (1))",
@@ -1704,8 +1702,7 @@ def test_a_rebuild_of_all_partitions_reads_every_row_and_needs_long_lock_in_a_tx
 
 
 PARTITION_OPERATIONS = [
-    # one partition, or a compression for some partitions: the model holds one compression for all
-    "ALTER TABLE [s].[t] REBUILD PARTITION = 3 WITH (DATA_COMPRESSION = PAGE)",
+    # invalid / outside-grammar rebuild or partition forms
     "ALTER TABLE [s].[t] REBUILD PARTITION = ALL",
     "ALTER TABLE [s].[t] REBUILD PARTITION ALL WITH (DATA_COMPRESSION = PAGE)",
     "ALTER TABLE [s].[t] REBUILD PARTITION = [ALL] WITH (DATA_COMPRESSION = PAGE)",
@@ -1713,7 +1710,11 @@ PARTITION_OPERATIONS = [
     "ALTER TABLE [s].[t] REBUILD PARTITION = ALL WITH (ONLINE = ON)",
     "ALTER TABLE [s].[t] REBUILD PARTITION = ALL WITH (DATA_COMPRESSION = PAGE ON PARTITIONS (1 TO 3))",
     "ALTER TABLE [s].[t] REBUILD PARTITION = ALL WITH (DATA_COMPRESSION = LZ4)",
-    # partition functions and schemes are not objects of the model; their boundaries are operations
+    "TRUNCATE TABLE [s].[t] WITH (PARTITIONS (1 TO 3))",
+]
+
+MODELLED_PARTITION_STATEMENTS = [
+    "ALTER TABLE [s].[t] REBUILD PARTITION = 3 WITH (DATA_COMPRESSION = PAGE)",
     "CREATE PARTITION FUNCTION [PF_OrderYear] (date) AS RANGE RIGHT FOR VALUES ('2026-01-01')",
     "CREATE PARTITION SCHEME [PS_OrderYear] AS PARTITION [PF_OrderYear] ALL TO ([PRIMARY])",
     "ALTER PARTITION FUNCTION [PF_OrderYear]() SPLIT RANGE ('2027-01-01')",
@@ -1722,8 +1723,14 @@ PARTITION_OPERATIONS = [
     "DROP PARTITION SCHEME [PS_OrderYear]",
     "DROP PARTITION FUNCTION [PF_OrderYear]",
     "ALTER TABLE [s].[t] SWITCH PARTITION 1 TO [s].[u] PARTITION 1",
-    "TRUNCATE TABLE [s].[t] WITH (PARTITIONS (1 TO 3))",
 ]
+
+
+@pytest.mark.parametrize("sql", MODELLED_PARTITION_STATEMENTS)
+def test_modelled_partition_statements_are_accepted_in_model_batches(sql):
+    found = facts(sql, mode="nontx")
+    assert errors(found) == []
+    assert found.statement != ""
 
 
 @pytest.mark.parametrize("sql", PARTITION_OPERATIONS)

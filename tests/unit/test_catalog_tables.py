@@ -278,6 +278,16 @@ EXTENDED_COLUMNS: dict[str, tuple[str, ...]] = {
         "is_nullable",
         "collation_name",
     ),
+    "change_tracking": ("object_id", "is_track_columns_updated_on"),
+    "extended_properties": (
+        "kind",
+        "schema_name",
+        "object_name",
+        "level2_type",
+        "level2_name",
+        "prop_name",
+        "prop_value",
+    ),
 }
 PARTITION_COMP_COLUMNS = ("object_id", "index_id", "partition_number", "data_compression")
 COMPRESSION = {"NONE": 0, "ROW": 1, "PAGE": 2, "COLUMNSTORE": 3, "COLUMNSTORE_ARCHIVE": 4}
@@ -744,6 +754,13 @@ def extended_rows_from_model(model: Model) -> CatalogRows:
                         }
                     )
             case Table():
+                if obj.change_tracking is not None:
+                    rows["change_tracking"].append(
+                        {
+                            "object_id": object_id,
+                            "is_track_columns_updated_on": int(obj.change_tracking.track_columns_updated),
+                        }
+                    )
                 keyed = [c for c in obj.constraints if isinstance(c, PrimaryKey | Unique)] + list(obj.indexes)
                 keyed.sort(key=lambda item: not item.clustered)
                 if not any(item.clustered for item in keyed) and obj.partition_compressions:
@@ -768,6 +785,19 @@ def extended_rows_from_model(model: Model) -> CatalogRows:
                                     "data_compression": COMPRESSION[comp],
                                 }
                             )
+        if isinstance(obj, Schema | Table | ExternalTable | TableType | AliasType | Sequence | Synonym):
+            for prop in obj.extended_properties:
+                rows["extended_properties"].append(
+                    {
+                        "kind": obj.kind,
+                        "schema_name": obj.name if isinstance(obj, Schema) else obj.schema,
+                        "object_name": obj.name,
+                        "level2_type": prop.level2_type,
+                        "level2_name": prop.level2_name,
+                        "prop_name": prop.name,
+                        "prop_value": prop.value,
+                    }
+                )
     return rows
 
 
