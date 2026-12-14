@@ -347,13 +347,19 @@ def _is_int(value: Any) -> bool:
 
 
 def environment_stricter(policy: EnvironmentPolicy, state: EnvironmentState | None) -> list[str]:
-    """Where a live deploy environment is stricter than the baseline policy."""
+    """Where a live deploy environment is stricter than the baseline policy.
+
+    GitHub environment required reviewers use ANY-1 (OR) semantics: on an environment that
+    already requires reviewers (``preprod``, ``prod``), an extra reviewer weakens DBA approval
+    instead of strengthening it, so extra reviewers are only stricter when the policy has none.
+    """
     if state is None or policy.name.endswith("-plan"):
         return []
     notes: list[str] = []
-    extra_reviewers = sorted(set(state.reviewers) - set(policy.reviewers))
-    if extra_reviewers:
-        notes.append(f"environment {policy.name}: extra reviewer(s) {extra_reviewers}")
+    if not policy.reviewers:
+        extra_reviewers = sorted(set(state.reviewers) - set(policy.reviewers))
+        if extra_reviewers:
+            notes.append(f"environment {policy.name}: extra reviewer(s) {extra_reviewers}")
     if state.prevent_self_review and not policy.prevent_self_review:
         notes.append(f"environment {policy.name}: prevent_self_review is True (policy False)")
     if policy.name not in REVIEWED and state.admins_can_bypass is False:
@@ -380,10 +386,27 @@ def environment_changes(repo: str, policy: EnvironmentPolicy, state: Environment
                 )
             merged_reviewers = policy.reviewers
             merged_prevent_self_review = policy.prevent_self_review
-        else:
+        elif policy.reviewers:
+            # GitHub required reviewers use ANY-1 (OR) semantics: extra reviewers weaken DBA
+            # approval, so reviewed environments must match the policy reviewer list exactly.
             missing_reviewers = sorted(set(policy.reviewers) - set(state.reviewers))
-            if missing_reviewers:
+            extra_reviewers = sorted(set(state.reviewers) - set(policy.reviewers))
+            if extra_reviewers and not missing_reviewers:
+                problems.append(
+                    f"extra unauthorized reviewer(s) {extra_reviewers} weaken required approval "
+                    f"(reviewers are {list(state.reviewers)}, policy {list(policy.reviewers)})"
+                )
+            elif missing_reviewers or extra_reviewers:
                 problems.append(f"reviewers are {list(state.reviewers)}, policy {list(policy.reviewers)}")
+            if policy.prevent_self_review and not state.prevent_self_review:
+                problems.append(
+                    f"prevent self-review is {state.prevent_self_review}, policy {policy.prevent_self_review}"
+                )
+            merged_reviewers = policy.reviewers
+            merged_prevent_self_review = policy.prevent_self_review or state.prevent_self_review
+        else:
+            # Unreviewed deploy environments (dev, sandbox, test): adding a reviewer or
+            # prevent_self_review is strictly tighter than zero reviewers.
             if policy.prevent_self_review and not state.prevent_self_review:
                 problems.append(
                     f"prevent self-review is {state.prevent_self_review}, policy {policy.prevent_self_review}"
@@ -695,7 +718,10 @@ def expected_runner_groups(
 
 
 def runner_group_findings(
-    groups: Sequence[Mapping[str, Any]], *, managed_identity: bool = False
+    groups: Sequence[Mapping[str, Any]],
+    *,
+    managed_identity: bool = False,
+    expected_ref: str | None = None,
 ) -> tuple[list[str], list[str]]:
     """Compare live org runner groups with the policy. Returns (problems, stricter_notes)."""
     by_name = {str(group["name"]): group for group in groups if "name" in group}
@@ -742,6 +768,11 @@ def runner_group_findings(
                                 f"disallowed workflow {text!r} (allowed: {', '.join(allowed_workflows)})"
                             )
                         continue
+                    if expected_ref is not None and ref != expected_ref:
+                        group_problems.append(
+                            f"workflow {text!r} is pinned to {ref!r}, expected {expected_ref!r}"
+                        )
+                        continue
                     seen_workflows.add(wf_name)
                 if not group_problems:
                     omitted = sorted(set(allowed_workflows) - seen_workflows)
@@ -754,7 +785,13 @@ def runner_group_findings(
     return problems, notes
 
 
-def check_runner_groups(call: Gh, org: str, *, managed_identity: bool = False) -> tuple[list[str], list[str]]:
+def check_runner_groups(
+    call: Gh,
+    org: str,
+    *,
+    managed_identity: bool = False,
+    expected_ref: str | None = None,
+) -> tuple[list[str], list[str]]:
     """Inspect org runner groups via gh api. Handles 403/no-org-admin as a manual item."""
     expected_names = [name for name, _, _ in expected_runner_groups(managed_identity=managed_identity)]
     try:
@@ -776,7 +813,7 @@ def check_runner_groups(call: Gh, org: str, *, managed_identity: bool = False) -
             )
         raise
     groups = answer.get("runner_groups") or []
-    return runner_group_findings(groups, managed_identity=managed_identity)
+    return runner_group_findings(groups, managed_identity=managed_identity, expected_ref=expected_ref)
 
 
 # --------------------------------------------------------------------------- Azure commands
@@ -790,6 +827,16 @@ def project_name(repo: str) -> str:
 
 SUBJECT_PREFIX = re.compile(r"repo:[A-Za-z0-9._@/-]+")
 TOOL_TAG = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9-]+)?")
+TOOL_SHA = re.compile(r"[0-9a-f]{40}")
+
+
+def _tool_ref_parts(ref: str) -> tuple[str, str]:
+    """Return (oidc_ref_after_at, credential_name_slug) for a tool tag or 40-hex commit SHA."""
+    if TOOL_TAG.fullmatch(ref):
+        return f"refs/tags/{ref}", ref.replace(".", "-")
+    if TOOL_SHA.fullmatch(ref):
+        return ref, f"sha-{ref[:12]}"
+    raise ValueError(f"not a tool tag or 40-hex commit SHA: {ref!r}")
 
 
 @dataclass(frozen=True)
@@ -880,19 +927,32 @@ def subject(
     workflow: str | None = None,
     tool_tag: str | None = None,
     prefix: str | None = None,
+    *,
+    tool_sha: str | None = None,
 ) -> str:
     """Federated-credential subject. With a workflow: the form that holds job_workflow_ref.
 
     prefix is the repository part that GitHub sends (sub_claim_prefix of the OIDC customization
     API). A repository with the immutable subject form sends repo:OWNER@ID/NAME@ID, not
     repo:OWNER/NAME (seen in the azure/login log of a real run). Entra compares the whole text.
+    When reusable workflows are pinned to a 40-hex commit SHA (``port_to_org.py --pin-sha``),
+    GitHub sends ``@<sha>`` (not ``@refs/tags/<tag>``) in ``job_workflow_ref``; pass ``tool_sha``
+    or a 40-hex SHA in ``tool_tag``.
     """
     if prefix is not None and not SUBJECT_PREFIX.fullmatch(prefix):
         raise ValueError(f"not a subject prefix: {prefix!r}")
     short = f"{prefix or f'repo:{repo}'}:environment:{environment}"
     if workflow is None:
         return short
-    return f"{short}:job_workflow_ref:{TOOL_REPO}/.github/workflows/{workflow}@refs/tags/{tool_tag}"
+    if tool_sha is not None:
+        if not TOOL_SHA.fullmatch(tool_sha):
+            raise ValueError(f"not a 40-hex commit SHA: {tool_sha!r}")
+        oidc_ref = tool_sha
+    elif tool_tag is not None and TOOL_SHA.fullmatch(tool_tag):
+        oidc_ref = tool_tag
+    else:
+        oidc_ref = f"refs/tags/{tool_tag}"
+    return f"{short}:job_workflow_ref:{TOOL_REPO}/.github/workflows/{workflow}@{oidc_ref}"
 
 
 def _credential(identity: str, name: str, subject_text: str) -> str:
@@ -932,10 +992,20 @@ def azure_commands(
     *,
     with_security: bool = False,
     subject_notes: Sequence[str] = (),
+    tool_sha: str | None = None,
 ) -> str:
     """Shell text for a human to review and run. Nothing in it is a secret."""
-    tag = f"v{tool_version}"
-    slug = tag.replace(".", "-")
+    if tool_sha is not None:
+        if not TOOL_SHA.fullmatch(tool_sha):
+            raise ValueError(f"not a 40-hex commit SHA: {tool_sha!r}")
+        ref_desc = f"commit {tool_sha}"
+        _, slug = _tool_ref_parts(tool_sha)
+        tag_arg: str | None = None
+    else:
+        tag = f"v{tool_version}"
+        ref_desc = f"tag {tag}"
+        _, slug = _tool_ref_parts(tag)
+        tag_arg = tag
     shown = prefix or f"repo:{repo}"
     lines = [
         f"# azsqlcd: identities and federated credentials for {repo}",
@@ -989,7 +1059,7 @@ def azure_commands(
     lines += [
         "",
         "# 3. BLOCKING FOR PROD (A29). The subject of the prod deploy identity must hold job_workflow_ref,",
-        f"#    so that only the reusable workflows of {TOOL_REPO} at tag {tag} can get its token.",
+        f"#    so that only the reusable workflows of {TOOL_REPO} at {ref_desc} can get its token.",
         f"#    Section 2 has no credential for environment prod: never create {shown}:environment:prod.",
     ]
     if with_security:
@@ -1002,12 +1072,18 @@ def azure_commands(
         "#      a. create the credentials below;",
         "#      b. run the gh command; from then on every environment sends the long subject;",
         "#      c. delete the credentials of section 2, which no longer match.",
-        "#    A tool upgrade changes the tag in the subject. Create the credentials for the new tag",
-        "#    before the pull request that changes the tag in the workflows; delete the old ones after.",
+        "#    A tool upgrade changes the ref in the subject. Create the credentials for the new ref",
+        "#    before the pull request that changes the ref in the workflows; delete the old ones after.",
     ]
     for identity, environment, workflow in _long_credential_specs(with_security=with_security):
         name = f"{environment}-{workflow.removesuffix('.yml')}-{slug}"
-        lines.append(_credential(identity, name, subject(repo, environment, workflow, tag, prefix)))
+        lines.append(
+            _credential(
+                identity,
+                name,
+                subject(repo, environment, workflow, tag_arg, prefix, tool_sha=tool_sha),
+            )
+        )
     claims = " ".join(f'-f "include_claim_keys[]={claim}"' for claim in OIDC_CLAIMS)
     lines.append(
         f"gh api --method PUT repos/{repo}/actions/oidc/customization/sub -F use_default=false {claims}"
@@ -1023,18 +1099,18 @@ def bump_commands(
     *,
     with_security: bool = False,
 ) -> str:
-    """Offline upgrade commands and checklist for moving a database repo from old_tag to new_tag."""
-    if not TOOL_TAG.fullmatch(old_tag):
-        raise ValueError(f"not a tool tag: {old_tag!r}")
-    if not TOOL_TAG.fullmatch(new_tag):
-        raise ValueError(f"not a tool tag: {new_tag!r}")
+    """Offline upgrade commands and checklist for moving a database repo from old_tag to new_tag.
+
+    Both ``old_tag`` and ``new_tag`` accept either a semantic tag (``v1.0.0``) or a 40-hex
+    commit SHA (for repositories pinned with ``port_to_org.py --pin-sha``).
+    """
+    _, old_slug = _tool_ref_parts(old_tag)
+    _, new_slug = _tool_ref_parts(new_tag)
     if old_tag == new_tag:
-        raise ValueError(f"old and new tags must differ: {old_tag!r}")
+        raise ValueError(f"old and new refs must differ: {old_tag!r}")
     if prefix is not None and not SUBJECT_PREFIX.fullmatch(prefix):
         raise ValueError(f"not a subject prefix: {prefix!r}")
 
-    old_slug = old_tag.replace(".", "-")
-    new_slug = new_tag.replace(".", "-")
     shown = prefix or f"repo:{repo}"
     specs = _long_credential_specs(with_security=with_security)
 
@@ -1043,8 +1119,8 @@ def bump_commands(
         "# Offline print-only helper: review, set RG, and run the steps in order.",
         f"# Subject prefix of every credential below: {shown}",
         f"# Entra limit: at most {FEDERATED_CREDENTIAL_LIMIT} federated credentials per managed identity.",
-        "#   $PROJECT-nonprod-plan needs 9 per tag (3 environments x 3 workflows): 2 tags = 18 fit,",
-        "#   3 tags = 27 exceed the limit. Delete any older tag before Step 1, and always run Step 4.",
+        "#   $PROJECT-nonprod-plan needs 9 per ref (3 environments x 3 workflows): 2 refs = 18 fit,",
+        "#   3 refs = 27 exceed the limit. Delete any older ref before Step 1, and always run Step 4.",
         'RG="<resource group>"',
         f'PROJECT="{project_name(repo)}"  # must equal [project].name in azsqlcd.toml',
         "",
@@ -1064,7 +1140,7 @@ def bump_commands(
         f"#    With managed-identity split: -deploy groups get {', '.join(DEPLOY_WORKFLOWS)} "
         "only (never drift.yml);",
         f"#    plan groups get {', '.join(PLAN_WORKFLOWS)} only.",
-        "#    If self-hosted runners use AZSQLCD_OFFLINE=1, warm the uv cache for the new tag first.",
+        "#    If self-hosted runners use AZSQLCD_OFFLINE=1, warm the uv cache for the new ref first.",
         "",
         f"# 3. Update workflow references in {repo} in ONE pull request (reviewed by CODEOWNERS):",
         f"#    - [ ] Run `azsqlcd lint` with {new_tag} locally (build lints merged migrations too).",
@@ -1075,7 +1151,7 @@ def bump_commands(
         f"#    - [ ] .github/workflows/resolve.yml: replace every @{old_tag} with @{new_tag} "
         "(release.yml, resolve.yml).",
         f"#    - [ ] Confirm zero @{old_tag} references remain in .github/workflows/.",
-        "#    - [ ] Merge the pull request and verify a run succeeds on the new tag.",
+        "#    - [ ] Merge the pull request and verify a run succeeds on the new ref.",
         "#          Any earlier gated plan is now stale (STALE_PLAN: tool_digest changed); plan again.",
         "",
         f"# 4. Delete {old_tag} federated credentials AFTER the pull request merges and succeeds",
@@ -1110,6 +1186,7 @@ def run(
     *,
     check_runners: bool = False,
     managed_identity: bool = False,
+    expected_ref: str | None = None,
 ) -> int:
     """Compare, and apply unless `check`. Returns the exit code: 0 = the repository meets the policy."""
     org = repo.split("/", 1)[0]
@@ -1124,7 +1201,9 @@ def run(
         out(f"note: stricter setting preserved: {note}")
     manual = manual_items(repo, live)
     if check_runners or managed_identity:
-        runner_manual, runner_notes = check_runner_groups(call, org, managed_identity=managed_identity)
+        runner_manual, runner_notes = check_runner_groups(
+            call, org, managed_identity=managed_identity, expected_ref=expected_ref
+        )
         manual += runner_manual
         for note in runner_notes:
             out(f"note: stricter setting preserved: {note}")
@@ -1156,6 +1235,7 @@ def run_tool_repo(
     *,
     check_runners: bool = False,
     managed_identity: bool = False,
+    expected_ref: str | None = None,
 ) -> int:
     """Compare or apply tool-repository governance settings. Returns 0 when the repo meets policy."""
     live = read_tool_live(call, repo)
@@ -1169,7 +1249,9 @@ def run_tool_repo(
     manual: list[str] = []
     if check_runners or managed_identity:
         org = repo.split("/", 1)[0]
-        runner_manual, runner_notes = check_runner_groups(call, org, managed_identity=managed_identity)
+        runner_manual, runner_notes = check_runner_groups(
+            call, org, managed_identity=managed_identity, expected_ref=expected_ref
+        )
         manual += runner_manual
         for note in runner_notes:
             out(f"note: stricter setting preserved: {note}")
@@ -1206,8 +1288,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     mode.add_argument(
         "--bump",
         nargs=2,
-        metavar=("OLD_TAG", "NEW_TAG"),
-        help="print offline federated-credential upgrade commands and workflow checklist for a tag bump",
+        metavar=("OLD_REF", "NEW_REF"),
+        help="print offline federated-credential upgrade commands and checklist for a tag or SHA bump",
     )
     parser.add_argument(
         "--subject-prefix",
@@ -1226,6 +1308,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="with --print-azure or --bump: include gated <project>-<env>-security identities "
         'for [security] mode = "separate_identity"',
+    )
+    parser.add_argument(
+        "--tool-sha",
+        metavar="SHA",
+        help="with --print-azure, --check-runners or --managed-identity: 40-hex commit SHA when reusable "
+        "workflows are SHA-pinned (`port_to_org.py --pin-sha`), so job_workflow_ref matches @<sha>",
     )
     args = parser.parse_args(argv)
     owner, _, name = args.repo.partition("/")
@@ -1249,13 +1337,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("cannot combine --detect-subject with --subject-prefix")
     if args.with_security and not offline_mode:
         parser.error("--with-security is an option of --print-azure or --bump")
+    if args.tool_sha is not None:
+        if not TOOL_SHA.fullmatch(args.tool_sha):
+            parser.error("--tool-sha must be a 40-character lowercase hexadecimal commit SHA")
+        if not (args.print_azure or args.check_runners or args.managed_identity):
+            parser.error("--tool-sha is an option of --print-azure, --check-runners or --managed-identity")
 
     if args.bump:
         old_tag, new_tag = args.bump
-        if not TOOL_TAG.fullmatch(old_tag) or not TOOL_TAG.fullmatch(new_tag):
-            parser.error("--bump tags must look like vX.Y.Z, for example v0.3.0 v1.0.0")
+        try:
+            _tool_ref_parts(old_tag)
+            _tool_ref_parts(new_tag)
+        except ValueError:
+            parser.error("--bump refs must be tags like vX.Y.Z or 40-hex commit SHAs")
         if old_tag == new_tag:
-            parser.error("--bump OLD_TAG and NEW_TAG must be different")
+            parser.error("--bump OLD_REF and NEW_REF must be different")
         sys.stdout.write(
             bump_commands(
                 args.repo,
@@ -1285,6 +1381,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 prefix,
                 with_security=args.with_security,
                 subject_notes=subject_notes,
+                tool_sha=args.tool_sha,
             )
         )
         return 0
@@ -1298,6 +1395,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print,
                 check_runners=args.check_runners,
                 managed_identity=args.managed_identity,
+                expected_ref=args.tool_sha,
             )
         except SetupError as error:
             print(f"setup_repo: {error}", file=sys.stderr)
@@ -1314,6 +1412,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             print,
             check_runners=args.check_runners,
             managed_identity=args.managed_identity,
+            expected_ref=args.tool_sha,
         )
     except SetupError as error:
         print(f"setup_repo: {error}", file=sys.stderr)

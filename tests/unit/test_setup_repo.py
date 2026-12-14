@@ -889,6 +889,47 @@ def test_apply_merges_without_weakening_stricter_ruleset_settings():
 
 def test_stricter_environment_settings_pass_check_and_are_preserved_on_apply():
     github = at_policy()
+    # Stricter settings on reviewed environments: prevent_self_review on preprod (AND semantics).
+    # Unreviewed deploy environments (test): adding a reviewer, prevent_self_review, or disabling
+    # admin bypass is stricter than zero reviewers.
+    github.environments["preprod"]["prevent_self_review"] = True
+    github.environments["test"]["reviewers"] = [{"type": "Team", "id": 77}]
+    github.environments["test"]["prevent_self_review"] = True
+    github.environments["test"]["can_admins_bypass"] = False
+
+    code, lines = check(github)
+    assert code == 0 and github.writes == []
+    joined = "\n".join(lines)
+    assert "environment preprod: prevent_self_review is True (policy False)" in joined
+    assert "environment test: extra reviewer(s) ['Team:77']" in joined
+    assert "environment test: prevent_self_review is True (policy False)" in joined
+    assert "environment test: admin bypass is disabled" in joined
+
+    # Now weaken prod (drop DBA team and self-review guard) and test (open branches).
+    github.environments["prod"]["reviewers"] = []
+    github.environments["prod"]["prevent_self_review"] = False
+    github.environments["test"]["deployment_branch_policy"] = None
+    github.branch_policies["test"] = {}
+
+    assert check(github)[0] == 1
+    assert apply(github)[0] == 0
+    assert github.environments["prod"]["reviewers"] == [{"type": "Team", "id": TEAM_ID}]
+    assert github.environments["prod"]["prevent_self_review"] is True
+    assert github.environments["preprod"]["prevent_self_review"] is True
+    assert github.environments["test"]["reviewers"] == [{"type": "Team", "id": 77}]
+    assert github.environments["test"]["prevent_self_review"] is True
+    assert github.environments["test"]["can_admins_bypass"] is False
+    assert list(github.branch_policies["test"].values()) == ["main"]
+
+    github.writes.clear()
+    assert apply(github)[0] == 0 and github.writes == []
+    assert check(github)[0] == 0
+
+
+def test_extra_reviewer_on_reviewed_environment_weakens_dba_approval_and_is_removed():
+    # GitHub environment required reviewers use ANY-1 (OR) semantics: an extra user or team on
+    # preprod or prod lets that reviewer approve without DBA sign-off.
+    github = at_policy()
     github.environments["prod"]["reviewers"] = [
         {"type": "Team", "id": TEAM_ID},
         {"type": "User", "id": 9},
@@ -898,40 +939,19 @@ def test_stricter_environment_settings_pass_check_and_are_preserved_on_apply():
         {"type": "Team", "id": 99},
     ]
     github.environments["preprod"]["prevent_self_review"] = True
-    github.environments["test"]["reviewers"] = [{"type": "Team", "id": 77}]
-    github.environments["test"]["prevent_self_review"] = True
-    github.environments["test"]["can_admins_bypass"] = False
 
     code, lines = check(github)
-    assert code == 0 and github.writes == []
+    assert code == 1 and github.writes == []
     joined = "\n".join(lines)
-    assert "environment prod: extra reviewer(s) ['User:9']" in joined
-    assert "environment preprod: extra reviewer(s) ['Team:99']" in joined
-    assert "environment preprod: prevent_self_review is True (policy False)" in joined
-    assert "environment test: extra reviewer(s) ['Team:77']" in joined
-    assert "environment test: prevent_self_review is True (policy False)" in joined
-    assert "environment test: admin bypass is disabled" in joined
+    assert "differs: environment prod: extra unauthorized reviewer(s) ['User:9']" in joined
+    assert "differs: environment preprod: extra unauthorized reviewer(s) ['Team:99']" in joined
+    assert not any("extra reviewer(s) ['User:9']" in line and line.startswith("note:") for line in lines)
 
-    # Now weaken prod (drop DBA team and self-review guard) and test (open branches).
-    github.environments["prod"]["reviewers"] = [{"type": "User", "id": 9}]
-    github.environments["prod"]["prevent_self_review"] = False
-    github.environments["test"]["deployment_branch_policy"] = None
-    github.branch_policies["test"] = {}
-
-    assert check(github)[0] == 1
     assert apply(github)[0] == 0
-    assert sorted((r["type"], r["id"]) for r in github.environments["prod"]["reviewers"]) == [
-        ("Team", TEAM_ID),
-        ("User", 9),
-    ]
-    assert github.environments["prod"]["prevent_self_review"] is True
-    assert github.environments["test"]["reviewers"] == [{"type": "Team", "id": 77}]
-    assert github.environments["test"]["prevent_self_review"] is True
-    assert github.environments["test"]["can_admins_bypass"] is False
-    assert list(github.branch_policies["test"].values()) == ["main"]
-
-    github.writes.clear()
-    assert apply(github)[0] == 0 and github.writes == []
+    assert github.environments["prod"]["reviewers"] == [{"type": "Team", "id": TEAM_ID}]
+    assert github.environments["preprod"]["reviewers"] == [{"type": "Team", "id": TEAM_ID}]
+    # Stricter prevent_self_review on preprod is still preserved when unauthorized reviewers are removed.
+    assert github.environments["preprod"]["prevent_self_review"] is True
     assert check(github)[0] == 0
 
 
@@ -1485,6 +1505,80 @@ def test_bump_supports_subject_prefix_and_with_security(capsys: pytest.CaptureFi
     ],
 )
 def test_new_cli_invalid_argument_combinations_exit_2(argv):
+    with pytest.raises(SystemExit) as stop:
+        setup_repo.main(argv)
+    assert stop.value.code == 2
+
+
+# ------------------------------------------------------------------ P1-4: --tool-sha OIDC & runner checks
+
+SAMPLE_SHA = "a" * 40
+SAMPLE_SHA_2 = "b" * 40
+
+
+def test_print_azure_tool_sha_emits_sha_oidc_subjects_and_slugs(capsys: pytest.CaptureFixture[str]):
+    assert setup_repo.main(["--repo", REPO, "--print-azure", "--tool-sha", SAMPLE_SHA]) == 0
+    printed = capsys.readouterr().out
+    lines = printed.splitlines()
+    long_creds = [(i, s) for i, s in credentials(lines) if "job_workflow_ref" in s]
+    assert len(long_creds) == 30
+    assert all(s.endswith(f"@{SAMPLE_SHA}") for _, s in long_creds)
+    assert all("@refs/tags/" not in s for _, s in long_creds)
+    assert f"-sha-{SAMPLE_SHA[:12]}" in printed
+    assert f"at commit {SAMPLE_SHA}" in printed
+
+
+def test_bump_supports_tag_to_sha_and_sha_to_sha(capsys: pytest.CaptureFixture[str]):
+    assert setup_repo.main(["--repo", REPO, "--bump", "v1.0.0", SAMPLE_SHA]) == 0
+    printed = capsys.readouterr().out
+    creates = [
+        line for line in printed.splitlines() if line.startswith("az identity federated-credential create")
+    ]
+    deletes = [
+        line for line in printed.splitlines() if line.startswith("az identity federated-credential delete")
+    ]
+    assert len(creates) == 30 and len(deletes) == 30
+    assert all(f'@{SAMPLE_SHA}"' in line and f"-sha-{SAMPLE_SHA[:12]}" in line for line in creates)
+    assert all("-v1-0-0" in line for line in deletes)
+
+    assert setup_repo.main(["--repo", REPO, "--bump", SAMPLE_SHA, SAMPLE_SHA_2]) == 0
+    printed2 = capsys.readouterr().out
+    assert f'@{SAMPLE_SHA_2}"' in printed2
+    assert f"-sha-{SAMPLE_SHA[:12]}" in printed2
+
+
+def test_check_runners_with_tool_sha_rejects_tag_mismatch_and_accepts_matching_sha():
+    github = at_policy()
+    all_wfs = list(setup_repo.ALL_RUNNER_WORKFLOWS)
+    github.runner_groups = [
+        _runner_group("azsql-nonprod", all_wfs, tag=SAMPLE_SHA),
+        _runner_group("azsql-prod", all_wfs, tag=SAMPLE_SHA),
+    ]
+    lines: list[str] = []
+    assert (
+        setup_repo.run(github, REPO, "dba", True, lines.append, check_runners=True, expected_ref=SAMPLE_SHA)
+        == 0
+    )
+
+    github.runner_groups[1] = _runner_group("azsql-prod", all_wfs, tag="refs/tags/v1.0.0")
+    lines.clear()
+    assert (
+        setup_repo.run(github, REPO, "dba", True, lines.append, check_runners=True, expected_ref=SAMPLE_SHA)
+        == 1
+    )
+    assert any("expected" in line and SAMPLE_SHA in line for line in lines)
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--repo", REPO, "--print-azure", "--tool-sha", "not-a-sha"],
+        ["--repo", REPO, "--print-azure", "--tool-sha", "A" * 40],
+        ["--repo", REPO, "--dba-team", "dba", "--check", "--tool-sha", SAMPLE_SHA],
+        ["--repo", REPO, "--bump", "v0.3.0", "v1.0.0", "--tool-sha", SAMPLE_SHA],
+    ],
+)
+def test_tool_sha_invalid_args_exit_2(argv):
     with pytest.raises(SystemExit) as stop:
         setup_repo.main(argv)
     assert stop.value.code == 2

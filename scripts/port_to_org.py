@@ -684,6 +684,12 @@ def run(
         out(f"{total} reference(s) to {port.old_owner} left in {len(found)} file(s)")
     else:
         out(f"rewrote {total} reference(s) in {len(found)} file(s)")
+    if pin_sha is not None and not check:
+        out(
+            f"note: workflows are pinned to SHA {pin_sha}; pass --tool-sha {pin_sha} to "
+            "scripts/setup_repo.py --print-azure (and --check-runners) so Entra OIDC "
+            f"job_workflow_ref subjects match @{pin_sha}."
+        )
     return 1 if in_source or (check and found) else 0
 
 
