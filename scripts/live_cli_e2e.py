@@ -1129,7 +1129,10 @@ class RunContext:
                 if prepend_batches:
                     lines = text.splitlines(keepends=True)
                     header_end = 0
-                    while header_end < len(lines) and lines[header_end].startswith("-- azsqlcd:"):
+                    while header_end < len(lines) and (
+                        lines[header_end].startswith("-- azsqlcd:migration ")
+                        or lines[header_end].startswith("-- azsqlcd:mode ")
+                    ):
                         header_end += 1
                     injected = "".join(f"{batch}\nGO\n" for batch in prepend_batches)
                     text = "".join(lines[:header_end]) + injected + "".join(lines[header_end:])
@@ -1218,6 +1221,7 @@ class RunContext:
             deploy_args += ["--expect-plan-file", str(plan_dir / "plan.json")]
         else:
             deploy_args.append("--inline-plan")
+        deploy_args.append("--verify-clean")
 
         deploy_res = self.check_cli(checks, f"{label}: azsqlcd deploy", deploy_args)
         return deploy_res.exit_code == 0, dist_dir, digest
@@ -1449,16 +1453,29 @@ def _table_partition_compressions(session: Session, schema: str, table: str) -> 
     return [int(val) for (val,) in rows_found]
 
 
-def _probe_external_file_format_support(session: Session, redactions: Mapping[str, str]) -> tuple[bool, str]:
-    """Probe whether target Azure SQL tier supports PolyBase external file formats/tables."""
-    probe_name = f"EFF_{SCHEMA}_probe"
+def _probe_external_file_format_support(
+    session: Session,
+    redactions: Mapping[str, str],
+    *,
+    eds_name: str | None = None,
+    schema: str = SCHEMA,
+) -> tuple[bool, str]:
+    """Probe whether target Azure SQL tier supports external file formats and external tables."""
+    probe_ff = f"EFF_{SCHEMA}_probe"
+    probe_et = names.qualified(schema, "ExtProbeFeed")
     try:
         session.execute("BEGIN TRANSACTION;")
         try:
             session.execute(
-                f"CREATE EXTERNAL FILE FORMAT {names.quote(probe_name)} "
+                f"CREATE EXTERNAL FILE FORMAT {names.quote(probe_ff)} "
                 "WITH (FORMAT_TYPE = DELIMITEDTEXT, FORMAT_OPTIONS (FIELD_TERMINATOR = N','));"
             )
+            if eds_name is not None:
+                session.execute(
+                    f"CREATE EXTERNAL TABLE {probe_et} ([Id] int NOT NULL) "
+                    f"WITH (DATA_SOURCE = {names.quote(eds_name)}, LOCATION = N'/demo/', "
+                    f"FILE_FORMAT = {names.quote(probe_ff)});"
+                )
         finally:
             session.execute("IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;")
         return True, ""
@@ -1669,7 +1686,12 @@ def pass_p2_partitions_and_external(ctx: RunContext) -> PassResult:
         )
 
     # 2h. External file format + external table (skip cleanly with reason if tier lacks PolyBase).
-    polybase_ok, skip_reason = _probe_external_file_format_support(ctx.inspector, ctx.redactions)
+    polybase_ok, skip_reason = _probe_external_file_format_support(
+        ctx.inspector,
+        ctx.redactions,
+        eds_name=EDS_LAKE if eds_ok else None,
+        schema=SCHEMA,
+    )
     if not polybase_ok:
         checks.append(
             CheckResult(
@@ -1738,7 +1760,7 @@ def _probe_lint_supports_view_file(ctx: RunContext, view_text: str) -> bool:
         lake_url=ctx.repo.lake_url,
         with_seed_objects=False,
     )
-    probe_repo.write(names.path_for("VIEW", SCHEMA, "vw_Probe"), view_text)
+    probe_repo.write(names.path_for("VIEW", SCHEMA, "vw_OrderTotals"), view_text)
     res = ctx.exec_cli(["lint", "--root", str(probe_repo.root)], cwd=probe_repo.root)
     return res.exit_code == 0
 
@@ -2277,7 +2299,7 @@ def pass_p4_escape_hatch_and_adopt(ctx: RunContext) -> PassResult:
     legacy_key = names.object_key("PROCEDURE", SCHEMA, "usp_LegacyAdopt")
     ctx.inspector.execute(f"CREATE PROCEDURE {legacy_proc} AS SELECT 1 AS [Legacy];")
     if cli_supports_subcommand(ctx.cli, "adopt", ctx.repo.root):
-        ctx.check_cli(
+        adopt_res = ctx.check_cli(
             checks,
             "p4_adopt: azsqlcd adopt brings unmanaged object under management",
             [
@@ -2292,6 +2314,44 @@ def pass_p4_escape_hatch_and_adopt(ctx: RunContext) -> PassResult:
                 legacy_key,
             ],
         )
+        if adopt_res.exit_code == 0:
+            ctx.repo.commit("p4: adopt usp_LegacyAdopt")
+            adopt_dist = ctx.next_dir("dist_p4_adopt")
+            adopt_build = ctx.check_cli(
+                checks,
+                "p4_adopt: azsqlcd build after adopt",
+                ["build", "--commit", "HEAD", "--out", str(adopt_dist), *root_args],
+            )
+            adopt_digest = (
+                _extract_digest(adopt_build.stdout, adopt_dist) if adopt_build.exit_code == 0 else None
+            )
+            if adopt_digest is not None:
+                ctx.last_bundle_dir = adopt_dist
+                ctx.last_digest = adopt_digest
+                adopt_out = ctx.next_dir("adopt_module_p4")
+                ctx.check_cli(
+                    checks,
+                    "p4_adopt: azsqlcd resolve --adopt-module records adopted module",
+                    [
+                        "resolve",
+                        "--bundle",
+                        str(adopt_dist),
+                        "--digest",
+                        adopt_digest,
+                        "--env",
+                        ENV,
+                        "--target",
+                        ctx.target,
+                        "--confirm-database",
+                        ctx.database,
+                        "--reason",
+                        "live cli e2e adopt module",
+                        "--adopt-module",
+                        legacy_key,
+                        "--out",
+                        str(adopt_out),
+                    ],
+                )
     else:
         # Exercise existing resolve --adopt-module while explicitly recording top-level adopt as skipped.
         if ctx.last_bundle_dir is not None and ctx.last_digest is not None:
@@ -2373,7 +2433,8 @@ def pass_p5_optional_security(ctx: RunContext) -> PassResult:
             env=ENV,
             target=ctx.target,
             lake_url=ctx.repo.lake_url,
-            schemas=(SCHEMA,),
+            schemas=E2E_SCHEMAS,
+            allow_unmodelled_ddl=_supports_unmodelled_ddl(),
             with_security=True,
         ),
     )
@@ -2447,6 +2508,7 @@ def pass_p5_optional_security(ctx: RunContext) -> PassResult:
                 ENV,
                 "--target",
                 ctx.target,
+                "--inline-plan",
                 "--out",
                 str(sec_out),
             ],

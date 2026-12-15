@@ -94,6 +94,9 @@ number and date. Version numbers follow semantic versioning.
 
 - `N6-F2`: reject duplicate clustered primary key / unique constraint / clustered index definitions
   in `model.py` and `parse.py`.
+- Partition scheme catalog read-back (`catalog_tables.py`): filter `dds.[destination_id] <= pf.[fanout]`
+  and normalise `ALL TO` captures so trailing `NEXT USED` rows left after `MERGE RANGE` and
+  partition-count changes after `SPLIT RANGE` do not trigger false `DRIFT_FOUND`.
 - Temporal heap replay (`replay.py`) no longer drops `DATA_COMPRESSION` across
   `SYSTEM_VERSIONING = OFF` / `ON`.
 - `N2-F5`: `plan` and `drift` detect migrations withdrawn with no replacement after a database
