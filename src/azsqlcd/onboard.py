@@ -34,12 +34,14 @@ from typing import Any, NamedTuple
 from azsqlcd import (
     catalog,
     catalog_tables,
+    emit,
     lint,
     modules,
     names,
     plan,
     products,
     runner,
+    security,
     set_aside,
     state,
     tables,
@@ -641,7 +643,7 @@ def _acknowledged(bundle: Bundle, env: str) -> frozenset[str]:
     if data is None:
         return frozenset()
     try:
-        doc = tomllib.loads(data.decode("utf-8"))
+        doc = tomllib.loads(data.decode("utf-8-sig"))
         listed = doc.get("modules")
         if set(doc) != {"modules"} or not isinstance(listed, list):
             raise ValueError
@@ -727,13 +729,29 @@ def _compare(
         if catalog_key is not None:
             named.add(catalog_key)
         if key.casefold() in indexed:
-            # no capture, so no row: the view stays unmanaged in this target
-            items.append(BaselineItem(key, ONLY_HERE, note=f"{INDEXED_VIEW}. Its file is not recorded"))
-            continue
+            if not module.view_indexes:
+                # no capture, so no row: the view stays unmanaged in this target
+                items.append(BaselineItem(key, ONLY_HERE, note=f"{INDEXED_VIEW}. Its file is not recorded"))
+                continue
+            live_ix = catalog.view_indexes(session, [key]).get(key, [])
+            declared_names = {fold(n) for n in module.view_index_names}
+            live_names = {fold(ix["name"]) for ix in live_ix}
+            if not live_names <= declared_names:
+                items.append(BaselineItem(key, ONLY_HERE, note=f"{INDEXED_VIEW}. Its file is not recorded"))
+                continue
+            capture = {**capture, "view_indexes": live_ix}
         captures[key] = capture
         text, as_exported = _live_text(capture, catalog_key)
         data = _utf8(text)
-        if as_exported and data is not None and modules.checksum(data) == module.checksum:
+        expected_def_sha = (
+            modules.checksum(module.definition_text.encode("utf-8"))
+            if module.view_indexes or module.extended_properties
+            else module.checksum
+        )
+        indexes_match = not module.view_indexes or {
+            fold(ix["name"]) for ix in capture.get("view_indexes", [])
+        } == {fold(n) for n in module.view_index_names}
+        if as_exported and data is not None and modules.checksum(data) == expected_def_sha and indexes_match:
             other = _not_as_deployed(capture)
             if other:
                 # the text is the text of the file and the module is not the module of a deploy:
@@ -1274,6 +1292,11 @@ def drift(
     managed = {key: row for key, row in recorded.objects.items() if row.status == "managed"}
     module_keys = [key for key in managed if names.parse_object_key(key)[0] in names.MODULE_KINDS]
     live = catalog.capture_modules(session, module_keys)
+    managed_indexed = [key for key in module_keys if key in live and "view_indexes" in managed[key].capture]
+    if managed_indexed:
+        live_view_ix = catalog.view_indexes(session, managed_indexed)
+        for key in managed_indexed:
+            live[key] = {**live[key], "view_indexes": live_view_ix.get(key, [])}
     differing = {
         key: catalog.capture_differences(managed[key].capture, live[key])
         for key in module_keys
@@ -1291,7 +1314,8 @@ def drift(
         for key in module_keys
         if key not in live
     ]
-    # a managed view that has an index now: the capture does not hold the index, the catalog does
+    # a managed plain view that acquired an undeclared index is drift; managed indexed views
+    # compare their declared indexes via "view_indexes" above
     indexed = {key.casefold() for key in catalog.indexed_views(session)}
     items += [
         DriftItem(
@@ -1302,7 +1326,7 @@ def drift(
             MANAGED,
         )
         for key in module_keys
-        if key in live and key.casefold() in indexed
+        if key in live and "view_indexes" not in managed[key].capture and key.casefold() in indexed
     ]
     kinds = names.MODULE_KINDS + (() if table_hooks is None else ("TABLE", "SEQUENCE", "SYNONYM"))
     managed_without_case = {key.casefold() for key in managed}
@@ -1331,6 +1355,22 @@ def drift(
             for name in catalog.list_schemas(session)
             if not scope.listed(name)
         ]
+    if config.security.enabled:
+        env_obj = config.env.get(env)
+        env_vars = env_obj.vars_map if env_obj is not None else {}
+        sec_spec, sec_findings = security.read_security_files(bundle.files, env_vars=env_vars, env_name=env)
+        if not any(f.severity == security.ERROR for f in sec_findings):
+            live_sec = security.read_live_security(session)
+            for item in security.security_drift(sec_spec, live_sec):
+                items.append(
+                    DriftItem(
+                        f"SECURITY:{item.kind}:{item.name}",
+                        item.status,
+                        None,
+                        None,
+                        MANAGED,
+                    )
+                )
     renames = [
         rename
         for key, differences in differing.items()
@@ -1380,3 +1420,111 @@ def export_drift(session: Session, key: str) -> tuple[str, bytes]:
         code = unfit.code if unfit.code == "SECRET_LITERAL" else "MODULE_NOT_EXPORTABLE"
         raise refused(code, f"{key}: {unfit.reason}", object=key, code=unfit.code) from None
     return path, data
+
+
+@dataclass(frozen=True)
+class AdoptResult:
+    """Result of `azsqlcd adopt`: one live object exported into its canonical repository file."""
+
+    key: str
+    path: str
+    data: bytes
+    was_unmanaged: bool
+    next_steps: tuple[str, ...]
+
+
+def adopt_object(session: Session, config: Config, key: str) -> AdoptResult:
+    """Read one live object (module or table-class) and return its canonical file and next steps.
+
+    Read-only: changes nothing in the database and writes nothing to disk. Refuses objects outside
+    [scope], objects that do not exist in the database, encrypted/unsupported/secret-bearing
+    objects, or invalid object keys.
+    """
+    try:
+        kind, schema, name = names.parse_object_key(key)
+    except ValueError:
+        raise refused(
+            "ADOPT_INVALID",
+            f"{key!r} is not a valid object key (for example TABLE:[sales].[Order] or "
+            "PROCEDURE:[sales].[usp_x])",
+            object=key,
+        ) from None
+    canonical_key = names.object_key(kind, schema, name)
+    if config.scope is not None:
+        why = out_of_scope(config.scope, canonical_key)
+        if why is not None:
+            raise refused(
+                "OUT_OF_SCOPE",
+                f"{canonical_key} cannot be adopted because {why}",
+                object=canonical_key,
+            )
+    was_unmanaged = any(fold(u) == fold(canonical_key) for u in config.unmanaged_objects)
+    steps: list[str] = []
+    if was_unmanaged:
+        steps.append(
+            f"Remove {canonical_key!r} from [unmanaged] objects in azsqlcd.toml in the same pull request."
+        )
+    if kind in names.MODULE_KINDS:
+        capture = catalog.capture_modules(session, [canonical_key]).get(canonical_key)
+        if capture is None or capture["kind"] != kind:
+            raise refused(
+                "ADOPT_NOT_FOUND",
+                f"{canonical_key}: the database has no live {kind.lower()} with this name",
+                object=canonical_key,
+            )
+        facts = _export_facts(session, config.scope, schema)
+        try:
+            _refuse_properties(canonical_key, capture, facts)
+            path, data, _ = _module_file(canonical_key, capture["definition"])
+        except _Unfit as unfit:
+            code = unfit.code if unfit.code == "SECRET_LITERAL" else "ADOPT_UNSUPPORTED"
+            raise refused(
+                code, f"{canonical_key}: {unfit.reason}", object=canonical_key, code=unfit.code
+            ) from None
+        steps.append(
+            f"Commit {path}, merge the pull request, and run "
+            f"`azsqlcd resolve --adopt-module {canonical_key}` (or `azsqlcd baseline`) on every target."
+        )
+        return AdoptResult(canonical_key, path, data, was_unmanaged, tuple(steps))
+
+    if kind in names.TABLE_CLASS_KINDS:
+        live = catalog_tables.read_model(session, keys=[canonical_key], include_extended=True)
+        for bad in live.unsupported:
+            if fold(bad.object_key) == fold(canonical_key):
+                raise refused(
+                    "ADOPT_UNSUPPORTED",
+                    f"{canonical_key}: {bad.reason}",
+                    object=canonical_key,
+                )
+        obj = live.model.get(canonical_key)
+        if obj is None:
+            raise refused(
+                "ADOPT_NOT_FOUND",
+                f"{canonical_key}: the database has no live {kind.lower()} with this name",
+                object=canonical_key,
+            )
+        text = emit.emit_object_file(obj)
+        data = text.encode("utf-8")
+        if _secret_literal(data):
+            raise refused(
+                "SECRET_LITERAL",
+                f"{canonical_key}: the live definition holds a PASSWORD = or SECRET = literal; "
+                "a secret is never written to a file",
+                object=canonical_key,
+            )
+        try:
+            path = names.path_for(kind, schema, name)
+        except ValueError as err:
+            raise refused("ADOPT_UNSUPPORTED", f"{canonical_key}: {err}", object=canonical_key) from None
+        schema_arg = f" --schema {schema}" if schema is not None else ""
+        steps.append(
+            f"Commit {path}, merge the pull request, and run "
+            f"`azsqlcd baseline{schema_arg}` on every target to record {canonical_key} as managed."
+        )
+        return AdoptResult(canonical_key, path, data, was_unmanaged, tuple(steps))
+
+    raise refused(
+        "ADOPT_UNSUPPORTED",
+        f"{canonical_key}: object kind {kind!r} cannot be adopted as a repository file",
+        object=canonical_key,
+    )

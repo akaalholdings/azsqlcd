@@ -101,29 +101,38 @@ from azsqlcd.catalog import APPLOCK_RESOURCE, INDEXED_VIEW, MODULE_TYPES
 from azsqlcd.lex import LexError, Tok
 from azsqlcd.model import (
     AddConstraint,
+    AliasType,
     AlterColumn,
     Check,
     CreateIndex,
     CreateTable,
     DropColumn,
+    DropIndex,
     DropSchema,
     DropTable,
     ForeignKey,
     Model,
     Partition,
+    PartitionScheme,
     PrimaryKey,
     Rename,
     Schema,
     Sequence,
     Synonym,
     Table,
+    TableType,
     Unique,
     fold,
 )
 from azsqlcd.modules import stored_text
 from azsqlcd.session import ResultSets
 from azsqlcd.sqlerrors import ErrorClass, SqlError, sql_error
-from unit.test_catalog_tables import COLUMNS, rows_from_model
+from unit.test_catalog_tables import (
+    COLUMNS,
+    EXTENDED_COLUMNS,
+    extended_rows_from_model,
+    rows_from_model,
+)
 
 Matcher = str | re.Pattern[str] | Callable[[str], bool]
 Result = ResultSets | Callable[[str], ResultSets]
@@ -296,6 +305,12 @@ class _Snapshot:
     modules: dict[Name, Module]
     tables: dict[str, list[dict[str, Any]]] | None
     engine_named: frozenset[Name]
+    indexed_views: frozenset[str] = frozenset()
+    view_indexes: tuple[tuple[str, tuple[tuple[str, bool, bool], ...]], ...] = ()
+    sec_roles: tuple[tuple[str, tuple[str, str | None]], ...] = ()
+    sec_users: tuple[tuple[str, tuple[str, str, str | None]], ...] = ()
+    sec_members: frozenset[tuple[str, str]] = frozenset()
+    sec_permissions: tuple[tuple[str, str, str, str | None, str | None, str], ...] = ()
 
 
 # ------------------------------------------------------------------ the database
@@ -308,11 +323,19 @@ class FakeDatabase:
         self.updateability = "READ_WRITE"
         self.case_sensitive = False
         self.service_objective = "GP_S_Gen5_2"
+        self.has_view_definition = True
+        self.has_view_database_state = True
         self.model = Model()
         self.modules: dict[Name, Module] = {}
         self.tables: dict[str, list[dict[str, Any]]] | None = None
         self.state_tables: dict[str, Table] = {}  # schema azsqlcd, as the setup script declares it
         self.indexed_views: set[str] = set()
+        self.view_indexes: dict[str, list[dict[str, Any]]] = {}
+        self.sec_roles: dict[str, tuple[str, str | None]] = {}
+        self.sec_users: dict[str, tuple[str, str, str | None]] = {}
+        self.sec_members: set[tuple[str, str]] = set()
+        # (action, permission, scope, schema_name, obj_name, principal)
+        self.sec_permissions: list[tuple[str, str, str, str | None, str | None, str]] = []
         self.partition_schemes: set[str] = set()
         self.external_tables: set[tuple[str, str]] = set()
         self.engine_named: set[Name] = set()
@@ -458,11 +481,35 @@ class FakeDatabase:
 
     def snapshot(self) -> _Snapshot:
         tables = copy.deepcopy(self.tables)
-        return _Snapshot(self.model, dict(self.modules), tables, frozenset(self.engine_named))
+        vix = tuple(
+            (k, tuple((ix["name"], ix["unique"], ix["clustered"]) for ix in v))
+            for k, v in sorted(self.view_indexes.items())
+        )
+        return _Snapshot(
+            self.model,
+            dict(self.modules),
+            tables,
+            frozenset(self.engine_named),
+            frozenset(self.indexed_views),
+            vix,
+            tuple(sorted(self.sec_roles.items())),
+            tuple(sorted(self.sec_users.items())),
+            frozenset(self.sec_members),
+            tuple(self.sec_permissions),
+        )
 
     def restore(self, saved: _Snapshot) -> None:
         self.model, self.modules, self.tables = saved.model, dict(saved.modules), copy.deepcopy(saved.tables)
         self.engine_named = set(saved.engine_named)
+        self.indexed_views = set(saved.indexed_views)
+        self.view_indexes = {
+            k: [{"name": n, "unique": u, "clustered": c} for n, u, c in items]
+            for k, items in saved.view_indexes
+        }
+        self.sec_roles = dict(saved.sec_roles)
+        self.sec_users = dict(saved.sec_users)
+        self.sec_members = set(saved.sec_members)
+        self.sec_permissions = list(saved.sec_permissions)
 
     # -------------------------------------------------------------- the catalog, from the state
     def schema_names(self) -> dict[str, str]:
@@ -632,6 +679,10 @@ class FakeDatabase:
             text,
         )
         self.modules[own] = self.bind(module)
+        if header.kind == "VIEW" and old is not None:
+            # ALTER VIEW / CREATE OR ALTER VIEW drops every index on the view
+            self.view_indexes.pop(fold(module.key), None)
+            self.indexed_views = {k for k in self.indexed_views if fold(k) != fold(module.key)}
 
     def drop_module(self, kind: str, name: Name) -> None:
         module = self.modules.get(name)
@@ -702,6 +753,49 @@ class FakeDatabase:
             raise AssertionError(
                 f"the fake cannot read a DDL batch ({error.code}, line {error.line}): {head(batch)}"
             ) from None
+        if isinstance(op, CreateIndex):
+            target_mod = self.modules.get((fold(op.schema), fold(op.table)))
+            if (
+                target_mod is not None
+                and target_mod.kind == "VIEW"
+                and self.table((fold(op.schema), fold(op.table))) is None
+            ):
+                if not target_mod.is_schema_bound:
+                    raise _engine(
+                        f"Cannot create index on view '{op.schema}.{op.table}' "
+                        "because the view is not schema bound.",
+                        1939,
+                    )
+                existing = self.view_indexes.setdefault(fold(target_mod.key), [])
+                if any(fold(ix["name"]) == fold(op.index.name) for ix in existing):
+                    raise _engine(
+                        "The operation failed because an index or statistics with name "
+                        f"'{op.index.name}' already exists.",
+                        1913,
+                    )
+                existing.append(
+                    {"name": op.index.name, "unique": op.index.unique, "clustered": op.index.clustered}
+                )
+                existing.sort(key=lambda ix: (not ix["clustered"], fold(ix["name"])))
+                self.indexed_views.add(target_mod.key)
+                return
+        if isinstance(op, DropIndex):
+            target_mod = self.modules.get((fold(op.schema), fold(op.table)))
+            if (
+                target_mod is not None
+                and target_mod.kind == "VIEW"
+                and self.table((fold(op.schema), fold(op.table))) is None
+            ):
+                existing = self.view_indexes.get(fold(target_mod.key), [])
+                kept = [ix for ix in existing if fold(ix["name"]) != fold(op.name)]
+                if len(kept) == len(existing):
+                    raise _engine(f"Cannot drop the index '{op.name}', because it does not exist.", 3701)
+                if kept:
+                    self.view_indexes[fold(target_mod.key)] = kept
+                else:
+                    self.view_indexes.pop(fold(target_mod.key), None)
+                    self.indexed_views = {k for k in self.indexed_views if fold(k) != fold(target_mod.key)}
+                return
         self._refuse_bound(op)
         self._refuse_missing_scheme(op)
         if isinstance(op, DropSchema) and any(fold(m.schema) == fold(op.name) for m in self.modules.values()):
@@ -714,8 +808,11 @@ class FakeDatabase:
             message = f"fake engine: the statement was refused: {error.object_key}: {error.message}"
             raise SqlError(message) from None
         for obj in model.values():  # the model does not know modules; the engine has one namespace
-            new = obj.key not in self.model and isinstance(obj, Table | Sequence | Synonym)
-            if new and (fold(obj.schema), fold(obj.name)) in self.modules:
+            if (
+                isinstance(obj, Table | Sequence | Synonym)
+                and obj.key not in self.model
+                and (fold(obj.schema), fold(obj.name)) in self.modules
+            ):
                 raise _engine(f"There is already an object named '{obj.name}' in the database.")
         self.model = model
         # a constraint that was dropped or renamed no longer has the name that the engine made
@@ -739,7 +836,9 @@ class FakeDatabase:
             places = [op.index.on]
         elif isinstance(op, AddConstraint) and isinstance(op.constraint, PrimaryKey | Unique):
             places = [op.constraint.on]
-        existing = {fold(name) for name in self.partition_schemes}
+        existing = {fold(name) for name in self.partition_schemes} | {
+            fold(obj.name) for obj in self.model.values() if isinstance(obj, PartitionScheme)
+        }
         for on in places:
             if isinstance(on, Partition) and fold(on.scheme) not in existing:
                 raise _engine(f"Invalid partition scheme '{on.scheme}' specified.", 1921)
@@ -774,13 +873,243 @@ class FakeDatabase:
 
     # -------------------------------------------------------------- catalog queries (by tag)
     def query(self, tag: str) -> Callable[[list[Tok]], Rows] | None:
-        if tag.startswith("read_") and tag.removeprefix("read_") in COLUMNS:
-            return lambda toks: self._q_read_model(tag.removeprefix("read_"), toks)
+        if tag.startswith("read_"):
+            sub = tag.removeprefix("read_")
+            if sub in COLUMNS:
+                return lambda toks: self._q_read_model(sub, toks)
+            if sub in EXTENDED_COLUMNS or sub == "partition_compressions":
+                return lambda toks: self._q_read_extended(sub, toks)
         return getattr(self, "_q_" + tag.replace(".", "_"), None)
+
+    def _q_read_extended(self, query: str, toks: list[Tok]) -> Rows:
+        ext = extended_rows_from_model(self.model)
+        if query == "partition_compressions":
+            return [tuple(row.values()) for row in ext["partition_compressions"]]
+        if query == "change_tracking":
+            rows_all = rows_from_model(self.model)
+            objects = set(_object_names(toks))
+            visible = _schema_filter(toks)
+            ids = {
+                row["object_id"]
+                for row in rows_all["tabulars"]
+                if row["kind"] == "TABLE"
+                and (
+                    visible(row["schema_name"])
+                    if not objects
+                    else (fold(row["schema_name"]), fold(row["name"])) in objects
+                )
+            }
+            return [tuple(row.values()) for row in ext["change_tracking"] if row["object_id"] in ids]
+        if query == "extended_properties":
+            objects = set(_object_names(toks))
+            types = {_parts(literal) for _, literal in _calls(toks, "TYPE_ID")}
+            schemas = {fold(literal) for _, literal in _calls(toks, "SCHEMA_ID")}
+            everything = not (objects or types or schemas)
+            visible = _schema_filter(toks)
+            out: Rows = []
+            for row in ext["extended_properties"]:
+                kind = row["kind"]
+                if everything:
+                    keep = visible(row["schema_name"])
+                elif kind == "SCHEMA":
+                    keep = fold(row["object_name"]) in schemas
+                elif kind == "TYPE":
+                    keep = (fold(row["schema_name"]), fold(row["object_name"])) in types
+                else:
+                    keep = (fold(row["schema_name"]), fold(row["object_name"])) in objects
+                if keep:
+                    out.append(tuple(row.values()))
+            return out
+        if query in (
+            "partition_functions",
+            "partition_schemes",
+            "external_data_sources",
+            "external_file_formats",
+        ):
+            asked = {fold(t.value) for t in toks if t.kind in _LITERAL}
+            if any(_word(t) == "IN" for t in toks) and asked:
+                found = [row for row in ext[query] if fold(row["name"]) in asked]
+            else:
+                found = ext[query]
+            return [tuple(row.values()) for row in found]
+        objects = set(_object_names(toks))
+        visible = _schema_filter(toks)
+        heads = [
+            row
+            for row in ext["external_tables"]
+            if (
+                visible(row["schema_name"])
+                if not objects
+                else (fold(row["schema_name"]), fold(row["name"])) in objects
+            )
+        ]
+        if query == "external_tables":
+            return [tuple(row.values()) for row in heads]
+        parents = {row["object_id"] for row in heads}
+        return [tuple(row.values()) for row in ext["external_columns"] if row["object_id"] in parents]
 
     def _q_fence_facts(self, toks: list[Tok]) -> Rows:
         facts = (self.engine_edition, self.updateability, self.name, self.collation, int(self.case_sensitive))
         return [facts]
+
+    def _q_connect_perms(self, toks: list[Tok]) -> Rows:
+        return [(int(self.has_view_definition), int(self.has_view_database_state))]
+
+    def _q_read_security_roles(self, toks: list[Tok]) -> Rows:
+        return sorted(self.sec_roles.values(), key=lambda r: fold(r[0]))
+
+    def _q_read_security_users(self, toks: list[Tok]) -> Rows:
+        return sorted(self.sec_users.values(), key=lambda u: fold(u[0]))
+
+    def _q_read_security_members(self, toks: list[Tok]) -> Rows:
+        roles_by_fold = {k: v[0] for k, v in self.sec_roles.items()}
+        principals_by_fold = {**roles_by_fold, **{k: v[0] for k, v in self.sec_users.items()}}
+        return sorted((roles_by_fold.get(r, r), principals_by_fold.get(m, m)) for r, m in self.sec_members)
+
+    def _q_read_security_permissions(self, toks: list[Tok]) -> Rows:
+        return list(self.sec_permissions)
+
+    def _q_read_module_grants(self, toks: list[Tok]) -> Rows:
+        asked: dict[Name, str] = {}
+        for i in range(len(toks) - 4):
+            if _op(toks[i], "(") and toks[i + 1].kind in _LITERAL and _op(toks[i + 2], ","):
+                req_key = toks[i + 1].value
+                try:
+                    _, schema, name = names.parse_object_key(req_key)
+                except ValueError:
+                    continue
+                if schema is not None:
+                    asked[(fold(schema), fold(name))] = req_key
+        rows: Rows = []
+        for action, perm, scope, schema_name, obj_name, principal in self.sec_permissions:
+            if scope != "object" or schema_name is None or obj_name is None:
+                continue
+            req = asked.get((fold(schema_name), fold(obj_name)))
+            if req is not None:
+                rows.append((req, action, perm, principal))
+        return sorted(rows, key=lambda r: (r[0], fold(str(r[3])), r[2]))
+
+    def try_security_ddl(self, batch: str) -> bool:
+        """Apply declarative security DDL statements (with optional IF guards) to fake security state."""
+        toks = lex.significant(lex.tokenize(batch))
+        words = [_word(t) for t in toks]
+        # Strip leading IF ... guard emitted by plan_security_batches
+        start = 0
+        if words[:1] == ["IF"]:
+            for idx, w in enumerate(words):
+                if w in ("CREATE", "ALTER", "DROP") and idx > 0:
+                    start = idx
+                    break
+            else:
+                return False
+        sub = toks[start:]
+        sw = words[start:]
+        if sw[:2] == ["CREATE", "ROLE"] and len(sub) >= 3:
+            role_name = sub[2].value
+            owner: str | None = "dbo"
+            if len(sw) >= 5 and sw[3] == "AUTHORIZATION":
+                owner = sub[4].value
+            self.sec_roles.setdefault(fold(role_name), (role_name, owner))
+            return True
+        if sw[:2] == ["DROP", "ROLE"] and len(sub) >= 3:
+            key = fold(sub[2].value)
+            self.sec_roles.pop(key, None)
+            self.sec_members = {(r, m) for r, m in self.sec_members if r != key and m != key}
+            self.sec_permissions = [p for p in self.sec_permissions if fold(p[5]) != key]
+            return True
+        if sw[:2] == ["CREATE", "USER"] and len(sub) >= 3 and "EXTERNAL" in sw:
+            user_name = sub[2].value
+            default_schema: str | None = None
+            if "DEFAULT_SCHEMA" in sw:
+                ds_i = sw.index("DEFAULT_SCHEMA")
+                if ds_i + 2 < len(sub) and _op(sub[ds_i + 1], "="):
+                    default_schema = sub[ds_i + 2].value
+            self.sec_users.setdefault(fold(user_name), (user_name, "E", default_schema))
+            return True
+        if sw[:2] == ["ALTER", "USER"] and len(sub) >= 3 and "DEFAULT_SCHEMA" in sw:
+            user_name = sub[2].value
+            ds_i = sw.index("DEFAULT_SCHEMA")
+            if ds_i + 2 < len(sub) and _op(sub[ds_i + 1], "="):
+                default_schema = sub[ds_i + 2].value
+                cur = self.sec_users.get(fold(user_name))
+                if cur is not None:
+                    self.sec_users[fold(user_name)] = (cur[0], cur[1], default_schema)
+            return True
+        if sw[:2] == ["DROP", "USER"] and len(sub) >= 3:
+            key = fold(sub[2].value)
+            self.sec_users.pop(key, None)
+            self.sec_members = {(r, m) for r, m in self.sec_members if m != key}
+            self.sec_permissions = [p for p in self.sec_permissions if fold(p[5]) != key]
+            return True
+        if sw[:2] == ["ALTER", "ROLE"] and len(sub) >= 6 and sw[3] in ("ADD", "DROP") and sw[4] == "MEMBER":
+            role_f, member_f = fold(sub[2].value), fold(sub[5].value)
+            if sw[3] == "ADD":
+                self.sec_members.add((role_f, member_f))
+            else:
+                self.sec_members.discard((role_f, member_f))
+            return True
+        if sw[:1] in (["GRANT"], ["DENY"], ["REVOKE"]):
+            action = sw[0]
+            # Parse: <ACTION> <PERM WORDS> [ON SCHEMA::[s] | ON OBJECT::[s].[o]] TO|FROM [principal]
+            end_perm = next(
+                (i for i in range(1, len(sw)) if sw[i] in ("ON", "TO", "FROM")),
+                len(sw),
+            )
+            perm = " ".join(sw[1:end_perm])
+            scope, schema_name, obj_name = "database", None, None
+            pos = end_perm
+            if pos < len(sw) and sw[pos] == "ON":
+                pos += 1
+                if pos + 2 < len(sub) and sw[pos] == "SCHEMA" and _op(sub[pos + 1], "::"):
+                    scope = "schema"
+                    schema_name = sub[pos + 2].value
+                    pos += 3
+                elif (
+                    pos + 3 < len(sub)
+                    and sw[pos] == "SCHEMA"
+                    and _op(sub[pos + 1], ":")
+                    and _op(sub[pos + 2], ":")
+                ):
+                    scope = "schema"
+                    schema_name = sub[pos + 3].value
+                    pos += 4
+                elif pos + 4 < len(sub) and sw[pos] == "OBJECT" and _op(sub[pos + 1], "::"):
+                    scope = "object"
+                    schema_name = sub[pos + 2].value
+                    obj_name = sub[pos + 4].value
+                    pos += 5
+                elif (
+                    pos + 5 < len(sub)
+                    and sw[pos] == "OBJECT"
+                    and _op(sub[pos + 1], ":")
+                    and _op(sub[pos + 2], ":")
+                ):
+                    scope = "object"
+                    schema_name = sub[pos + 3].value
+                    obj_name = sub[pos + 5].value
+                    pos += 6
+                else:
+                    scope = "object"
+                    schema_name = sub[pos].value
+                    obj_name = sub[pos + 2].value
+                    pos += 3
+            if pos < len(sw) and sw[pos] in ("TO", "FROM") and pos + 1 < len(sub):
+                principal = sub[pos + 1].value
+
+                def _same_target(p: tuple[str, str, str, str | None, str | None, str]) -> bool:
+                    return (
+                        p[1] == perm
+                        and p[2] == scope
+                        and fold(p[3] or "") == fold(schema_name or "")
+                        and fold(p[4] or "") == fold(obj_name or "")
+                        and fold(p[5]) == fold(principal)
+                    )
+
+                self.sec_permissions = [p for p in self.sec_permissions if not _same_target(p)]
+                if action in ("GRANT", "DENY"):
+                    self.sec_permissions.append((action, perm, scope, schema_name, obj_name, principal))
+                return True
+        return False
 
     def _q_read_model(self, query: str, toks: list[Tok]) -> Rows:
         """The eleven queries of catalog_tables.read_model, for everything or for the asked ids."""
@@ -807,8 +1136,8 @@ class FakeDatabase:
         ):
             for row in rows[name]:
                 is_constraint = name != "indexes" or row["is_primary_key"] or row["is_unique_constraint"]
-                named = (schemas_of[row[parent]], fold(row["name"] or "")) in self.engine_named
-                if is_constraint and named:
+                is_engine_named = (schemas_of[row[parent]], fold(row["name"] or "")) in self.engine_named
+                if is_constraint and is_engine_named:
                     row[flag] = 1
         objects = set(_object_names(toks))
         types = {_parts(literal) for _, literal in _calls(toks, "TYPE_ID")}
@@ -909,6 +1238,21 @@ class FakeDatabase:
     def _q_indexed_views(self, toks: list[Tok]) -> Rows:
         return [(module.schema, module.name) for module in self._indexed()]
 
+    def _q_view_indexes(self, toks: list[Tok]) -> Rows:
+        out: Rows = []
+        indexed_keys = {fold(k) for k in self.indexed_views}
+        for req_key, name in self._requested(toks):
+            module = self.modules.get(name)
+            if module is None:
+                continue
+            declared = self.view_indexes.get(fold(module.key))
+            if declared is not None:
+                for ix in declared:
+                    out.append((req_key, ix["name"], int(ix["unique"]), int(ix["clustered"])))
+            elif fold(module.key) in indexed_keys:
+                out.append((req_key, f"IX_{module.name}", 1, 1))
+        return out
+
     def _q_export_facts(self, toks: list[Tok]) -> Rows:
         return [(INDEXED_VIEW, module.schema, module.name, "V") for module in self._indexed()]
 
@@ -916,7 +1260,11 @@ class FakeDatabase:
         return []
 
     def _q_partition_schemes(self, toks: list[Tok]) -> Rows:
-        return [(name,) for name in sorted(self.partition_schemes)]
+        names_all = {fold(n): n for n in self.partition_schemes}
+        for obj in self.model.values():
+            if isinstance(obj, PartitionScheme):
+                names_all.setdefault(fold(obj.name), obj.name)
+        return [(name,) for _, name in sorted(names_all.items())]
 
     def _q_history_tables(self, toks: list[Tok]) -> Rows:
         """(history schema, history table, schema, table) of each system-versioned table of the model.
@@ -1018,7 +1366,11 @@ class FakeDatabase:
     def _q_names_present(self, toks: list[Tok]) -> Rows:
         """(n) of each row (n, <id expression>) of the VALUES list whose expression is not NULL."""
         existing, schemas = self.objects(), self.schema_names()
-        types = {(fold(o.schema), fold(o.name)) for o in self.model.values() if o.kind == "TYPE" and o.schema}
+        types = {
+            (fold(o.schema), fold(o.name))
+            for o in self.model.values()
+            if isinstance(o, AliasType | TableType)
+        }
         rows: Rows = []
         for index in range(len(toks) - 5):
             tok, function = toks[index + 1], _word(toks[index + 3])
@@ -1092,6 +1444,25 @@ class FakeDatabase:
             and run["status"] in ("failed", "unknown")
             and run["failed_step"] is not None
         ]
+
+    def _q_has_ok_release(self, toks: list[Tok]) -> Rows:
+        seq = int(next(tok.text for tok in toks if tok.kind == "number"))
+        by_col: dict[str, str] = {}
+        for i in range(len(toks) - 2):
+            if toks[i].kind in _IDENT and _op(toks[i + 1], "=") and toks[i + 2].kind in _LITERAL:
+                by_col[fold(toks[i].value)] = toks[i + 2].value
+        digest = by_col["manifest_sha256"]
+        tool_digest = by_col.get("tool_digest")
+        count = sum(
+            1
+            for run in self._state("run")
+            if run["status"] == "ok"
+            and run["command"] in state.RELEASE_COMMANDS
+            and run["release_seq"] == seq
+            and _equal(run["manifest_sha256"], digest)
+            and (tool_digest is None or _equal(run["tool_digest"], tool_digest))
+        )
+        return [(count,)]
 
     def _q_read_state_steps(self, toks: list[Tok]) -> Rows:
         columns = ("step_id", "run_id", "kind", "migration_id", "file_sha256", "status", "note")
@@ -1296,8 +1667,20 @@ class FakeDbSession:
             parts = [fold(tok.value) for tok in toks[2:] if tok.kind in _IDENT]
             assert len(parts) == 2, f"the fake drops a module by its two-part name: {head(batch)}"
             db.drop_module(_MODULE_WORDS[words[1]], (parts[0], parts[1]))
-        elif words[:1] in (["CREATE"], ["ALTER"], ["DROP"]) or (
-            words[:1] in (["EXEC"], ["EXECUTE"]) and any(fold(tok.value) == "sp_rename" for tok in toks[:4])
+        elif db.try_security_ddl(batch):
+            self._implicit()
+        elif words[:1] in (["CREATE"], ["ALTER"], ["DROP"], ["ENABLE"], ["DISABLE"]) or (
+            words[:1] in (["EXEC"], ["EXECUTE"])
+            and any(
+                fold(tok.value)
+                in (
+                    "sp_rename",
+                    "sp_addextendedproperty",
+                    "sp_updateextendedproperty",
+                    "sp_dropextendedproperty",
+                )
+                for tok in toks[:4]
+            )
         ):
             self._implicit()
             db.apply_ddl(batch)

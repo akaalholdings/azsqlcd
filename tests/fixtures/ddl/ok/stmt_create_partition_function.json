@@ -1,0 +1,13 @@
+{
+  "class": "CreatePartitionFunction",
+  "function": {
+    "class": "PartitionFunction",
+    "name": "PF_OrderYear",
+    "input_type": {"class": "TypeRef", "name": "date", "schema": null, "length": null, "precision": null, "scale": null},
+    "range_side": "RIGHT",
+    "boundaries": [
+      {"class": "Expression", "tokens": ["'2025-01-01'"]},
+      {"class": "Expression", "tokens": ["'2026-01-01'"]}
+    ]
+  }
+}

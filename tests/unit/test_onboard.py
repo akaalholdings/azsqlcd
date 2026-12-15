@@ -504,6 +504,23 @@ def test_an_acknowledgement_file_that_cannot_be_read_as_a_list_of_module_keys_re
     assert db.batches == []
 
 
+def test_an_acknowledgement_file_with_a_utf8_bom_is_accepted():
+    # N4-07: PowerShell can write UTF-8 with BOM (EF BB BF) into onboarding/<env>/overwrite-ack.toml
+    changed = proc("usp_a", "SELECT 2;")
+    row = live(key("PROCEDURE", "usp_a"), stored("usp_a"))
+    ack_with_bom = "\ufeff" + f'modules = ["{key("PROCEDURE", "usp_a")}"]\r\n'
+    db = Db(row)
+
+    result = run_baseline(db, bundle(changed, ack_text=ack_with_bom))
+
+    assert result.overwrite_modules == (key("PROCEDURE", "usp_a"),)
+    assert result.unacknowledged == ()
+    assert len(db.sent("INSERT INTO [azsqlcd].[step]")) == 1
+    # BOM followed by invalid TOML is still refused
+    bad = refusal(Db(), bundle(ack_text="\ufeffmodules = ["))
+    assert (bad.exit_code, bad.reason_code) == (Exit.REFUSED, "BASELINE_ACK_INVALID")
+
+
 def test_a_second_baseline_is_refused():
     db = Db(live(key("PROCEDURE", "usp_x"), stored("usp_x")), st=recorded(steps=[BASELINE_STEP]))
 

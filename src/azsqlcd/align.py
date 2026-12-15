@@ -606,7 +606,9 @@ def _report(
     if found.only:
         by_kind: dict[tuple[str, str], int] = {}
         for item in found.only:
-            kind = (item.object_key.partition(":")[0], names.quote(names.schema_of(item.object_key)))
+            owner = names.optional_schema_of(item.object_key)
+            schema_label = "(database)" if owner is None else names.quote(owner)
+            kind = (item.object_key.partition(":")[0], schema_label)
             by_kind[kind] = by_kind.get(kind, 0) + 1
         parts.append(
             "| Kind | Schema | Count |\n|---|---|---|\n"

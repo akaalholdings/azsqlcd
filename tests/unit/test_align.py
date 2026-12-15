@@ -66,7 +66,11 @@ def align(project: Project, db: FakeDatabase, *extra: str) -> tuple[Outcome, str
     done = project.tool("align", "--root", str(project.repo), *TARGET, "--out", str(out), *extra, db=db)
     assert done.code == 0, done.err
     reports = out / "onboarding" / "dev"
-    return done, (reports / "align.sql").read_text(), (reports / "align.md").read_text()
+    return (
+        done,
+        (reports / "align.sql").read_text(encoding="utf-8"),
+        (reports / "align.md").read_text(encoding="utf-8"),
+    )
 
 
 def run_as_dba(db: FakeDatabase, script: str) -> None:
@@ -538,7 +542,7 @@ def test_align_writes_no_statement_for_the_objects_of_a_held_product_that_the_da
     test is right without its objects. align.sql must not create them, as baseline does not ask for
     them: a DBA who runs it would make the held migration fail when promote_to is raised."""
     release_1(project)
-    project.write("azsqlcd.toml", (project.repo / "azsqlcd.toml").read_text() + ENV_TEST)
+    project.write("azsqlcd.toml", (project.repo / "azsqlcd.toml").read_text(encoding="utf-8") + ENV_TEST)
     project.write_objects(BALANCE)
     project.write(*BALANCE_VIEW)
     db = project.database()
@@ -552,7 +556,7 @@ def test_align_writes_no_statement_for_the_objects_of_a_held_product_that_the_da
     where = ["--env", "test", "--target", "sales-test", "--out", str(out)]
     done = project.tool("align", "--root", str(project.repo), *where, db=db)
     assert done.code == 0, done.err
-    script = (out / "onboarding" / "test" / "align.sql").read_text()
+    script = (out / "onboarding" / "test" / "align.sql").read_text(encoding="utf-8")
     assert "[Balance]" not in script and "[vw_Balance]" not in script
     assert script == "-- nothing to align\n"
 
@@ -588,7 +592,7 @@ def test_align_writes_no_statement_for_a_held_change_of_product_objects_that_the
     statement for these objects, also no sp_rename to the held name of the key, and align.md lists
     them as held. In dev, where nothing is held, the same change is aligned."""
     release_1(project)
-    project.write("azsqlcd.toml", (project.repo / "azsqlcd.toml").read_text() + ENV_TEST)
+    project.write("azsqlcd.toml", (project.repo / "azsqlcd.toml").read_text(encoding="utf-8") + ENV_TEST)
     project.write_objects(HELD_BALANCE)
     project.write(*HELD_VIEW)
     db = project.database()
@@ -612,8 +616,8 @@ def test_align_writes_no_statement_for_a_held_change_of_product_objects_that_the
     where = ["--env", "test", "--target", "sales-test", "--out", str(out)]
     done = project.tool("align", "--root", str(project.repo), *where, db=db)
     assert done.code == 0, done.err
-    script = (out / "onboarding" / "test" / "align.sql").read_text()
-    report = (out / "onboarding" / "test" / "align.md").read_text()
+    script = (out / "onboarding" / "test" / "align.sql").read_text(encoding="utf-8")
+    report = (out / "onboarding" / "test" / "align.md").read_text(encoding="utf-8")
     assert script == "-- nothing to align\n"
     assert "sp_rename" not in script and "[Extra]" not in script
     held = report[report.index("## Held in test") : report.index("## Hand-write")]
@@ -627,7 +631,7 @@ def test_align_hand_writes_a_shared_module_that_names_a_held_object_that_the_dat
     refuses it with SET_ASIDE_DEPENDENCY, and a DBA who runs it gets error 208. align.sql must not
     send it; align.md lists it under Hand-write with the held object."""
     release_1(project)
-    project.write("azsqlcd.toml", (project.repo / "azsqlcd.toml").read_text() + ENV_TEST)
+    project.write("azsqlcd.toml", (project.repo / "azsqlcd.toml").read_text(encoding="utf-8") + ENV_TEST)
     project.write_objects(BALANCE)
     project.write(*BALANCE_VIEW)
     project.write(*SUMMARY)
@@ -642,8 +646,8 @@ def test_align_hand_writes_a_shared_module_that_names_a_held_object_that_the_dat
     where = ["--env", "test", "--target", "sales-test", "--out", str(out)]
     done = project.tool("align", "--root", str(project.repo), *where, db=db)
     assert done.code == 0, done.err
-    script = (out / "onboarding" / "test" / "align.sql").read_text()
-    report = (out / "onboarding" / "test" / "align.md").read_text()
+    script = (out / "onboarding" / "test" / "align.sql").read_text(encoding="utf-8")
+    report = (out / "onboarding" / "test" / "align.md").read_text(encoding="utf-8")
     assert "[vw_Summary]" not in script and script == "-- no statement: see Hand-write in align.md\n"
     hand = report[report.index("## Hand-write") : report.index("## Only in the database")]
     assert (
@@ -657,7 +661,7 @@ def test_align_does_not_read_or_write_the_objects_that_the_environment_does_not_
     """test does not manage sales.Customer: the tool must not touch it there, so align.sql has no
     statement for it and align.md does not list it. dev manages it and gets the statement."""
     release_1(project)
-    toml = (project.repo / "azsqlcd.toml").read_text() + ENV_TEST.replace(
+    toml = (project.repo / "azsqlcd.toml").read_text(encoding="utf-8") + ENV_TEST.replace(
         "gated = true\n", 'gated = true\nnot_managed = ["sales.Customer"]\n'
     )
     project.write("azsqlcd.toml", toml)
@@ -675,8 +679,8 @@ def test_align_does_not_read_or_write_the_objects_that_the_environment_does_not_
     where = ["--env", "test", "--target", "sales-test", "--out", str(out)]
     done = project.tool("align", "--root", str(project.repo), *where, db=db)
     assert done.code == 0, done.err
-    script = (out / "onboarding" / "test" / "align.sql").read_text()
-    report = (out / "onboarding" / "test" / "align.md").read_text()
+    script = (out / "onboarding" / "test" / "align.sql").read_text(encoding="utf-8")
+    report = (out / "onboarding" / "test" / "align.md").read_text(encoding="utf-8")
     assert "[Customer]" not in script and "[sales].[Customer]" not in report
     assert script == "-- nothing to align\n"
 
@@ -686,7 +690,7 @@ def test_export_does_not_read_or_write_the_objects_that_the_environment_does_not
     scope there, as for [scope] exclude_objects, and are not read. export --env test must not write
     their files or their captures in snapshot.json; export --env dev, which manages them, does."""
     release_1(project)
-    toml = (project.repo / "azsqlcd.toml").read_text() + ENV_TEST.replace(
+    toml = (project.repo / "azsqlcd.toml").read_text(encoding="utf-8") + ENV_TEST.replace(
         "gated = true\n", 'gated = true\nnot_managed = ["sales.Customer"]\n'
     )
     project.write("azsqlcd.toml", toml)
@@ -700,7 +704,7 @@ def test_export_does_not_read_or_write_the_objects_that_the_environment_does_not
             where = ["--env", env, "--target", target, *schema, "--out", str(out)]
             done = project.tool("export", "--root", str(project.repo), *where, db=db)
             assert done.code == 0, done.err
-            snapshot = json.loads((out / "onboarding" / env / "snapshot.json").read_text())
+            snapshot = json.loads((out / "onboarding" / env / "snapshot.json").read_text(encoding="utf-8"))
             assert (out / "schema" / "tables" / "sales.Customer.sql").exists() is held, (env, schema)
             assert ("TABLE:[sales].[Customer]" in json.dumps(snapshot)) is held, (env, schema)
             assert (out / VIEW[0]).exists(), (env, schema)  # the other objects are exported

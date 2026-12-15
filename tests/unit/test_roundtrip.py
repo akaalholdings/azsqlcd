@@ -25,14 +25,25 @@ from azsqlcd.lex import TRIVIA, LexError, significant, tokenize
 from azsqlcd.model import (
     AddColumn,
     AddConstraint,
+    AddExtendedProperty,
     AliasType,
     AlterColumn,
     AlterColumnProperty,
+    AlterConstraintState,
+    AlterExternalDataSource,
+    AlterIndexState,
+    AlterPartitionSchemeNextUsed,
     AlterSequence,
+    AlterTriggerState,
     Check,
     Column,
     Computed,
+    CreateExternalDataSource,
+    CreateExternalFileFormat,
+    CreateExternalTable,
     CreateIndex,
+    CreatePartitionFunction,
+    CreatePartitionScheme,
     CreateSchema,
     CreateSequence,
     CreateSynonym,
@@ -41,29 +52,45 @@ from azsqlcd.model import (
     DefaultConstraint,
     DropColumn,
     DropConstraint,
+    DropExtendedProperty,
+    DropExternalDataSource,
+    DropExternalFileFormat,
+    DropExternalTable,
     DropIndex,
+    DropPartitionFunction,
+    DropPartitionScheme,
     DropSchema,
     DropSequence,
     DropSynonym,
     DropTable,
     DropType,
     Expression,
+    ExternalDataSource,
+    ExternalFileFormat,
+    ExternalTable,
     ForeignKey,
     Identity,
     Index,
     KeyColumn,
+    MergePartitionFunction,
     Operation,
+    PartitionFunction,
+    PartitionScheme,
     PrimaryKey,
     RebuildTable,
     Rename,
     Schema,
     Sequence,
+    SetChangeTracking,
     SetSystemVersioning,
+    SplitPartitionFunction,
+    SwitchPartition,
     Synonym,
     Table,
     TableType,
     TypeRef,
     Unique,
+    UpdateExtendedProperty,
 )
 from azsqlcd.parse import ParseError, parse_object_file, parse_statement
 
@@ -383,6 +410,49 @@ OPERATIONS: list[Operation] = [
     *(CreateIndex("sales", "OrderLine", index, (("MAXDOP", "2"),)) for index in PARTITIONED.indexes),
     CreateIndex("sales", "OrderLine", Index("CCI", False, True, (), columnstore=True, on=masking.ON_PRIMARY)),
     RebuildTable("sales", "OrderLine", "PAGE", (("ONLINE", "ON"),), all_partitions=True),
+    # v1.0.0 operations: partitions, external objects, extended properties, Change Tracking, object state
+    CreatePartitionFunction(
+        PartitionFunction(
+            "PF_OrderYear", TypeRef("date"), "RIGHT", (sql("'2025-01-01'"), sql("'2026-01-01'"))
+        )
+    ),
+    SplitPartitionFunction("PF_OrderYear", sql("'2027-01-01'")),
+    MergePartitionFunction("PF_OrderYear", sql("'2025-01-01'")),
+    DropPartitionFunction("PF_OrderYear"),
+    CreatePartitionScheme(PartitionScheme("PS_OrderYear", "PF_OrderYear", all_to="PRIMARY")),
+    AlterPartitionSchemeNextUsed("PS_OrderYear", "PRIMARY"),
+    DropPartitionScheme("PS_OrderYear"),
+    SwitchPartition("sales", "OrderStage", "sales", "OrderArchive", 1, 2),
+    CreateExternalDataSource(
+        ExternalDataSource(
+            "EDS_Lake", "https://stcontoso.blob.core.windows.net/data", source_type="BLOB_STORAGE"
+        )
+    ),
+    AlterExternalDataSource(ExternalDataSource("EDS_Lake", "https://stcontoso.blob.core.windows.net/data2")),
+    DropExternalDataSource("EDS_Lake"),
+    CreateExternalFileFormat(ExternalFileFormat("EFF_Parquet", "PARQUET")),
+    DropExternalFileFormat("EFF_Parquet"),
+    CreateExternalTable(
+        ExternalTable(
+            "sales",
+            "ExtOrder",
+            (
+                Column("OrderId", TypeRef("bigint"), False),
+                Column("Amount", TypeRef("decimal", precision=19, scale=4), True),
+            ),
+            "EDS_Lake",
+            location="/orders/",
+            file_format="EFF_Parquet",
+        )
+    ),
+    DropExternalTable("sales", "ExtOrder"),
+    AddExtendedProperty("sales", "MS_Description", "Order table", "TABLE", "Order", None, None),
+    UpdateExtendedProperty("sales", "MS_Description", "Order rows", "TABLE", "Order", None, None),
+    DropExtendedProperty("sales", "MS_Description", "TABLE", "Order", None, None),
+    SetChangeTracking("sales", "Order", True, True),
+    AlterConstraintState("sales", "Order", "CK_Order_Amount", True, True),
+    AlterTriggerState("sales", "Order", "tr_Order_Audit", False),
+    AlterIndexState("sales", "Order", "IX_Order_Status", "DISABLE", None, False, (), ()),
 ]
 
 
@@ -398,7 +468,7 @@ def test_the_operations_hold_every_place_that_a_statement_can_state():
 
 def test_the_operations_and_the_statement_fixtures_each_hold_every_operation_kind():
     kinds = set(typing.get_args(Operation))
-    assert len(kinds) == 24
+    assert len(kinds) == 46
     assert {type(operation) for operation in OPERATIONS} == kinds
     assert {type(parse_statement(TEXTS[stem])) for stem in STATEMENTS} == kinds
 
@@ -910,7 +980,9 @@ LOST: dict[str, tuple[str, Callable[[Any], Any], str]] = {
     ),
     "NONCLUSTERED": (
         T,
-        lambda t: with_constraint(t, "PK_InvoiceLine", clustered=True),
+        lambda t: with_constraint(
+            with_index(t, "CIX_InvoiceLine", clustered=False), "PK_InvoiceLine", clustered=True
+        ),
         "the file has NONCLUSTERED; the canonical form has CLUSTERED",
     ),
     "PERSISTED": (

@@ -39,7 +39,7 @@ on:
         type: string
         required: true
       force_no_readback:
-        description: mark-applied only. Record the migration with no catalog read-back.
+        description: mark-applied and mark-not-applied only. Skip catalog read-back.
         type: boolean
         default: false
       runs-on:
@@ -103,7 +103,7 @@ jobs:
           set -euo pipefail
           gh release download "$RELEASE" -R "$GITHUB_REPOSITORY" -p bundle.tar -p manifest.json -D release
       - id: targets
-        uses: akaalholdings/azsqlcd@v0.3.0
+        uses: akaalholdings/azsqlcd@v1.0.0
         with:
           args: |
             targets
@@ -123,7 +123,7 @@ jobs:
           TARGET: ${{ inputs.target }}
         run: |
           set -euo pipefail
-          target=$(jq -c --arg id "$TARGET" '[.[] | select(.id == $id)] | if length == 1 then .[0] else empty end' <<< "$MATRIX")
+          target=$(jq -c --arg id "$TARGET" '[.[] | select(.id == $id)] | if length == 1 then .[0] else empty end' <<< "$MATRIX" | tr -d '\r')
           if [ -z "$target" ]; then echo "::error::the environment has no target with this id"; exit 1; fi
           echo "target=$target" >> "$GITHUB_OUTPUT"
 
@@ -154,13 +154,14 @@ jobs:
           name='^r[0-9]+$'
           if ! [[ "$RELEASE" =~ $name ]]; then echo "::error::input release must match ^r[0-9]+\$"; exit 1; fi
           gh release download "$RELEASE" -R "$GITHUB_REPOSITORY" -p bundle.tar -p manifest.json -D release
-      - if: ${{ fromJSON(needs.targets.outputs.target).auth != 'managed-identity' }}
+      - id: login
+        if: ${{ fromJSON(needs.targets.outputs.target).auth != 'managed-identity' }}
         uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
         with:
           client-id: ${{ fromJSON(needs.targets.outputs.target).deploy_client_id }}
           tenant-id: ${{ fromJSON(needs.targets.outputs.target).tenant_id }}
           allow-no-subscriptions: true
-      - uses: akaalholdings/azsqlcd@v0.3.0
+      - uses: akaalholdings/azsqlcd@v1.0.0
         with:
           db: true
           # The action name was checked against the closed list in the targets job.
@@ -181,14 +182,27 @@ jobs:
             --${{ inputs.action }}
             ${{ inputs.subject }}
             ${{ inputs.force_no_readback && '--force-no-readback' || '' }}
+            --out
+            resolve-report
             --ci
             github
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: >-
+          ${{
+            always() && (steps.login.outcome == 'success' ||
+            (steps.login.outcome == 'skipped' && fromJSON(needs.targets.outputs.target).auth == 'managed-identity'))
+          }}
+        with:
+          name: resolve-${{ inputs.environment }}-${{ inputs.target }}-a${{ github.run_attempt }}
+          path: resolve-report
+          if-no-files-found: ignore
+          overwrite: true
       # The triage log of the tool: statement classes, hashes and error numbers; no SQL text, no data.
       - name: Upload the triage log
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: ${{ always() }}
         with:
-          name: azsqlcd-logs-${{ inputs.environment }}-${{ inputs.target }}-resolve
+          name: azsqlcd-logs-${{ inputs.environment }}-${{ inputs.target }}-resolve-a${{ github.run_attempt }}
           path: azsqlcd-logs
           if-no-files-found: ignore
           overwrite: true

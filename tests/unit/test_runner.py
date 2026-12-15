@@ -65,6 +65,7 @@ TOML = """
 name = "sales"
 tenant_id = "11111111-1111-1111-1111-111111111111"
 table_model = false
+data_batches = true
 module_chunk = 2
 min_token_minutes = 20
 
@@ -258,6 +259,7 @@ class Db(FakeSession):
             "azsqlcd:has_index",
             lambda batch: [[(int(any(f"[{name}]" in batch for name in self.indexed_views)),)]],
         )
+        self.respond("azsqlcd:indexed_views", lambda _: [[("sales", name) for name in self.indexed_views]])
         self.respond("azsqlcd:read_state.tables", [[(table, 1) for table in state.TABLES]])
         self.respond("azsqlcd:read_state.meta", [[dataclasses.astuple(st.meta)]])
         self.respond("azsqlcd:read_state.runs", [[dataclasses.astuple(r) for r in runs]])
@@ -367,10 +369,11 @@ def run_deploy(
         opened.append(queue[len(opened)])
         return opened[-1]
 
+    config = options.pop("config", CONFIG)
     options = {"inline_plan": expect is None, "token_provider": Tokens(), "audit": Audit()} | options
     return deploy(
         b,
-        CONFIG,
+        config,
         env,
         f"sales-{env}",
         expect_plan=expect,
@@ -2725,3 +2728,34 @@ def test_a_new_procedure_that_names_a_dropped_dbo_table_fails_the_run(body, sche
     error = failure(b, st, db, table_hooks=DboHooks(captures={table: None}))
     assert (error.exit_code, error.reason_code) == (Exit.FAILED_ROLLED_BACK, "DEPENDANT_BROKEN")
     assert error.detail["findings"] == [finding]
+
+
+def test_deploy_refuses_data_batch_when_data_batches_is_false_and_sends_no_ddl():
+    data_off = load_config(TOML.replace("data_batches = true\n", ""))
+    b = bundle(mig(M1, DATA))
+    st = recorded(seq=6)
+    db = Db(b, st)
+    error = failure(b, st, db, config=data_off)
+    assert (error.exit_code, error.reason_code) == (Exit.REFUSED, "DATA_BATCH_FORBIDDEN")
+    assert db.sent("BEGIN TRANSACTION") == [] and db.sent("UPDATE [sales].[Order]") == []
+
+
+def test_deploy_refuses_create_schema_when_schema_owner_policy_is_dba_precreated():
+    dba_cfg = load_config(
+        TOML.replace("table_model = false", 'table_model = false\nschema_owner_policy = "dba_precreated"')
+    )
+    b = bundle(mig(M1, "CREATE SCHEMA [reporting];"))
+    st = recorded(seq=6)
+    db = Db(b, st)
+    error = failure(b, st, db, config=dba_cfg)
+    assert (error.exit_code, error.reason_code) == (Exit.REFUSED, "SCHEMA_CREATE_FORBIDDEN")
+    assert db.sent("BEGIN TRANSACTION") == [] and db.sent("CREATE SCHEMA") == []
+
+
+def test_deploy_reads_recorded_state_once_under_the_lock_when_no_dead_run_is_reconciled():
+    b, st = a_release()
+    db = Db(b, st)
+    report = run_deploy(b, st, db)
+    assert report.exit_code == 0
+    assert len(db.sent("azsqlcd:read_state.meta")) == 1
+    assert len(db.sent("azsqlcd:read_state.objects")) == 1

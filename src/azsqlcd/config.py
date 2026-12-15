@@ -6,8 +6,9 @@ never print a value. A required key that is missing is named with its table and 
 
 Keys with a default: project.module_chunk (100: what the template has; it sizes only the
 transactions of a first converge), project.server_suffixes, project.data_batches,
-project.park_failed, env.<name>.gated and env.<name>.auth. A setting that decides what a deploy may
-do (table_model, min_token_minutes, drift, the lock limits, the identities) has no default.
+project.park_failed, project.schema_owner_policy, env.<name>.gated and env.<name>.auth. A setting
+that decides what a deploy may do (table_model, min_token_minutes, drift, the lock limits, the
+identities) has no default.
 
 [scope] is optional. Without it every schema is managed, as before the table existed.
 [products.<name>] is optional. Without it no object belongs to a product and nothing is held.
@@ -18,7 +19,7 @@ from __future__ import annotations
 import functools
 import re
 import tomllib
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -50,6 +51,15 @@ _INT32_MAX = 2**31 - 1
 DEFAULT_MODULE_CHUNK = 100
 # How the jobs of a workflow get the token of the plan and of the deploy identity of an environment.
 AUTH_OIDC, AUTH_MANAGED_IDENTITY = "oidc", "managed-identity"
+# Who owns schemas created for the project (N3-F2): deploy_user allows CREATE SCHEMA in migrations;
+# dba_precreated forbids CREATE SCHEMA in migrations so DBAs pre-create schemas AUTHORIZATION [dbo].
+SCHEMA_OWNER_DEPLOY_USER, SCHEMA_OWNER_DBA_PRECREATED = "deploy_user", "dba_precreated"
+SCHEMA_OWNER_POLICIES = (SCHEMA_OWNER_DEPLOY_USER, SCHEMA_OWNER_DBA_PRECREATED)
+
+# [security] mode: separate_identity uses a dedicated security identity (least privilege);
+# shared_deploy_identity applies security DDL with the deploy identity.
+SECURITY_MODE_SEPARATE, SECURITY_MODE_SHARED = "separate_identity", "shared_deploy_identity"
+SECURITY_MODES = (SECURITY_MODE_SEPARATE, SECURITY_MODE_SHARED)
 
 _EXAMPLE_TARGETS = (
     'targets = [{ id = "example-dev", server = "sql-example-dev.database.windows.net", '
@@ -165,10 +175,14 @@ class Product:
 
 def out_of_scope(scope: Scope | None, key: str) -> str | None:
     """Why the object of a key is not managed under the scope; None when it is. With no [scope]
-    every object is in scope. The key of a schema is in scope when the schema is managed."""
+    every object is in scope. Database-scoped objects (partition functions/schemes, external data
+    sources/file formats) have no schema and remain in scope. The key of a schema is in scope when
+    the schema is managed."""
     if scope is None:
         return None
-    _, schema, name = names.parse_object_key(key)
+    kind, schema, name = names.parse_object_key(key)
+    if kind in names.DATABASE_SCOPED_KINDS:
+        return None
     owner = name if schema is None else schema
     if fold(owner) in {fold(item) for item in scope.exclude}:
         return f"the schema {names.quote(owner)} is in [scope] exclude"
@@ -200,6 +214,13 @@ class Project:
     # true: a migration whose batch fails in an environment is parked there (set_aside.py): later
     # releases deploy past it. false: the A7 rule refuses them until the migration is withdrawn.
     park_failed: bool = False
+    # deploy_user: a migration may run CREATE SCHEMA (owned by the deploy principal).
+    # dba_precreated: CREATE SCHEMA in a migration is refused by lint and plan
+    # (SCHEMA_CREATE_FORBIDDEN); an administrator pre-creates schemas with AUTHORIZATION [dbo].
+    schema_owner_policy: str = SCHEMA_OWNER_DEPLOY_USER
+    # false: a '-- azsqlcd:ddl' escape-hatch batch is refused by lint (DDL000) and plan
+    # (DDL_BATCH_FORBIDDEN). true: allowed with an explicit allow UNMODELLED_DDL directive.
+    allow_unmodelled_ddl: bool = False
 
 
 @dataclass(frozen=True)
@@ -207,6 +228,7 @@ class Target:
     id: str
     server: str
     database: str
+    wave: int = 1
 
 
 @dataclass(frozen=True)
@@ -226,6 +248,28 @@ class Environment:
     auth: str = AUTH_OIDC
     # patterns schema.name of objects that this environment does not manage (for_env)
     not_managed: tuple[str, ...] = ()
+    # non-secret per-environment placeholder values ([env.<name>.vars]) for external data sources
+    # and environment-specific security principals, referenced as ${AZSQLCD_VAR_<NAME>}.
+    vars: tuple[tuple[str, str], ...] = ()
+    # optional per-environment identity name in [identities] for security deploys
+    security_identity: str | None = None
+    # true: deploy refuses to run unless --approved-by names at least one approver (APPROVAL_REQUIRED)
+    require_approval: bool = False
+    # true: deploy also refuses when the only approver is the triggering actor (SELF_APPROVAL_REFUSED)
+    prevent_self_review: bool = False
+
+    @property
+    def vars_map(self) -> dict[str, str]:
+        return dict(self.vars)
+
+
+@dataclass(frozen=True)
+class SecurityConfig:
+    """Opt-in [security] table of azsqlcd.toml."""
+
+    enabled: bool = False
+    mode: str = SECURITY_MODE_SEPARATE
+    security_identity: str | None = None
 
 
 @dataclass(frozen=True)
@@ -237,6 +281,7 @@ class Config:
     unmanaged_dependants: tuple[str, ...]  # [ack] unmanaged_dependants, text as written
     scope: Scope | None = None  # None: no [scope] table, every schema is managed
     products: tuple[Product, ...] = ()  # in name order; () without [products]
+    security: SecurityConfig = SecurityConfig()
 
 
 def _fail(path: str, problem: str) -> ToolError:
@@ -337,6 +382,59 @@ def _reject_secret_keys(value: object, path: str) -> None:
             _reject_secret_keys(inner, f"{path}[{i}]")
 
 
+_ENV_VAR_NAME = re.compile(r"[A-Z][A-Z0-9_]*")
+_ENV_VAR_REF = re.compile(r"\$\{AZSQLCD_VAR_([A-Z][A-Z0-9_]*)\}")
+_NONPROD_TOKEN = re.compile(r"(?:^|[^a-z0-9])(dev|test|sandbox|uat)(?:$|[^a-z0-9])", re.IGNORECASE)
+
+
+def find_env_var_refs(text: str) -> list[str]:
+    """Unique ${AZSQLCD_VAR_<NAME>} placeholder names referenced in text, in first-seen order."""
+    return list(dict.fromkeys(_ENV_VAR_REF.findall(text)))
+
+
+def resolve_env_vars(
+    text: str, env_vars: Mapping[str, str] | tuple[tuple[str, str], ...], env_name: str, *, where: str = ""
+) -> str:
+    """Substitute ${AZSQLCD_VAR_<NAME>} placeholders using env_vars; refuse if any is undefined."""
+    mapping = dict(env_vars) if not isinstance(env_vars, dict) else env_vars
+    missing = [name for name in find_env_var_refs(text) if name not in mapping]
+    if missing:
+        prefix = f"{where}: " if where else ""
+        raise refused(
+            "ENV_VAR_MISSING",
+            f"{prefix}[env.{env_name}.vars] does not define {', '.join(missing)}",
+            environment=env_name,
+            missing=missing,
+        )
+    return _ENV_VAR_REF.sub(lambda m: mapping[m.group(1)], text)
+
+
+def prod_env_var_warnings(env_vars: dict[str, str] | tuple[tuple[str, str], ...]) -> list[tuple[str, str]]:
+    """(var_name, token) pairs where a prod env var value looks like a lower-environment name."""
+    mapping = dict(env_vars) if not isinstance(env_vars, dict) else env_vars
+    found: list[tuple[str, str]] = []
+    for name, value in sorted(mapping.items()):
+        match = _NONPROD_TOKEN.search(value)
+        if match:
+            found.append((name, match.group(1).lower()))
+    return found
+
+
+def _env_vars(raw: object, path: str) -> tuple[tuple[str, str], ...]:
+    if raw is None:
+        return ()
+    table = _dict(raw, path)
+    out: list[tuple[str, str]] = []
+    for key, value in sorted(table.items()):
+        kpath = f"{path}.{key}"
+        if not _ENV_VAR_NAME.fullmatch(key):
+            raise _fail(kpath, "variable names must match [A-Z][A-Z0-9_]*")
+        if not isinstance(value, str) or not value or not value.isprintable():
+            raise _fail(kpath, "must be a non-empty printable string")
+        out.append((key, value))
+    return tuple(out)
+
+
 def _environment(
     name: str, raw: object, identities: dict[str, str], seen_ids: set[str], suffixes: tuple[str, ...]
 ) -> Environment:
@@ -350,10 +448,28 @@ def _environment(
         "job_timeout_minutes",
         "targets",
     )
-    table = _table(raw, path, required, ("gated", "auth", "not_managed"))
+    table = _table(
+        raw,
+        path,
+        required,
+        (
+            "gated",
+            "auth",
+            "not_managed",
+            "vars",
+            "security_identity",
+            "require_approval",
+            "prevent_self_review",
+        ),
+    )
     for key in ("plan_identity", "deploy_identity"):
         if _str(table, key, path) not in identities:
             raise _fail(f"{path}.{key}", "names an identity that is not in [identities]")
+    security_identity: str | None = None
+    if "security_identity" in table:
+        security_identity = _str(table, "security_identity", path)
+        if security_identity not in identities:
+            raise _fail(f"{path}.security_identity", "names an identity that is not in [identities]")
     if _str(table, "drift", path) not in ("report", "block"):
         raise _fail(f"{path}.drift", "must be 'report' or 'block'")
     auth = table.get("auth", AUTH_OIDC)
@@ -365,8 +481,14 @@ def _environment(
     targets: list[Target] = []
     for i, item in enumerate(raw_targets):
         tpath = f"{path}.targets[{i}]"
-        t = _table(item, tpath, ("id", "server", "database"))
-        target = Target(_str(t, "id", tpath), _str(t, "server", tpath), _printable(t, "database", tpath))
+        t = _table(item, tpath, ("id", "server", "database"), ("wave",))
+        wave = _int(t, "wave", tpath, 1) if "wave" in t else 1
+        target = Target(
+            _str(t, "id", tpath),
+            _str(t, "server", tpath),
+            _printable(t, "database", tpath),
+            wave=wave,
+        )
         if not _TARGET_ID.fullmatch(target.id):
             raise _fail(f"{tpath}.id", "may hold only letters, digits, '_' and '-'")
         if target.id in seen_ids:
@@ -382,6 +504,18 @@ def _environment(
             )
         seen_ids.add(target.id)
         targets.append(target)
+    gated = _bool(table, "gated", path) if "gated" in table else name in _GATED_BY_DEFAULT
+    require_approval = _bool(table, "require_approval", path) if "require_approval" in table else False
+    prevent_self_review = (
+        _bool(table, "prevent_self_review", path) if "prevent_self_review" in table else False
+    )
+    if require_approval and not gated:
+        raise _fail(f"{path}.require_approval", "require_approval = true requires gated = true")
+    if prevent_self_review and not require_approval:
+        raise _fail(
+            f"{path}.prevent_self_review",
+            "prevent_self_review = true requires require_approval = true",
+        )
     return Environment(
         name=name,
         plan_identity=table["plan_identity"],
@@ -391,10 +525,14 @@ def _environment(
         lock_timeout_ms=_int(table, "lock_timeout_ms", path, 0, _INT32_MAX),
         applock_wait_s=_int(table, "applock_wait_s", path, 0, _INT32_MAX // 1000),
         job_timeout_minutes=_int(table, "job_timeout_minutes", path, 1),
-        gated=_bool(table, "gated", path) if "gated" in table else name in _GATED_BY_DEFAULT,
+        gated=gated,
         targets=tuple(targets),
         auth=auth,
         not_managed=_patterns(table, "not_managed", path),
+        vars=_env_vars(table.get("vars"), f"{path}.vars"),
+        security_identity=security_identity,
+        require_approval=require_approval,
+        prevent_self_review=prevent_self_review,
     )
 
 
@@ -406,13 +544,20 @@ def load_config(text: str) -> Config:
     except tomllib.TOMLDecodeError as e:
         raise refused("CONFIG_INVALID", f"azsqlcd.toml is not valid TOML: {e}") from None
     _reject_secret_keys(doc, "")
-    _table(doc, "", ("project", "identities", "env"), ("unmanaged", "ack", "scope", "products"))
+    _table(doc, "", ("project", "identities", "env"), ("unmanaged", "ack", "scope", "products", "security"))
 
     p = _table(
         doc["project"],
         "project",
         ("name", "tenant_id", "table_model", "min_token_minutes"),
-        ("module_chunk", "server_suffixes", "data_batches", "park_failed"),
+        (
+            "module_chunk",
+            "server_suffixes",
+            "data_batches",
+            "park_failed",
+            "schema_owner_policy",
+            "allow_unmodelled_ddl",
+        ),
     )
     suffixes = DEFAULT_SERVER_SUFFIXES
     if "server_suffixes" in p:
@@ -423,6 +568,14 @@ def load_config(text: str) -> Config:
                 "must be a list of DNS suffixes that start with '.' and hold at least two labels, "
                 f"for example {DEFAULT_SERVER_SUFFIXES[0]}",
             )
+    schema_owner_policy = (
+        _str(p, "schema_owner_policy", "project") if "schema_owner_policy" in p else SCHEMA_OWNER_DEPLOY_USER
+    )
+    if schema_owner_policy not in SCHEMA_OWNER_POLICIES:
+        raise _fail(
+            "project.schema_owner_policy",
+            f"must be '{SCHEMA_OWNER_DEPLOY_USER}' or '{SCHEMA_OWNER_DBA_PRECREATED}'",
+        )
     project = Project(
         name=_printable(p, "name", "project"),
         tenant_id=_guid(p, "tenant_id", "project"),
@@ -432,6 +585,10 @@ def load_config(text: str) -> Config:
         server_suffixes=suffixes,
         data_batches=_bool(p, "data_batches", "project") if "data_batches" in p else False,
         park_failed=_bool(p, "park_failed", "project") if "park_failed" in p else False,
+        schema_owner_policy=schema_owner_policy,
+        allow_unmodelled_ddl=_bool(p, "allow_unmodelled_ddl", "project")
+        if "allow_unmodelled_ddl" in p
+        else False,
     )
     if len(project.name) > 128:  # azsqlcd.meta.project is nvarchar(128)
         raise _fail("project.name", "must be at most 128 characters")
@@ -460,6 +617,30 @@ def load_config(text: str) -> Config:
             raise _fail(f"unmanaged.objects[{i}]", "is listed more than once")
     ack = _table(doc.get("ack", {}), "ack", (), ("unmanaged_dependants",))
     scope = _scope(doc["scope"]) if "scope" in doc else None
+    sec_cfg = SecurityConfig()
+    if "security" in doc:
+        s = _table(doc["security"], "security", (), ("enabled", "mode", "security_identity"))
+        s_enabled = _bool(s, "enabled", "security") if "enabled" in s else False
+        s_mode = _str(s, "mode", "security") if "mode" in s else SECURITY_MODE_SEPARATE
+        if s_mode not in SECURITY_MODES:
+            raise _fail(
+                "security.mode",
+                f"must be '{SECURITY_MODE_SEPARATE}' or '{SECURITY_MODE_SHARED}'",
+            )
+        s_identity: str | None = None
+        if "security_identity" in s:
+            s_identity = _str(s, "security_identity", "security")
+            if s_identity not in identities:
+                raise _fail("security.security_identity", "names an identity that is not in [identities]")
+        if s_enabled and s_mode == SECURITY_MODE_SEPARATE:
+            for env_name, environment in env.items():
+                if environment.security_identity is None and s_identity is None:
+                    raise _fail(
+                        f"env.{env_name}.security_identity",
+                        "is required when [security] enabled = true and mode = 'separate_identity' "
+                        "(or set security_identity under [security])",
+                    )
+        sec_cfg = SecurityConfig(enabled=s_enabled, mode=s_mode, security_identity=s_identity)
     for name, environment in env.items():
         if scope is not None:
             _check_pattern_schemas(scope, environment.not_managed, f"env.{name}.not_managed")
@@ -471,6 +652,7 @@ def load_config(text: str) -> Config:
         unmanaged_dependants=_strings(ack, "unmanaged_dependants", "ack"),
         scope=scope,
         products=_products(doc["products"], scope) if "products" in doc else (),
+        security=sec_cfg,
     )
 
 
@@ -641,12 +823,53 @@ def resolve_target(config: Config, env: str, target_id: str) -> tuple[Environmen
     return environment, target
 
 
-def targets_matrix(config: Config, env: str) -> list[dict[str, str | bool]]:
-    """One row per target of the environment, for the workflow matrix. Client ids are resolved.
-    auth: how the jobs of the row sign in (oidc or managed-identity), with the same identities."""
+def security_client_id(config: Config, env: str) -> str | None:
+    """Resolved client id for security deploys in env; None when [security] enabled is false."""
+    if not config.security.enabled:
+        return None
     environment = config.env.get(env)
     if environment is None:
         raise refused("ENV_NOT_CONFIGURED", f"azsqlcd.toml has no [env.{env}]", environment=env)
+    name = environment.security_identity or config.security.security_identity
+    if name is None:
+        if config.security.mode == SECURITY_MODE_SHARED:
+            name = environment.deploy_identity
+        else:
+            return None
+    return config.identities[name]
+
+
+def targets_matrix(config: Config, env: str, *, wave: int | None = None) -> list[dict[str, str | bool | int]]:
+    """One row per target of the environment, for the workflow matrix. Client ids are resolved.
+    auth: how the jobs of the row sign in (oidc or managed-identity), with the same identities.
+    wave: optional positive integer selecting one canary/rollout batch of targets."""
+    environment = config.env.get(env)
+    if environment is None:
+        raise refused("ENV_NOT_CONFIGURED", f"azsqlcd.toml has no [env.{env}]", environment=env)
+    selected = (
+        tuple(t for t in environment.targets if t.wave == wave) if wave is not None else environment.targets
+    )
+    if wave is not None and not selected:
+        raise refused(
+            "TARGET_NOT_CONFIGURED",
+            f"azsqlcd.toml: [env.{env}] has no target in rollout wave {wave}",
+            environment=env,
+            wave=wave,
+        )
+    sec_extra: dict[str, str | bool | int] = {}
+    if config.security.enabled:
+        sec_cid = security_client_id(config, env)
+        sec_extra = {
+            "security_enabled": True,
+            "security_mode": config.security.mode,
+            **({"security_client_id": sec_cid} if sec_cid is not None else {}),
+        }
+    approval_extra: dict[str, str | bool | int] = {}
+    if environment.require_approval:
+        approval_extra = {
+            "require_approval": True,
+            "prevent_self_review": environment.prevent_self_review,
+        }
     return [
         {
             "id": target.id,
@@ -657,6 +880,9 @@ def targets_matrix(config: Config, env: str) -> list[dict[str, str | bool]]:
             "tenant_id": config.project.tenant_id,
             "gated": environment.gated,
             "auth": environment.auth,
+            **({"wave": target.wave} if target.wave != 1 else {}),
+            **approval_extra,
+            **sec_extra,
         }
-        for target in environment.targets
+        for target in selected
     ]

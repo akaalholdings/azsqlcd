@@ -1,4 +1,4 @@
-# Onboarding of one target. export and baseline-report read only (plan identity).
+# Onboarding of one target. export, align and baseline-report read only (plan identity).
 # baseline writes the state rows and runs behind the approval of the deploy environment.
 name: onboard
 
@@ -15,7 +15,7 @@ on:
         required: true
       action:
         type: choice
-        options: [export, baseline-report, baseline]
+        options: [export, align, baseline-report, baseline]
         required: true
       release:
         description: Release to use, for example r3
@@ -37,7 +37,7 @@ jobs:
   # `contents: write` is only the upper limit that release.yml declares for a push.
   release:
     if: ${{ github.ref == 'refs/heads/main' }}
-    uses: akaalholdings/azsqlcd/.github/workflows/release.yml@v0.3.0
+    uses: akaalholdings/azsqlcd/.github/workflows/release.yml@v1.0.0
     permissions:
       contents: write
     with:
@@ -45,7 +45,7 @@ jobs:
 
   onboard:
     needs: release
-    uses: akaalholdings/azsqlcd/.github/workflows/onboard.yml@v0.3.0
+    uses: akaalholdings/azsqlcd/.github/workflows/onboard.yml@v1.0.0
     permissions:
       contents: read
       id-token: write

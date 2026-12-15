@@ -26,28 +26,37 @@ permissions: {}
 jobs:
   verify:
     if: ${{ github.event_name == 'pull_request' }}
-    uses: akaalholdings/azsqlcd/.github/workflows/verify.yml@v0.3.0
+    uses: akaalholdings/azsqlcd/.github/workflows/verify.yml@v1.0.0
     permissions:
       contents: read
+    # Optional independent offline Microsoft SQL Projects build (no database access):
+    # with:
+    #   sqlproj: db.sqlproj
 
   # Push: builds the commit and creates release r<n>. Dispatch: builds the tag again and compares.
   release:
     if: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' }}
-    uses: akaalholdings/azsqlcd/.github/workflows/release.yml@v0.3.0
+    uses: akaalholdings/azsqlcd/.github/workflows/release.yml@v1.0.0
     permissions:
       contents: write
     with:
       release: ${{ inputs.release }}
 
   # Stage permissions are an upper limit. Inside stage.yml each job takes only what it needs:
-  # contents write = attach plan.json and report.json to the release; id-token = plan and deploy
-  # jobs, each bound to an environment; actions read = approvers of the run; issues = incident issue.
-  # `gated` must equal `gated` of the environment in azsqlcd.toml.
+  # contents write = store plan.json and report.json evidence (artifact by default, or branch / release
+  # via `evidence-mode`); id-token = plan and deploy jobs, each bound to an environment; actions read =
+  # approvers of the run; issues = incident issue.
+  # `gated`, `require-approval` and `prevent-self-review` must equal the environment in azsqlcd.toml.
   # Managed identity (`auth` in azsqlcd.toml): remove the `# ` of `runs-on-deploy`. The deploy job
   # then runs on its own runner group, and only those runners hold the deploy identity.
+  # Optional declarative security ([security] enabled = true, mode = "separate_identity"):
+  # uncomment `security: true` (and `runs-on-security` when splitting managed-identity runners).
+  # Post-stage validation: insert an automated smoke, integration or performance validation job
+  # between stages (for example `validate_test` with `needs: [release, test]` and point `preprod`
+  # to `needs: [release, validate_test]`) using ordinary application credentials.
   dev:
     needs: release
-    uses: akaalholdings/azsqlcd/.github/workflows/stage.yml@v0.3.0
+    uses: akaalholdings/azsqlcd/.github/workflows/stage.yml@v1.0.0
     permissions:
       contents: write
       id-token: write
@@ -60,11 +69,13 @@ jobs:
       gated: false
       runs-on: '{"group":"azsql-nonprod"}'
       # runs-on-deploy: '{"group":"azsql-nonprod-deploy"}'
+      # security: true
+      # runs-on-security: '{"group":"azsql-nonprod-security"}'
       check-only: ${{ contains(fromJSON('["sandbox","test","preprod","prod"]'), inputs.from_stage) }}
 
   sandbox:
     needs: [release, dev]
-    uses: akaalholdings/azsqlcd/.github/workflows/stage.yml@v0.3.0
+    uses: akaalholdings/azsqlcd/.github/workflows/stage.yml@v1.0.0
     permissions:
       contents: write
       id-token: write
@@ -77,11 +88,13 @@ jobs:
       gated: false
       runs-on: '{"group":"azsql-nonprod"}'
       # runs-on-deploy: '{"group":"azsql-nonprod-deploy"}'
+      # security: true
+      # runs-on-security: '{"group":"azsql-nonprod-security"}'
       check-only: ${{ contains(fromJSON('["test","preprod","prod"]'), inputs.from_stage) }}
 
   test:
     needs: [release, sandbox]
-    uses: akaalholdings/azsqlcd/.github/workflows/stage.yml@v0.3.0
+    uses: akaalholdings/azsqlcd/.github/workflows/stage.yml@v1.0.0
     permissions:
       contents: write
       id-token: write
@@ -94,11 +107,13 @@ jobs:
       gated: true
       runs-on: '{"group":"azsql-nonprod"}'
       # runs-on-deploy: '{"group":"azsql-nonprod-deploy"}'
+      # security: true
+      # runs-on-security: '{"group":"azsql-nonprod-security"}'
       check-only: ${{ contains(fromJSON('["preprod","prod"]'), inputs.from_stage) }}
 
   preprod:
     needs: [release, test]
-    uses: akaalholdings/azsqlcd/.github/workflows/stage.yml@v0.3.0
+    uses: akaalholdings/azsqlcd/.github/workflows/stage.yml@v1.0.0
     permissions:
       contents: write
       id-token: write
@@ -109,13 +124,17 @@ jobs:
       release: ${{ needs.release.outputs.release }}
       digest: ${{ needs.release.outputs.digest }}
       gated: true
+      require-approval: true
       runs-on: '{"group":"azsql-nonprod"}'
       # runs-on-deploy: '{"group":"azsql-nonprod-deploy"}'
+      # evidence-mode: artifact # artifact (default, immutable-release safe) | branch | release
+      # security: true
+      # runs-on-security: '{"group":"azsql-nonprod-security"}'
       check-only: ${{ inputs.from_stage == 'prod' }}
 
   prod:
     needs: [release, preprod]
-    uses: akaalholdings/azsqlcd/.github/workflows/stage.yml@v0.3.0
+    uses: akaalholdings/azsqlcd/.github/workflows/stage.yml@v1.0.0
     permissions:
       contents: write
       id-token: write
@@ -126,8 +145,28 @@ jobs:
       release: ${{ needs.release.outputs.release }}
       digest: ${{ needs.release.outputs.digest }}
       gated: true
+      require-approval: true
+      prevent-self-review: true
       runs-on: '{"group":"azsql-prod"}'
       # runs-on-deploy: '{"group":"azsql-prod-deploy"}'
+      # evidence-mode: artifact # artifact (default, immutable-release safe) | branch | release
+      # security: true
+      # runs-on-security: '{"group":"azsql-prod-security"}'
+      # wave: '1' # Optional canary/batched rollout: assign `wave = 1` / `wave = 2` on targets in azsqlcd.toml
+
+  # Optional multi-target canary + batch rollout for prod:
+  # 1. Uncomment `wave: '1'` on `prod` above and assign `wave = 1` / `wave = 2` on prod targets in azsqlcd.toml.
+  # 2. Add a `validate_prod_canary` job (`needs: [release, prod]`) that runs health and Query Store checks.
+  # 3. Duplicate the `prod` job as `prod_batch` with `needs: [release, validate_prod_canary]` and `wave: '2'`.
+
+  # Optional post-stage validation hook (uncomment and wire into the next stage's `needs:`):
+  # validate_test:
+  #   needs: [release, test]
+  #   runs-on: '{"group":"azsql-nonprod"}'
+  #   permissions:
+  #     contents: read
+  #   steps:
+  #     - run: echo "Run read-back, application smoke, or regression checks against test here"
 
   drift:
     if: ${{ github.event_name == 'schedule' }}
@@ -140,7 +179,7 @@ jobs:
           - { environment: test, runs-on: '{"group":"azsql-nonprod"}' }
           - { environment: preprod, runs-on: '{"group":"azsql-nonprod"}' }
           - { environment: prod, runs-on: '{"group":"azsql-prod"}' }
-    uses: akaalholdings/azsqlcd/.github/workflows/drift.yml@v0.3.0
+    uses: akaalholdings/azsqlcd/.github/workflows/drift.yml@v1.0.0
     permissions:
       contents: read
       id-token: write

@@ -1,6 +1,7 @@
-# Reusable: drift report for one environment. The schedule is in the caller (db.yml).
-# The bundle is built from the head of main in this run; no release is read. The job uses the plan
-# identity, which cannot write. Exit 30 (drift found) fails the job.
+# Reusable: drift report (or live module export via --export) for one environment.
+# The schedule is in the caller (db.yml). The bundle is built from the head of main in this run;
+# no release is read. The job uses the plan identity, which cannot write. Exit 30 (drift found)
+# fails the job.
 name: drift
 
 on:
@@ -15,9 +16,21 @@ on:
         type: string
         required: true
       runs-on-light:
-        description: JSON. Runner of the job that holds no database identity.
+        description: JSON. Runner of the job that holds no database identity. Needs bash and jq.
         type: string
         default: '"ubuntu-latest"'
+      export_object:
+        description: >-
+          Optional module key to export with `drift --export KEY` (for example PROCEDURE:[sales].[usp_x]).
+          Empty = ordinary drift report.
+        type: string
+        default: ''
+      target:
+        description: >-
+          Optional target id from azsqlcd.toml. Required when export_object is set; empty = all targets
+          of the environment.
+        type: string
+        default: ''
 
 permissions: {}
 
@@ -27,15 +40,33 @@ jobs:
     permissions:
       contents: read
     outputs:
-      matrix: ${{ steps.targets.outputs.matrix }}
+      matrix: ${{ steps.filter.outputs.matrix }}
       digest: ${{ steps.build.outputs.digest }}
     steps:
+      - id: inputs
+        name: Check the inputs
+        shell: bash
+        env:
+          EXPORT_OBJECT: ${{ inputs.export_object }}
+          TARGET: ${{ inputs.target }}
+        run: |
+          set -euo pipefail
+          # One argument per line: a line break in a value would add an argument.
+          for value in "$EXPORT_OBJECT" "$TARGET"; do
+            case "$value" in
+              *$'\n'*|*$'\r'*) echo "::error::an input holds a line break"; exit 1 ;;
+            esac
+          done
+          if [ -n "$EXPORT_OBJECT" ] && [ -z "$TARGET" ]; then
+            echo "::error::input target is required when export_object is set"
+            exit 1
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
       - id: build
-        uses: akaalholdings/azsqlcd@v0.3.0
+        uses: akaalholdings/azsqlcd@v1.0.0
         with:
           args: |
             build
@@ -46,7 +77,7 @@ jobs:
             --ci
             github
       - id: targets
-        uses: akaalholdings/azsqlcd@v0.3.0
+        uses: akaalholdings/azsqlcd@v1.0.0
         with:
           args: |
             targets
@@ -58,9 +89,27 @@ jobs:
             ${{ inputs.environment }}
             --ci
             github
+      - id: filter
+        name: Filter targets when one target is named
+        shell: bash
+        env:
+          MATRIX: ${{ steps.targets.outputs.matrix }}
+          TARGET: ${{ inputs.target }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TARGET" ]; then
+            echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          selected=$(jq -c --arg id "$TARGET" '[.[] | select(.id == $id)]' <<< "$MATRIX" | tr -d '\r')
+          if [ "$(jq -r 'length' <<< "$selected" | tr -d '\r')" != "1" ]; then
+            echo "::error::the environment has no target with this id"
+            exit 1
+          fi
+          echo "matrix=$selected" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: drift-bundle-${{ inputs.environment }}
+          name: drift-bundle-${{ inputs.environment }}-a${{ github.run_attempt }}
           path: release
           if-no-files-found: error
           overwrite: true
@@ -88,15 +137,16 @@ jobs:
     steps:
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: drift-bundle-${{ inputs.environment }}
+          name: drift-bundle-${{ inputs.environment }}-a${{ github.run_attempt }}
           path: release
-      - if: ${{ matrix.target.auth != 'managed-identity' }}
+      - id: login
+        if: ${{ matrix.target.auth != 'managed-identity' }}
         uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
         with:
           client-id: ${{ matrix.target.plan_client_id }}
           tenant-id: ${{ matrix.target.tenant_id }}
           allow-no-subscriptions: true
-      - uses: akaalholdings/azsqlcd@v0.3.0
+      - uses: akaalholdings/azsqlcd@v1.0.0
         with:
           db: true
           args: |
@@ -109,14 +159,25 @@ jobs:
             ${{ inputs.environment }}
             --target
             ${{ matrix.target.id }}
+            ${{ inputs.export_object && '--export' || '' }}
+            ${{ inputs.export_object }}
+            ${{ inputs.export_object && '--out' || '' }}
+            ${{ inputs.export_object && 'exported' || '' }}
             --ci
             github
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: ${{ inputs.export_object != '' }}
+        with:
+          name: drift-export-${{ inputs.environment }}-${{ matrix.target.id }}-a${{ github.run_attempt }}
+          path: exported
+          if-no-files-found: error
+          overwrite: true
       # The triage log of the tool: statement classes, hashes and error numbers; no SQL text, no data.
       - name: Upload the triage log
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: ${{ always() }}
         with:
-          name: azsqlcd-logs-${{ inputs.environment }}-${{ matrix.target.id }}-drift
+          name: azsqlcd-logs-${{ inputs.environment }}-${{ matrix.target.id }}-drift-a${{ github.run_attempt }}
           path: azsqlcd-logs
           if-no-files-found: ignore
           overwrite: true

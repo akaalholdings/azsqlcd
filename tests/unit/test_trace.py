@@ -372,7 +372,7 @@ def test_an_error_is_recorded_redacted_and_re_raised_unchanged(tmp_path):
 
 def test_a_log_that_cannot_be_written_does_not_change_the_result_of_execute(tmp_path):
     blocker = tmp_path / "not-a-directory"
-    blocker.write_text("a file where the log directory should be")
+    blocker.write_text("a file where the log directory should be", encoding="utf-8")
     never_opened = trace.Trace(blocker / "logs" / "x.jsonl")
     assert isinstance(never_opened.error, OSError)
 
@@ -732,23 +732,65 @@ def test_the_log_directory_is_the_variable_then_the_out_directory_then_the_defau
 
 def test_the_log_file_name_has_the_utc_time_and_the_command():
     now = datetime.fromisoformat("2026-10-07T16:03:11+02:00")
-    assert trace.log_file_name("deploy", now) == "azsqlcd-20261007T140311Z-deploy.jsonl"
+    assert trace.log_file_name("deploy", now) == "azsqlcd-20261007T140311.000000Z-deploy.jsonl"
+    assert (
+        trace.log_file_name("deploy", datetime(2026, 10, 7, 16, 3, 11, 250_000, tzinfo=now.tzinfo))
+        == "azsqlcd-20261007T140311.250000Z-deploy.jsonl"
+    )
     assert (
         trace.log_file_name("setup-sql", datetime(2026, 1, 2, 3, 4, 5))
-        == "azsqlcd-20260102T030405Z-setup-sql.jsonl"
+        == "azsqlcd-20260102T030405.000000Z-setup-sql.jsonl"
     )
-    assert trace.log_file_name("../x y", now) == "azsqlcd-20261007T140311Z----x-y.jsonl"  # never a path
+    assert (
+        trace.log_file_name("../x y", now) == "azsqlcd-20261007T140311.000000Z----x-y.jsonl"
+    )  # never a path
 
 
 def test_two_calls_in_one_second_get_two_files(tmp_path):
     now = datetime(2026, 10, 7, 14, 3, 11, tzinfo=UTC)
     first = trace.new_log_path(tmp_path, "deploy", now)
-    assert first == tmp_path / "azsqlcd-20261007T140311Z-deploy.jsonl"
-    first.write_text("{}")
+    assert first == tmp_path / "azsqlcd-20261007T140311.000000Z-deploy.jsonl"
+    first.write_text("{}", encoding="utf-8")
     second = trace.new_log_path(tmp_path, "deploy", now)
-    assert second == tmp_path / "azsqlcd-20261007T140311Z-deploy-2.jsonl"
-    second.write_text("{}")
-    assert trace.new_log_path(tmp_path, "deploy", now).name == "azsqlcd-20261007T140311Z-deploy-3.jsonl"
+    assert second == tmp_path / "azsqlcd-20261007T140311.000000Z-deploy-2.jsonl"
+    second.write_text("{}", encoding="utf-8")
+    assert (
+        trace.new_log_path(tmp_path, "deploy", now).name == "azsqlcd-20261007T140311.000000Z-deploy-3.jsonl"
+    )
+
+
+def test_same_second_calls_write_distinct_chronologically_sorted_logs_and_latest_log_finds_last(tmp_path):
+    import os
+
+    t1 = datetime(2026, 10, 7, 14, 3, 11, 100_000, tzinfo=UTC)
+    t2 = datetime(2026, 10, 7, 14, 3, 11, 900_000, tzinfo=UTC)
+    name1 = trace.log_file_name("deploy", t1)
+    name2 = trace.log_file_name("deploy", t2)
+    assert name1 != name2 and name1 < name2
+
+    first = trace.Trace(tmp_path / name1)
+    first.event("note", call=1)
+    first.close()
+    second = trace.Trace(tmp_path / name2)
+    second.event("note", call=2)
+    second.close()
+    # Even on an identical microsecond, Trace avoids sharing the auto-named file.
+    third = trace.Trace(tmp_path / name2)
+    third.event("note", call=3)
+    third.close()
+
+    assert first.path is not None and second.path is not None and third.path is not None
+    assert len({first.path, second.path, third.path}) == 3
+    assert third.path.name == "azsqlcd-20261007T140311.900000Z-deploy-2.jsonl"
+    assert [events_of(p)[0]["call"] for p in (first.path, second.path, third.path)] == [1, 2, 3]
+
+    # Even if filesystem mtimes tie, latest_log returns the newest call and support_bundle packs it.
+    for path in (first.path, second.path, third.path):
+        os.utime(path, (1_800_000_000, 1_800_000_000))
+    latest = trace.latest_log(tmp_path)
+    assert latest == third.path
+    assert latest is not None
+    assert trace.support_bundle(latest, tmp_path / "bundle.zip") == [third.path.name, "versions.txt"]
 
 
 def test_the_latest_log_is_the_last_one_written_and_never_the_log_of_a_reader(tmp_path):
@@ -764,7 +806,7 @@ def test_the_latest_log_is_the_last_one_written_and_never_the_log_of_a_reader(tm
         "notes.jsonl",
     ]
     for age, name in enumerate(names):
-        (tmp_path / name).write_text("{}\n")
+        (tmp_path / name).write_text("{}\n", encoding="utf-8")
         os.utime(tmp_path / name, (1_800_000_000 + age, 1_800_000_000 + age))
     (tmp_path / "azsqlcd-20261007T150000Z-deploy.jsonl").mkdir()  # not a file
     assert trace.latest_log(tmp_path) == tmp_path / "azsqlcd-20261007T140500Z-deploy.jsonl"
@@ -802,8 +844,8 @@ def a_failed_run(out: Path) -> Path:
     main.close()
     trace.end(log, exit_code=21, reason_code="BATCH_FAILED", message="step 0007__add_status.sql#1 failed")
     log.close()
-    (out / "plan.json").write_text('{"plan_sha256": "p"}\n')
-    (out / "report.json").write_text('{"reason_code": "BATCH_FAILED"}\n')
+    (out / "plan.json").write_text('{"plan_sha256": "p"}\n', encoding="utf-8")
+    (out / "report.json").write_text('{"reason_code": "BATCH_FAILED"}\n', encoding="utf-8")
     assert log.path is not None
     return log.path
 
@@ -811,13 +853,13 @@ def a_failed_run(out: Path) -> Path:
 def test_the_bundle_holds_the_log_and_the_reports_and_nothing_else(tmp_path):
     out = tmp_path / "report"
     log = a_failed_run(out)
-    (out / "manifest.json").write_text('{"release_seq": 57}\n')
+    (out / "manifest.json").write_text('{"release_seq": 57}\n', encoding="utf-8")
     # what lies near a log and must stay at home
     (out / "bundle.tar").write_bytes(b"tar")
-    (out / "0007__add_status.sql").write_text("ALTER TABLE x ADD SECRET_COLUMN int;")
-    (out / "azsqlcd.toml").write_text('[project]\nname = "sales"\n')
-    (out / "logs" / "debug.sql").write_text("SELECT 'SECRET';")
-    (out / "logs" / "azsqlcd-20261007T130000Z-plan.jsonl").write_text("{}\n")  # another run
+    (out / "0007__add_status.sql").write_text("ALTER TABLE x ADD SECRET_COLUMN int;", encoding="utf-8")
+    (out / "azsqlcd.toml").write_text('[project]\nname = "sales"\n', encoding="utf-8")
+    (out / "logs" / "debug.sql").write_text("SELECT 'SECRET';", encoding="utf-8")
+    (out / "logs" / "azsqlcd-20261007T130000Z-plan.jsonl").write_text("{}\n", encoding="utf-8")  # another run
 
     names = trace.support_bundle(log, tmp_path / "send" / "bundle.zip", tool_digest="cd34" * 16)
     assert names == [log.name, "plan.json", "report.json", "manifest.json", "versions.txt"]
@@ -845,8 +887,8 @@ def test_the_bundle_takes_reports_only_from_the_out_directory_of_the_log(tmp_pat
     logs = tmp_path / "azsqlcd-logs"  # not named `logs`: the directory above it is not an --out
     logs.mkdir()
     log = logs / "azsqlcd-20261007T140311Z-lint.jsonl"
-    log.write_text('{"kind": "end"}\n')
-    (tmp_path / "manifest.json").write_text('{"name": "a web app, not a release"}')
+    log.write_text('{"kind": "end"}\n', encoding="utf-8")
+    (tmp_path / "manifest.json").write_text('{"name": "a web app, not a release"}', encoding="utf-8")
     assert trace.support_bundle(log, tmp_path / "b.zip") == [log.name, "versions.txt"]
 
 
@@ -921,5 +963,5 @@ def test_the_summary_of_a_file_that_is_not_a_log_does_not_fail(tmp_path):
         'not json\n[1, 2]\n{"kind": "run", "argv": "odd", "ci": 5}\n{"kind": "exception", "stack": 7}\n'
     )
     assert "command: azsqlcd ?" in trace.summarize(path)
-    path.write_text("")
+    path.write_text("", encoding="utf-8")
     assert trace.summarize(path) == "x.jsonl: no event can be read (0 line(s) are not JSON)"

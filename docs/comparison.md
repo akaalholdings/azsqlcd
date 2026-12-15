@@ -1,9 +1,10 @@
 # azsqlcd: design choices, next to other families of tools
 
-Read this first: **azsqlcd is not production-ready.** Version 0.3.0 was released on 2026-10-28. Its
-live scripts and its command line ran on disposable Azure SQL Databases, and its workflows ran on
-GitHub Actions up to the Azure login step. `README.md`, section "Status", says what ran and what
-did not. Where this document and `README.md` differ, `README.md` wins.
+Read this first: **azsqlcd is not yet production-proven.** Version 1.0.0 is feature-complete for
+offline verification and fake-database closed-loop tests, and builds on the 0.1.0 to 0.3.0 live runs
+on disposable Azure SQL Databases. The 1.0.0 additions and post-login GitHub Actions steps have not
+yet run live. `README.md`, section "Status", says what ran and what did not. Where this document
+and `README.md` differ, `README.md` wins.
 
 What this document is:
 
@@ -58,35 +59,42 @@ the database of what ran.
 
 `docs/known-gaps.md` is the full list. The main limits:
 
-- **Not production-ready.** No production use. On GitHub Actions no step after the Azure login
-  ran: not the gate job, not an approval, not the OIDC subject against Entra, not a runner group.
-  Nothing ran on Windows against a database (the unit tests pass on Windows runners).
+- **Not yet production-proven.** No production use. The 1.0.0 additions are verified against the
+  unit tests and `FakeDatabase`, not yet on a live Azure SQL Database (use `scripts/live_cli_e2e.py`
+  on a disposable database). On GitHub Actions no step after the Azure login ran: not the gate job,
+  not an approval, not the OIDC subject against Entra, not a runner group. Nothing ran on Windows
+  against a database (the unit tests pass on Windows runners).
 - **Azure SQL Database only.** Any other engine edition is refused (decision D2 of
   `docs/design.md`).
-- **Structural changes only.** Data batches are off by default (`DATA000`), and the proof does
-  not model them.
-- **Object types that the table model refuses**: ledger, memory-optimized, graph and external
-  tables; partition functions and partition schemes (a partitioned table is in the model and
-  names its scheme; a DBA owns the scheme), per-partition compression; XML, spatial, JSON,
-  vector and full-text indexes; column sets, Always Encrypted, `FILESTREAM`, typed xml, CLR
-  types; the enable and the disable of a constraint. `src/azsqlcd/parse.py` holds the list.
+- **Structural and non-data changes only.** Data batches are off by default (`DATA000`), and the
+  proof does not model them.
+- **Object types that the native table model refuses**: ledger, memory-optimized, and graph tables;
+  XML, spatial, JSON, vector and full-text indexes; column sets, Always Encrypted, `FILESTREAM`,
+  typed xml, CLR types. `src/azsqlcd/parse.py` holds the list. Long-tail non-data DDL outside the
+  model can be applied through the opt-in `-- azsqlcd:ddl` escape hatch (`UNMODELLED_DDL`, zero DML
+  enforced). Partition functions, partition schemes, per-partition compression, external objects,
+  extended properties, Change Tracking, and constraint/trigger/index state DDL are natively
+  modelled as of 1.0.0.
 - **Modules that stay unmanaged at export**: an encrypted module, a signed module, a CLR module,
-  a numbered procedure, an indexed view, a database DDL trigger, a module that is stored with
-  `ANSI_NULLS` or `QUOTED_IDENTIFIER` off, a trigger with a first or last order
-  (`src/azsqlcd/onboard.py`).
-- **No table rebuild.** `gen` refuses a change that the engine cannot make with `ALTER`, for
-  example an identity change or a new column that is not last. A person writes that migration.
+  a numbered procedure, a database DDL trigger, a module that is stored with `ANSI_NULLS` or
+  `QUOTED_IDENTIFIER` off, a trigger with a first or last order (`src/azsqlcd/onboard.py`).
+  Schema-bound indexed views are natively managed as of 1.0.0.
+- **No automatic table rebuild.** `gen` refuses a change that the engine cannot make with `ALTER`,
+  for example an identity change or a new column that is not last. A person writes that migration
+  (using `-- azsqlcd:ddl` with `-- azsqlcd:updates` when needed).
 - **The proof is on models in memory.** It does not show that the engine accepts a statement.
-- **Users, roles and permissions** are out of scope (decision D7).
+- **Users, roles and permissions** are opt-in (`[security] enabled = true`, default `false`).
+  High-privilege roles and grants (`db_owner`, `db_securityadmin`, `CONTROL`) are always blocked.
 - **Not built**: undo migrations, the creation of a full schema in an empty database from the
   object files (`init`), Azure DevOps pipelines, a desktop or editor tool, style and naming rules in lint.
-- **`align` only writes a script.** `azsqlcd align` writes `onboarding/<env>/align.sql` and
-  `align.md`. It never runs the script: a DBA runs it by hand, with no run row.
+- **`align` only writes a script.** `azsqlcd align` (workstation or `onboard.yml` `action=align`)
+  writes `onboarding/<env>/align.sql` and `align.md`. It never runs the script: a DBA runs it by
+  hand, with no run row.
 - **No emergency path.** No stage can be skipped: a broken lower environment blocks a fix for
   prod (`docs/known-gaps.md`, sections 4 and 6). A failed non-transactional migration needs
   `resolve` by a person (`docs/runbook.md`).
 - **No vendor and no support contract.** The tools named above are released products with a
-  public version history; azsqlcd is a 0.x release with no production use.
+  public version history; azsqlcd has no commercial support contract.
 
 Products change. Before you compare azsqlcd with a product, read the current documentation of
 its vendor.

@@ -422,6 +422,31 @@ def test_the_token_life_of_a_managed_identity_is_checked_as_for_the_azure_cli(mo
     assert stop.value.detail == {"minutes_left": 9, "min_minutes": 10}
 
 
+def test_token_too_short_under_managed_identity_mentions_endpoint_refresh_and_not_az_login(monkeypatch):
+    FakeIdentity(minutes=9.5).install(monkeypatch)
+    provider = ManagedIdentityTokenProvider()
+    with pytest.raises(ToolError) as from_connect:
+        connect(
+            SERVER,
+            DATABASE,
+            provider,
+            APP,
+            driver_connect=lambda keywords, token: object(),
+            min_token_minutes=10,
+            now=lambda: NOW,
+        )
+    # runner._open calls require_token_life(provider.get(), ...) without passing auth explicitly
+    with pytest.raises(ToolError) as from_token:
+        session.require_token_life(provider.get(), 10, NOW)
+    for error in (from_connect.value, from_token.value):
+        assert (error.exit_code, error.reason_code) == (Exit.RETRY_SAFE, "TOKEN_TOO_SHORT")
+        assert error.detail == {"minutes_left": 9, "min_minutes": 10}
+        assert "az login" not in error.message and "Azure CLI" not in error.message
+        assert "AZSQLCD_AUTH=managed-identity" in error.message
+        assert "managed identity endpoint" in error.message
+        assert "refresh" in error.message
+
+
 def test_a_managed_identity_connects_with_its_token_and_the_keywords_of_entra(monkeypatch):
     FakeIdentity().install(monkeypatch)
     seen: list[tuple[dict[str, str], bytes | None]] = []
@@ -1040,6 +1065,110 @@ def test_a_short_login_is_taken_out_of_a_driver_text_as_a_word_and_not_out_of_ot
     assert raised.value.raw_message == text.replace("login a.", "login <hidden>.")
 
 
+def test_a_sql_login_matching_a_schema_table_or_sql_keyword_is_not_masked_inside_sql_ddl_or_identifiers():
+    sales_filter = session.SignInFilter("sales", "StrongPass99!")
+    assert (
+        sales_filter.hide("CREATE TABLE [sales].[Order] ([Id] int)")
+        == "CREATE TABLE [sales].[Order] ([Id] int)"
+    )
+    assert (
+        sales_filter.hide_echo(
+            "Invalid attribute Server={sql-example.database.windows.net};"
+            "Database={sales};Encrypt={yes};UID={sales};PWD={StrongPass99!}"
+        )
+        == "Invalid attribute Server={sql-example.database.windows.net};"
+        "Database={sales};Encrypt={yes};<hidden>"
+    )
+    # login is still hidden outside bracketed SQL identifiers and non-credential connection keywords
+    assert (
+        sales_filter.hide("Cannot find the user 'sales'. Tried sales/StrongPass99!")
+        == "Cannot find the user '<hidden>'. Tried <hidden>/<hidden>"
+    )
+    # password is always hidden everywhere, including inside bracketed identifiers and SQL keywords
+    assert sales_filter.hide("CREATE TABLE [StrongPass99!].[Order]") == "CREATE TABLE [<hidden>].[Order]"
+    assert (
+        session.SignInFilter("sales", "CREATE TABLE").hide("CREATE TABLE [sales].[Order]")
+        == "<hidden> [sales].[Order]"
+    )
+
+    keyword_filter = session.SignInFilter("TABLE", "StrongPass99!")
+    assert (
+        keyword_filter.hide("ALTER TABLE [sales].[Order] ADD [Status] int")
+        == "ALTER TABLE [sales].[Order] ADD [Status] int"
+    )
+    assert (
+        session.SignInFilter("SELECT", "StrongPass99!").hide("CREATE VIEW [sales].[v] AS SELECT 1")
+        == "CREATE VIEW [sales].[v] AS SELECT 1"
+    )
+    assert (
+        session.SignInFilter("Microsoft", "StrongPass99!").hide("[Microsoft][SQL Server]Division by zero.")
+        == "[Microsoft][SQL Server]Division by zero."
+    )
+    # keyword logins are still hidden in login-introducing contexts and connection echoes
+    assert (
+        keyword_filter.hide("Cannot connect as TABLE with StrongPass99!")
+        == "Cannot connect as <hidden> with <hidden>"
+    )
+    assert keyword_filter.hide("Cannot find the user 'TABLE'.") == "Cannot find the user '<hidden>'."
+    assert (
+        keyword_filter.hide_echo("Server={sql-example.database.windows.net};UID={TABLE};PWD={StrongPass99!}")
+        == "Server={sql-example.database.windows.net};<hidden>"
+    )
+
+
+def test_a_batch_error_keeps_verified_object_names_and_ddl_keywords_when_sql_login_matches():
+    # verified statement/catalog name errors keep object names written by the batch
+    err_208 = "[Microsoft][SQL Server]Invalid object name 'sales.Order'."
+    db = connect(
+        SERVER,
+        DATABASE,
+        SqlLogin("sales", "StrongPass99!"),
+        APP,
+        driver_connect=lambda keywords, token: open_session(
+            FakeDriver(Connection(DriverError("Base table or view not found", err_208))), keywords, token
+        ),
+    )
+    with pytest.raises(SqlError) as raised:
+        db.execute("SELECT 1 FROM [sales].[Order];")
+    assert raised.value.message == err_208
+    assert raised.value.raw_message == err_208
+
+    # DDL keywords in unquoted engine errors (4922) are not turned into <hidden>
+    err_4922 = (
+        "[Microsoft][SQL Server]ALTER TABLE ALTER COLUMN Status failed because one or more "
+        "objects access this column."
+    )
+    db_kw = connect(
+        SERVER,
+        DATABASE,
+        SqlLogin("TABLE", "StrongPass99!"),
+        APP,
+        driver_connect=lambda keywords, token: open_session(
+            FakeDriver(Connection(DriverError("General error", err_4922))), keywords, token
+        ),
+    )
+    with pytest.raises(SqlError) as raised_kw:
+        db_kw.execute("ALTER TABLE [sales].[Order] ALTER COLUMN [Status] int;")
+    assert raised_kw.value.message == err_4922
+    assert raised_kw.value.raw_message == err_4922
+
+    # user errors still mask the login even when the login equals a schema name
+    err_user = "[Microsoft][SQL Server]Cannot find the user 'sales'. Tried sales/StrongPass99!"
+    db_user = connect(
+        SERVER,
+        DATABASE,
+        SqlLogin("sales", "StrongPass99!"),
+        APP,
+        driver_connect=lambda keywords, token: open_session(
+            FakeDriver(Connection(DriverError("General error", err_user))), keywords, token
+        ),
+    )
+    with pytest.raises(SqlError) as raised_user:
+        db_user.execute("SELECT 1;")
+    assert "sales" not in shown(raised_user.value)
+    assert "StrongPass99!" not in shown(raised_user.value)
+
+
 def test_the_log_of_a_call_with_a_credential_of_the_caller_hides_that_login(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("AZSQLCD_LOG_DIR", str(tmp_path / "triage-logs"))
     argv, db, _ = a_deploy(tmp_path / MARKER_USER)  # the login is a part of a path of argv
@@ -1134,7 +1263,7 @@ def test_plan_with_a_sql_login_says_the_sign_in_and_that_token_minutes_are_not_a
     code, sessions = call(without_ci(argv), db, parse_only_session())
 
     printed = capsys.readouterr()
-    plan_doc = json.loads((tmp_path / "plan" / "plan.json").read_text())
+    plan_doc = json.loads((tmp_path / "plan" / "plan.json").read_text(encoding="utf-8"))
     assert code == 0, printed.err
     assert plan_doc["token_minutes_left"] is None
     assert "sign-in: sql" in plan_doc["notes"]
@@ -1150,7 +1279,7 @@ def test_the_plan_file_of_a_sql_plan_is_the_plan_that_a_deploy_expects(tmp_path,
     plan_file = tmp_path / "plan" / "plan.json"
     from azsqlcd.plan import Plan  # the note is outside the hash: the file reads back
 
-    assert "sign-in: sql" in Plan.from_json(plan_file.read_text()).notes
+    assert "sign-in: sql" in Plan.from_json(plan_file.read_text(encoding="utf-8")).notes
 
 
 def test_the_summary_shows_token_minutes_as_not_applicable_only_for_a_sql_login():
@@ -1213,13 +1342,13 @@ def test_the_log_and_the_report_say_which_sign_in_was_used_and_nothing_of_the_id
 ):
     argv, db, _ = a_deploy(tmp_path)
     assert call(without_ci(argv), db, parse_only_session())[0] == 0
-    report = json.loads((tmp_path / "report" / "report.json").read_text())
+    report = json.loads((tmp_path / "report" / "report.json").read_text(encoding="utf-8"))
     assert report["auth"] == "sql"
     [log] = (tmp_path / "triage-logs").glob("azsqlcd-*-deploy.jsonl")
     config = next(event for event in events_of(log) if event["kind"] == "config")
     assert config["auth"] == "sql"
     assert "sign-in: sql" in trace.summarize(log).splitlines()
-    plan_doc = json.loads((tmp_path / "report" / "plan.json").read_text())  # of --inline-plan
+    plan_doc = json.loads((tmp_path / "report" / "plan.json").read_text(encoding="utf-8"))  # of --inline-plan
     assert plan_doc["token_minutes_left"] is None and "sign-in: sql" in plan_doc["notes"]
     assert_no_marker(capsys.readouterr().out + everything_written(tmp_path))
 
@@ -1238,8 +1367,11 @@ def test_a_managed_identity_is_named_as_the_sign_in_and_its_client_id_is_in_no_f
 
     printed = capsys.readouterr()
     assert code == 0, printed.err
-    assert json.loads((tmp_path / "report" / "report.json").read_text())["auth"] == "managed-identity"
-    plan_doc = json.loads((tmp_path / "report" / "plan.json").read_text())
+    assert (
+        json.loads((tmp_path / "report" / "report.json").read_text(encoding="utf-8"))["auth"]
+        == "managed-identity"
+    )
+    plan_doc = json.loads((tmp_path / "report" / "plan.json").read_text(encoding="utf-8"))
     minutes = plan_doc["token_minutes_left"]  # the token of the identity has an expiry: a number
     assert type(minutes) is int and minutes > 0 and "sign-in: managed-identity" in plan_doc["notes"]
     summary = ci.summary.read_text(encoding="utf-8")
@@ -1252,7 +1384,7 @@ def test_the_token_of_the_test_is_the_sign_in_entra(tmp_path, monkeypatch):
     ci = ci_files(tmp_path, monkeypatch)
     argv, db, _ = a_deploy(tmp_path)
     assert cli.main(argv, session_factory=Sessions(db, parse_only_session()), token_provider=Tokens()) == 0
-    assert json.loads((tmp_path / "report" / "report.json").read_text())["auth"] == "entra"
+    assert json.loads((tmp_path / "report" / "report.json").read_text(encoding="utf-8"))["auth"] == "entra"
     assert "| Sign-in | entra |" in ci.summary.read_text(encoding="utf-8")
 
 
@@ -1319,7 +1451,7 @@ def test_a_token_that_the_caller_gives_is_not_refused_in_a_workflow(tmp_path, mo
     monkeypatch.setenv("GITHUB_ACTIONS", "true")
     argv, db, _ = a_deploy(tmp_path)
     assert cli.main(argv, session_factory=Sessions(db, parse_only_session()), token_provider=Tokens()) == 0
-    assert json.loads((tmp_path / "report" / "report.json").read_text())["auth"] == "entra"
+    assert json.loads((tmp_path / "report" / "report.json").read_text(encoding="utf-8"))["auth"] == "entra"
 
 
 @pytest.mark.parametrize(

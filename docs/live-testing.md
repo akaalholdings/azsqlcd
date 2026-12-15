@@ -799,7 +799,7 @@ and the read-back and `drift` found no difference. Still:
 
 Read-back, `baseline` and `drift` compare an expression by its presence only. After the run,
 `align` was changed to do the same, with a unit test that gives the expressions in the form of the
-engine. Not run on a database again.
+engine. Proven on a database in the final run below.
 
 What passed in `s2_flow.py`:
 
@@ -836,8 +836,76 @@ every `--mark-applied` stopped with 22 `CHAIN_DIVERGED`:
    This follows from item 3.
 
 After the run, `plan` and `--mark-applied` were changed to use the same set-aside work, with the
-park check first, and a unit test was added. Not run on a database again.
+park check first, and a unit test was added. Proven on a database in the final run below.
 
-Still not proven after this run: the two fixes above on a database; the 0.3.0 features on GitHub
-Actions; the other items that `docs/known-gaps.md`, sections 15 to 19, gives as not run on a
-database.
+### Final run on the release commit (2026-10-28)
+
+The scenarios ran again on the release commit (`f307711`, version 0.3.0), after the fixes above,
+on three sets of databases of the same temporary server. The server was deleted after the run.
+
+| Scenario | Result |
+|---|---|
+| `s0_regression.py`: the demo repository, then a generated migration, dev > sandbox > test | 12 pass, 0 fail |
+| `s1_stack_a.py` | 37 pass, 1 fail. The failed check looked for the text "nothing to align" in the console output. The tool writes "Nothing to align." into `align.md`, as `docs/setup.md` says. This is a defect of the check, not of the tool |
+| `s2_flow.py` | 69 pass, 0 fail. In the run before, the network failed for two checks: one deploy stopped with 24 `CONNECTION_LOST` before it sent a batch, and the Azure CLI got no token for one `drift` |
+| `s3_partitions.py`: a table on a partition scheme, a change of only the compression of its clustered key, a columnstore index that is not aligned | 18 pass, 0 fail |
+
+The two fixes above are proven on a database:
+
+- In test, `align` writes statements only for `[sales].[Customer]` and `[sales].[Address]`, the two
+  tables that were changed by hand. It writes no statement for the DEFAULT, CHECK and filtered
+  index objects that the tool deployed, and no Hand-write item. It checks the disabled CHECK
+  constraint again.
+- `resolve --mark-applied` of a parked migration ends with 22 `RESOLVE_NOT_APPLICABLE` in sandbox
+  and in test. After `resolve --unpark` of a migration that a DBA applied by hand, while a product
+  is held, `--mark-applied` ends with exit 0. The next deploy to test and `drift` in test pass.
+
+Still not proven: the 0.3.0 features on GitHub Actions; the other items that
+`docs/known-gaps.md`, sections 15 to 19, gives as not run on a database.
+
+
+## 14. Committed end-to-end CLI suite (`scripts/live_cli_e2e.py`)
+
+Added in 1.0.0 to verify the full command line and every 1.0.0 object type against a real,
+disposable Azure SQL Database. The script has offline unit tests in
+`tests/unit/test_live_cli_e2e.py` and has not yet been executed against a live Azure SQL Database.
+
+### Safety fences (enforced before any connection)
+
+The script refuses to connect (exit 22) unless all of the following hold:
+
+1. `--env disposable` (default; any other environment name is refused).
+2. `--confirm-disposable-database <db>` matches `--database <db>` byte for byte.
+3. `--i-understand-this-drops-objects` is explicitly passed.
+4. The database name does not contain `prod` (case-insensitive).
+5. If `--config` is passed, the target must belong to `[env.disposable]` and must not appear under
+   any non-disposable environment.
+6. Cleanup drops only objects inside the dedicated schema `azsqlcd_e2e`, the dedicated partition
+   and external objects named by the script, and the `azsqlcd.*` state tables.
+
+### Passes
+
+| Pass | Scope |
+|---|---|
+| `P0_preflight` | `setup-sql` idempotent apply, `plan --connect-only`, empty-DB fence checks |
+| `P1_core_lifecycle` | `export`, `baseline`, `fmt --check`, `gen`, `verify`, `build`, `plan`, `deploy`, `drift`, `align`, `resolve`, `adopt` |
+| `P2_partitions_and_external` | Partition functions, partition schemes, per-partition compression, `SWITCH`/`SPLIT`/`MERGE`, and PolyBase external data source / file format / external table with `[env.disposable.vars]` (auto-skipped if the tier lacks PolyBase) |
+| `P3_views_props_ct_state` | Schema-bound indexed views, extended properties (`MS_Description`), table-level Change Tracking (auto-skipped if DB-level CT is disabled), and explicit constraint/trigger/index state DDL |
+| `P4_escape_hatch` | `-- azsqlcd:ddl` with `allow UNMODELLED_DDL`, `-- azsqlcd:updates`, and negative refusal checks (`DDL_DML_FORBIDDEN`, `DDL_BATCH_FORBIDDEN`) |
+| `P5_optional_security` | Opt-in (`--with-security`): `setup-sql --security`, declarative role and schema grant, `deploy --security`, and catalog read-back |
+
+### Command
+
+```bash
+uv run --extra db python scripts/live_cli_e2e.py \
+  --server <server>.database.windows.net \
+  --database <disposable_db> \
+  --confirm-disposable-database <disposable_db> \
+  --i-understand-this-drops-objects \
+  --out live-e2e-report.json
+```
+
+Add `--with-security` to include `P5_optional_security` (requires an Entra administrator or a
+principal permitted to create roles and grant permissions on the disposable database), or
+`--passes P0_preflight,P1_core_lifecycle` to run a subset, or `--keep` to inspect objects after the
+run.

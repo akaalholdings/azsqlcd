@@ -37,7 +37,16 @@ from functools import partial
 from typing import Any, Protocol
 
 from azsqlcd.errors import ToolError, refused, retry_safe
-from azsqlcd.sqlerrors import HIDDEN, ErrorClass, SignInFilter, SqlError, sql_error
+from azsqlcd.sqlerrors import (
+    HIDDEN,
+    MAX_MESSAGE_LENGTH,
+    ErrorClass,
+    SqlError,
+    names_written,
+    redact,
+    sql_error,
+)
+from azsqlcd.sqlerrors import SignInFilter as _BaseSignInFilter
 
 SQL_COPT_SS_ACCESS_TOKEN = 1256
 TOKEN_SCOPE = "https://database.windows.net/.default"
@@ -85,6 +94,7 @@ class Session(Protocol):
 class AccessToken:
     token: str = field(repr=False)
     expires_on: int  # POSIX seconds
+    auth: str = AUTH_ENTRA
 
 
 class TokenProvider(Protocol):
@@ -138,11 +148,14 @@ class ManagedIdentityTokenProvider:
                 )
             except ImportError as exc:
                 raise _extra_missing("azure-identity") from exc
-            options = {} if self.client_id is None else {"client_id": self.client_id}
-            credential = self._credential = ManagedIdentityCredential(**options)
+            credential = self._credential = (
+                ManagedIdentityCredential()
+                if self.client_id is None
+                else ManagedIdentityCredential(client_id=self.client_id)
+            )
         try:
             got = credential.get_token(TOKEN_SCOPE)
-            return AccessToken(got.token, int(got.expires_on))
+            return AccessToken(got.token, int(got.expires_on), auth=AUTH_MANAGED_IDENTITY)
         except Exception as exc:
             reason = _token_failure(exc, self.client_id).rstrip(".")
         # Raised outside the handler: the error of the identity library, whose text can name the
@@ -301,23 +314,40 @@ def needed_token_minutes(min_minutes: int, *, read_only: bool = False) -> int:
     return min(min_minutes, READ_ONLY_TOKEN_MINUTES) if read_only else min_minutes
 
 
-def require_token_life(token: AccessToken, min_minutes: int, now: float, *, read_only: bool = False) -> None:
+def require_token_life(
+    token: AccessToken,
+    min_minutes: int,
+    now: float,
+    *,
+    read_only: bool = False,
+    auth: str | None = None,
+) -> None:
     """Stop cleanly when the token expires in less than the needed minutes. now is POSIX seconds.
 
     Needed: min_minutes, and for a command that sends no batch that writes (read_only) at most
-    READ_ONLY_TOKEN_MINUTES.
+    READ_ONLY_TOKEN_MINUTES. auth selects the guidance text (defaults to token.auth).
     """
     needed = needed_token_minutes(min_minutes, read_only=read_only)
     seconds_left = token.expires_on - now
     if seconds_left < needed * 60:
         minutes_left = int(seconds_left // 60)
-        wait = max(minutes_left, 1)  # the Azure CLI gives a new token when the old one is at its end
+        wait = max(minutes_left, 1)  # the provider refreshes when the cached token is near its end
+        kind = token.auth if auth is None else auth
+        if kind == AUTH_MANAGED_IDENTITY:
+            hint = (
+                f"the managed identity endpoint ({AUTH_VARIABLE}={AUTH_MANAGED_IDENTITY}) returned a token "
+                f"that expires in {minutes_left} minutes; wait {wait} minutes for the identity endpoint to "
+                "refresh its cached token and start the command or job again"
+            )
+        else:
+            hint = (
+                f"On a workstation: the Azure CLI token expires in {minutes_left} minutes; wait {wait} "
+                "minutes and run the command again, or sign in again with az login to get a new token. "
+                "In a workflow: start the job again"
+            )
         raise retry_safe(
             "TOKEN_TOO_SHORT",
-            f"the access token expires in {minutes_left} minutes; this command needs {needed}. On a "
-            f"workstation: the Azure CLI token expires in {minutes_left} minutes; wait {wait} minutes and "
-            "run the command again, or sign in again with az login to get a new token. In a workflow: "
-            "start the job again",
+            f"the access token expires in {minutes_left} minutes; this command needs {needed}. {hint}",
             minutes_left=minutes_left,
             min_minutes=needed,
         )
@@ -354,6 +384,112 @@ def connection_keywords(
         if not value or "\x00" in value:
             raise ValueError(f"connection keyword {key} needs a value without NUL")
     return keywords
+
+
+# Bracketed T-SQL identifiers ([sales].[Order]) and ODBC driver layer tags ([Microsoft][SQL Server]).
+_BRACKETED = re.compile(r"\[(?:[^\]]|\]\])*\]")
+# Non-credential ODBC connection-string keywords whose braced values are not the sign-in.
+_NON_CREDENTIAL_KEYWORD = re.compile(
+    r"\b(?:Server|Database|Encrypt|TrustServerCertificate|ConnectRetryCount|APP)\s*=\s*\{(?:[^}]|\}\})*\}",
+    re.IGNORECASE,
+)
+# Words directly before a login name in driver, engine, or connection-string messages.
+_LOGIN_CONTEXT = re.compile(
+    r"(?:\b(?:for\s+(?:the\s+)?(?:user|login)|(?:the\s+)?(?:user|login)|"
+    r"connect\s+as|authenticate\s+as)\s+['\"]?|\b(?:uid|user\s+id)\s*=\s*\{?)\Z",
+    re.IGNORECASE,
+)
+# T-SQL statement, clause, object-kind and data-type keywords: left unmasked when a SQL login
+# happens to equal one of them outside a login-introducing context, so DDL and engine errors do
+# not turn into `<hidden> TABLE ...` and leak the login by its place.
+_SQL_KEYWORDS = frozenset(
+    {
+        "ADD", "ALL", "ALTER", "AND", "ANY", "AS", "ASC", "AUTHORIZATION", "BEGIN", "BETWEEN",
+        "BIGINT", "BINARY", "BIT", "BY", "CASE", "CAST", "CATCH", "CHAR", "CHECK", "CLUSTERED",
+        "COLLATE", "COLUMN", "COMMIT", "CONSTRAINT", "CONVERT", "CREATE", "CROSS", "DATABASE",
+        "DATE", "DATETIME", "DATETIME2", "DATETIMEOFFSET", "DECIMAL", "DECLARE", "DEFAULT",
+        "DELETE", "DENY", "DESC", "DISTINCT", "DROP", "ELSE", "ENABLE", "END", "ESCAPE", "EXEC",
+        "EXECUTE", "EXISTS", "FLOAT", "FOR", "FOREIGN", "FROM", "FULL", "FUNCTION", "GO", "GRANT",
+        "GROUP", "HAVING", "IDENTITY", "IF", "IN", "INDEX", "INNER", "INSERT", "INT", "INTEGER",
+        "INTO", "IS", "JOIN", "KEY", "LEFT", "LIKE", "MAX", "MERGE", "MONEY", "NCHAR", "NOCHECK",
+        "NONCLUSTERED", "NOT", "NULL", "NUMERIC", "NVARCHAR", "OBJECT", "OFF", "ON", "OR", "ORDER",
+        "OUTER", "OUTPUT", "PARTITION", "PRIMARY", "PRINT", "PROC", "PROCEDURE", "RAISERROR",
+        "REAL", "REFERENCES", "RETURN", "REVOKE", "RIGHT", "ROLE", "ROLLBACK", "RULE", "SCHEMA",
+        "SELECT", "SEQUENCE", "SET", "SMALLINT", "STATISTICS", "SYNONYM", "TABLE", "THEN", "THROW",
+        "TIME", "TINYINT", "TO", "TOP", "TRAN", "TRANSACTION", "TRIGGER", "TRUNCATE", "TRY",
+        "TYPE", "UNION", "UNIQUE", "UNIQUEIDENTIFIER", "UPDATE", "USE", "USING", "VALUES",
+        "VARBINARY", "VARCHAR", "VIEW", "WHEN", "WHERE", "WHILE", "WITH", "XML",
+    }
+)  # fmt: skip
+
+
+def _value_patterns(value: str, *, whole_word: bool) -> tuple[re.Pattern[str], ...]:
+    if not value:
+        return ()
+    doubled = value.replace("}", "}}")
+    forms: dict[str, str] = {"{" + doubled + "}": re.escape("{" + doubled + "}")}
+    for form in (doubled, value):
+        pattern = re.escape(form)
+        if whole_word:
+            before = r"(?<!\w)" if re.match(r"\w", form) else ""
+            after = r"(?!\w)" if re.search(r"\w\Z", form) else ""
+            pattern = before + pattern + after
+        forms.setdefault(form, pattern)
+    return tuple(re.compile(f"(?=({pattern}))") for pattern in forms.values())
+
+
+def _overlaps_any(start: int, end: int, spans: list[tuple[int, int]]) -> bool:
+    return any(start < other_end and other_start < end for other_start, other_end in spans)
+
+
+class SignInFilter(_BaseSignInFilter):
+    """SignInFilter for database sessions: always hides the password, and hides the SQL login
+    without colliding with bracketed SQL identifiers ([schema].[table]), non-credential ODBC
+    connection-string values (Database={name}), or T-SQL keywords outside a login context."""
+
+    def __init__(self, login: str = "", password: str = "") -> None:
+        super().__init__(login, password)
+        self._password_filter = _BaseSignInFilter("", password)
+        self._password_patterns = _value_patterns(password, whole_word=False)
+        self._login_patterns = _value_patterns(login, whole_word=True)
+
+    def hide(self, text: str) -> str:
+        if not self._password_patterns and not self._login_patterns:
+            return text
+        password_spans = [found.span(1) for p in self._password_patterns for found in p.finditer(text)]
+        login_spans = [found.span(1) for p in self._login_patterns for found in p.finditer(text)]
+        if login_spans:
+            protected_brackets = [found.span() for found in _BRACKETED.finditer(text)]
+            protected_keywords = [found.span() for found in _NON_CREDENTIAL_KEYWORD.finditer(text)]
+            kept_login: list[tuple[int, int]] = []
+            for start, end in login_spans:
+                if _overlaps_any(start, end, password_spans) or _LOGIN_CONTEXT.search(text[:start]):
+                    kept_login.append((start, end))
+                    continue
+                if any(b_start < start and end < b_end for b_start, b_end in protected_brackets):
+                    continue
+                if any(k_start <= start and end <= k_end for k_start, k_end in protected_keywords):
+                    continue
+                if text[start:end].upper() in _SQL_KEYWORDS:
+                    continue
+                kept_login.append((start, end))
+            login_spans = kept_login
+        places = sorted([*password_spans, *login_spans])
+        if not places:
+            return text
+        out: list[str] = []
+        at, (start, end) = 0, places[0]
+        for next_start, next_end in places[1:]:
+            if next_start <= end:
+                end = max(end, next_end)
+                continue
+            out += [text[at:start], HIDDEN]
+            at, start, end = end, next_start, next_end
+        return "".join([*out, text[at:start], HIDDEN, text[end:]])
+
+    def hide_password_echo(self, text: str) -> str:
+        """Hide the password (and cut any echoed credential keyword) without touching the login."""
+        return self._password_filter.hide_echo(text)
 
 
 # A failed login, as the engine (18456) and the driver (SQLSTATE 28000) tell it.
@@ -404,7 +540,9 @@ def connect(
             token = token_provider.get()
             if token.expires_on - now() < needed_token_minutes(min_token_minutes, read_only=read_only) * 60:
                 token = token_provider.get()  # once more; the check below stops when this one is short too
-            require_token_life(token, min_token_minutes, now(), read_only=read_only)
+            require_token_life(
+                token, min_token_minutes, now(), read_only=read_only, auth=auth_kind(token_provider)
+            )
         attempts += 1
         try:
             return driver_connect(keywords, None if token is None else pack_token(token.token))
@@ -490,7 +628,7 @@ def _braced(value: str) -> str:
 class DriverSession:
     """A Session over one mssql-python connection. Only this class touches driver objects."""
 
-    def __init__(self, driver: Any, connection: Any, hidden: SignInFilter | None = None) -> None:
+    def __init__(self, driver: Any, connection: Any, hidden: _BaseSignInFilter | None = None) -> None:
         self._driver_errors = (driver.Error, driver.Warning)
         self._connection = connection
         # takes the login and the password of SQL authentication out of an error text
@@ -514,7 +652,7 @@ class DriverSession:
                     return result_sets
         except self._driver_errors as exc:
             # for_batch: a name of the statement stays in the message when this batch wrote it
-            error = _driver_error(exc, at_connect=False, hidden=self._hidden).for_batch(batch)
+            error = _driver_error(exc, at_connect=False, hidden=self._hidden, batch=batch).for_batch(batch)
         if error.cls is ErrorClass.SESSION_LOST:
             self.close()
         raise error  # outside the handler: the exception of the driver is not chained (open_session)
@@ -550,7 +688,24 @@ _SQLSTATE_BY_LABEL = {
 _LOST_WHILE_WAITING = re.compile(r"Connection may have been terminated by the server", re.IGNORECASE)
 
 
-def _driver_error(exc: BaseException, *, at_connect: bool, hidden: SignInFilter | None = None) -> SqlError:
+def _is_verified_name_message(text: str, batch: str | None) -> bool:
+    """True when text is one exact catalog- or statement-name engine message whose quoted object
+    names redact() keeps (never a user/login error and never a connection-string echo)."""
+    whole = text.strip()
+    head = whole[:MAX_MESSAGE_LENGTH]
+    if "'" not in head and '"' not in head:
+        return False
+    written = () if batch is None else names_written(batch)
+    return redact(whole, written) == head
+
+
+def _driver_error(
+    exc: BaseException,
+    *,
+    at_connect: bool,
+    hidden: _BaseSignInFilter | None = None,
+    batch: str | None = None,
+) -> SqlError:
     label = str(getattr(exc, "driver_error", ""))
     text = str(getattr(exc, "ddbc_error", "")) or label or str(exc)
     unmapped = _UNMAPPED_SQLSTATE.search(label)
@@ -566,4 +721,8 @@ def _driver_error(exc: BaseException, *, at_connect: bool, hidden: SignInFilter 
         return error
     # The number and the class are read from the full text; then the login and the password go,
     # and with them the rest of a text that echoes the connection string.
-    return SqlError(hidden.hide_echo(text), number=error.number, sqlstate=sqlstate, cls=cls)
+    if not at_connect and isinstance(hidden, SignInFilter) and _is_verified_name_message(text, batch):
+        cleaned = hidden.hide_password_echo(text)
+    else:
+        cleaned = hidden.hide_echo(text)
+    return SqlError(cleaned, number=error.number, sqlstate=sqlstate, cls=cls)

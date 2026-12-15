@@ -1,0 +1,4 @@
+{
+  "class": "CreatePartitionScheme",
+  "scheme": {"class": "PartitionScheme", "name": "PS_OrderYear", "function": "PF_OrderYear", "all_to": "PRIMARY", "filegroups": []}
+}

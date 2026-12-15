@@ -75,7 +75,7 @@ def type_list(*kinds: str) -> str:
 def object_id_sql(key: str) -> str:
     """OBJECT_ID(N'[schema].[name]') for the key of an object that sys.objects holds."""
     kind, schema, name = names.parse_object_key(key)
-    if schema is None or kind not in OBJECT_TYPES.values():
+    if schema is None or kind not in (*OBJECT_TYPES.values(), "EXTERNAL_TABLE"):
         raise ValueError(f"not the key of an object in sys.objects: {key!r}")
     return f"OBJECT_ID({literal(names.qualified(schema, name))})"
 
@@ -165,6 +165,17 @@ def service_objective(session: Session) -> str:
     if objective is None:
         raise RuntimeError("the engine gave NULL for the service objective")
     return str(objective)
+
+
+def connect_permissions(session: Session) -> tuple[bool, bool]:
+    """(has VIEW DEFINITION, has VIEW DATABASE STATE) for the connected principal (read-only)."""
+    has_view_def, has_view_state = one_row(
+        session,
+        "/* azsqlcd:connect_perms */ "
+        "SELECT CAST(HAS_PERMS_BY_NAME(DB_NAME(), N'DATABASE', N'VIEW DEFINITION') AS bit), "
+        "CAST(HAS_PERMS_BY_NAME(DB_NAME(), N'DATABASE', N'VIEW DATABASE STATE') AS bit);",
+    )
+    return flag(has_view_def), flag(has_view_state)
 
 
 # ------------------------------------------------------------------ modules
@@ -398,6 +409,27 @@ def indexed_views(session: Session) -> list[str]:
         "AND i.[index_id] > 0);",
     )
     return sorted(names.object_key("VIEW", schema, name) for schema, name in found)
+
+
+def view_indexes(session: Session, keys: Collection[str]) -> dict[str, list[dict[str, Any]]]:
+    """Index metadata for each requested view key that has indexes (index_id > 0).
+
+    Tag azsqlcd:view_indexes. Rows: (requested_key, index_name, is_unique, is_clustered).
+    """
+    out: dict[str, list[dict[str, Any]]] = {}
+    for chunk in _chunks(keys):
+        batch = (
+            "/* azsqlcd:view_indexes */ SELECT k.[requested_key], i.[name], i.[is_unique], "
+            "CASE WHEN i.[type] = 1 THEN 1 ELSE 0 END "
+            f"FROM {object_source(chunk)} JOIN sys.indexes AS i ON i.[object_id] = k.[object_id] "
+            "WHERE i.[index_id] > 0 "
+            "ORDER BY k.[requested_key], CASE WHEN i.[type] = 1 THEN 0 ELSE 1 END, i.[name];"
+        )
+        for req_key, idx_name, is_unique, is_clustered in rows(session, batch):
+            out.setdefault(str(req_key), []).append(
+                {"name": str(idx_name), "unique": flag(is_unique), "clustered": flag(is_clustered)}
+            )
+    return out
 
 
 # ------------------------------------------------------------------ export facts

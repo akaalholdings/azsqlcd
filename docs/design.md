@@ -305,7 +305,8 @@ and `tables.py` are not in the map of "Build contracts".
 | `onboard.py` | export, baseline, drift, drift export | catalog, catalog_tables (the history tables, and the renames of a name drift, A35), config, errors, lint, model (`fold`), modules, names, plan, release, runner, session, set_aside, state, tables |
 | `gen.py` | `gen`, `gen --resum`, model validation and the `verify` proof | chain, config, diff, emit, errors, lex, lint, model, modules, names, parse, release, replay |
 | `align.py` | `align`: the alignment script and its report (A38); read-only | catalog, catalog_tables, config, diff, emit, gen, model, modules, names, onboard, plan, products, replay, session, tables |
-| `cli.py` | argparse, the wiring of every command, exit handling, CI outputs. The only module that prints | align, catalog, chain, config, errors, gen, lint, not_managed, onboard, plan, release, runner, session, sqlerrors, state, tables |
+| `security.py` | opt-in `[security]` parser, validator, forbidden role/permission blocklist, live catalog reader, deterministic planner and DDL emitter, dropped-module grant reader (A50) | catalog, config, errors, lex, names, session |
+| `cli.py` | argparse, the wiring of every command, exit handling, CI outputs. The only module that prints | align, catalog, chain, config, errors, gen, lint, not_managed, onboard, plan, release, runner, security, session, sqlerrors, state, tables |
 
 Rules as built. SQL text is built in `state.py`, `catalog.py`, `catalog_tables.py`, `runner.py` and
 `emit.py`; `plan.py` holds three constant batches of the syntax check (`SET PARSEONLY ON;`,
@@ -324,11 +325,12 @@ Offline commands (standard library only, no network, no database):
 | Command | Writes and prints | Exit |
 |---|---|---|
 | `lint [--root DIR]` | Each finding as `path:line: severity CODE: message`. Table-file rules only when `azsqlcd.toml` has `table_model = true` | 0 / 22 `LINT_FAILED` |
+| `fmt [--check] [--root DIR]` | Format table-class files under `schema/` to canonical `NF000` form. `--check` writes nothing and exits 22 (`FMT_CHECK_FAILED`) if any file differs | 0 / 22 |
 | `verify --base SHA [--root DIR]` | Findings of lint, chain rules, module rules, model validation and proof. The summary states that lint is not a safety proof | 0 / 22 `VERIFY_FAILED` |
 | `gen [--base REF] (--name NAME [--rename KIND:OLD=NEW]... \| --resum) [--root DIR]` | `--base` defaults to `origin/main`. `--name` writes `migrations/NNNN__NAME.sql` and the chain line, or prints `no migration: <reason>`; it needs `table_model = true`. `--resum` renumbers and re-hashes the new migrations | 0 / 22 |
 | `build --commit SHA --out DIR [--root DIR]` | `DIR/bundle.tar`, `DIR/manifest.json`. Runs lint over the files of the commit first. Outputs: `release` (`r<seq>`), `digest` | 0 / 22 |
-| `targets --bundle DIR --digest D --env E` | Outputs: `matrix` (JSON rows of the targets; each row has the key `auth`, `oidc` or `managed-identity`), `timeout` (the larger of `job_timeout_minutes` and 2 x the largest `expected-minutes` + 30) | 0 / 22 |
-| `setup-sql --env E --target T [--root DIR]` | Prints the administrator script | 0 / 22 |
+| `targets --bundle DIR --digest D --env E` | Outputs: `matrix` (JSON rows of the targets; each row has `auth`, plus `security_enabled`, `security_mode`, `security_client_id` when `[security] enabled = true`), `timeout` (the larger of `job_timeout_minutes` and 2 x the largest `expected-minutes` + 30) | 0 / 22 |
+| `setup-sql --env E --target T [--security] [--root DIR]` | Prints the administrator script (`--security` prints the opt-in least-privilege security identity setup script) | 0 / 22 |
 | `products [--env E] [--codeowners] [--root DIR]` | Each product: the count of its object files, its owners, its `promote_to`. `--env`: what the files hold back from that environment (no database is read). `--codeowners`: CODEOWNERS lines only | 0 / 22 |
 
 Database commands (need the `db` extra). All take `--bundle DIR --digest D --env E --target T
@@ -339,13 +341,14 @@ sign-in that cannot be used is refused before the release is read (22 `AUTH_INVA
 
 | Command | Writes and prints | Exit |
 |---|---|---|
-| `plan --out DIR` | `DIR/plan.json`. Outputs: `pending` (`true` or `false`), `plan_sha256` | 0 / 22 / 24 / 25 |
-| `deploy (--expect-plan-file FILE \| --inline-plan) --out DIR [--approved-by S] [--approved-utc TIME] [--triggering-actor S] [--ci-run-url S]` | `DIR/report.json` for every end; `DIR/plan.json` with `--inline-plan`. `--approved-utc` is an ISO time with a time zone. Output: `plan_sha256` | 0 / 21 / 22 / 23 / 24 / 25 |
+| `plan [--out DIR] [--connect-only]` | `DIR/plan.json` (or `DIR/connect-check.json` with `--connect-only`). Outputs: `pending` (`true` or `false`), `plan_sha256` (or `connect_only=true`) | 0 / 22 / 24 / 25 |
+| `deploy (--expect-plan-file FILE \| --inline-plan \| --security) --out DIR [--approved-by S] [--approved-utc TIME] [--triggering-actor S] [--ci-run-url S]` | `DIR/report.json` for every end; `DIR/plan.json` with `--inline-plan`. `--security` applies declarative `schema/security/` using the separate security identity without advancing `recorded_release_seq`. `--approved-utc` is an ISO time with a time zone. Output: `plan_sha256` | 0 / 21 / 22 / 23 / 24 / 25 |
 | `drift [--export KEY --out DIR]` | One line for each difference: `class key property stored_hash live_hash`. One more line, `rename <table key> <EXEC sys.sp_rename statement>`, for each recorded constraint that has a name of the engine (A35). A plan refusal for drift prints the same lines on stderr. With `park_failed = true` also one line `parked: <file> (run <id>, <reason code>)` for each park (A40), never drift. With `--export` and `--out` (given together): checks the fence, writes `DIR/schema/<kind dir>/<schema>.<name>.sql`, exit 0, no drift report | 0 / 30 `DRIFT_FOUND` / 22 / 24 |
 | `export --root DIR --env E --target T --out DIR [--schema NAME]` | `DIR/schema/**` (modules and table-class files) and `DIR/onboarding/<env>/export.md`, `snapshot.json`, `rename-constraints.sql` (when not empty) | 0 / 22 / 24 |
+| `adopt --root DIR --env E --target T --object KEY [--out DIR] [--overwrite]` | Read-only: exports one live unmanaged object into its canonical repository file under `--out` (default `--root`) and prints onboarding next steps | 0 / 22 / 24 |
 | `baseline [--report-only] --confirm-database NAME [--out DIR] [--schema NAME]` | In the working directory: `onboarding/<env>/baseline-diff.md`, `onboarding/<env>/modules/*.sql` (live text of each module that differs), `onboarding/<env>/rename-constraints.sql`. Write mode with `--out`: `DIR/report.json` | 0 / 22; write mode also 21 / 23 / 24 / 25 |
 | `align --root DIR [--schema NAME] [--out DIR]` | `onboarding/<env>/align.sql` and `align.md` under `--out` (default `--root`); read-only (A38). Takes `--root` in place of `--bundle` and `--digest` | 0 / 22 / 24 |
-| `resolve --confirm-database NAME --reason TEXT (--mark-applied M \| --mark-not-applied M \| --accept-drift KEY \| --adopt-module KEY \| --clear-run RUN_ID \| --rebind-environment ENV \| --unpark M) [--force-no-readback] [--out DIR]` | With `--out`: `DIR/report.json`. `--force-no-readback` is for `--mark-applied` only. `--rebind-environment` must name the environment of `--env` | 0 / 21 / 22 / 23 / 24 / 25 |
+| `resolve --confirm-database NAME --reason TEXT (--mark-applied M \| --mark-not-applied M \| --accept-drift KEY \| --adopt-module KEY \| --clear-run RUN_ID \| --rebind-environment ENV \| --unpark M) [--force-no-readback] [--out DIR]` | With `--out`: `DIR/report.json`. `--force-no-readback` is for `--mark-applied` and `--mark-not-applied`. `--rebind-environment` must name the environment of `--env` | 0 / 21 / 22 / 23 / 24 / 25 |
 
 Ends and outputs:
 
@@ -1077,6 +1080,36 @@ one environment does not manage", is the procedure.
   apart (`not managed in <env>: ...`; `not_managed.only_not_managed`, `plan.module_out_of_scope`).
   (e) The way out of `SET_ASIDE_DEPENDENCY` says that the set-aside migration runs at its place in
   the chain after the unpark or the raise, not first. No state-table change.
+
+### Version 1.0.0 additions (2026-12-14)
+
+- A48. Full non-data Azure SQL model coverage: `PARTITION_FUNCTION`, `PARTITION_SCHEME`,
+  per-partition `DATA_COMPRESSION` (`ON PARTITIONS (...)`, `REBUILD PARTITION = <n>`),
+  `EXTERNAL_DATA_SOURCE`, `EXTERNAL_FILE_FORMAT`, `EXTERNAL_TABLE` with `[env.<name>.vars]`
+  `${AZSQLCD_VAR_<NAME>}` resolution, schema-bound indexed views (with transactional drop/recreate
+  and `REBUILD_INDEXED_VIEW` plan notes), extended properties (`MS_Description` and named
+  properties), table-level Change Tracking, and explicit constraint/trigger/index state transitions.
+- A49. Controlled non-data DDL escape hatch (`-- azsqlcd:ddl`): opt-in via
+  `[project] allow_unmodelled_ddl = true` (off by default, `DDL000`), requiring
+  `-- azsqlcd:allow UNMODELLED_DDL`, strictly enforcing zero DML (`DDL_DML_FORBIDDEN`) and zero
+  transaction-control sabotage (`DDL_BATCH_FORBIDDEN`), with optional `-- azsqlcd:updates` for
+  hand-written table rebuilds. Companion CLI commands: `azsqlcd fmt`, `azsqlcd adopt`, and
+  `azsqlcd plan --connect-only`.
+- A50. Opt-in declarative database security (`[security] enabled = true`, default `false`): Entra
+  and managed-identity users (env-mapped, zero passwords), custom roles, role memberships, and
+  `GRANT`/`DENY`/`REVOKE` files under `schema/security/`, with an unconditional blocklist for
+  high-privilege roles and permissions (`db_owner`, `db_securityadmin`, `CONTROL`, etc.). Default
+  `mode = "separate_identity"` deploys via `azsqlcd deploy --security` (and the optional `stage.yml`
+  `security` job in `<env>-security`), recording `command = 'resolve'` / `step.kind = 'resolve'` so
+  `STATE_VERSION = 1` stays unchanged and `recorded_release_seq` never advances ahead of schema
+  deploys. `mode = "shared_deploy_identity"` appends a `security` unit to normal `plan`/`deploy`.
+  `DROPPED_MODULE_GRANTS` notes run on `DROP_MODULE` regardless of `[security] enabled`.
+- A51. Performance and hardening: `MutableModel` linear replay in `gen.validate_model` (`N5-01`),
+  `plan.ReadCache` (`N1-F4`/`N5-06`), `WITHDRAWN_APPLIED` detection (`N2-F5`), module-only fix
+  recovery (`N2-F1`), runtime `DATA000` guard, `[project] schema_owner_policy` (`N3-F2`),
+  attempt-scoped workflow report/log artefacts (`WP2-2`), non-weakening `setup_repo.py` (`WP2-3`),
+  signal-kill exit diagnostics in `action.yml` (`WP2-4`), approvals API `approved_utc`, and
+  rejected-approval incident suppression.
 
 ---
 

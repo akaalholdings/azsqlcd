@@ -52,6 +52,7 @@ a git repository of its own; `docs/quickstart.md` of the tool repository has eve
 azsqlcd() { uv run --project "$TOOL" --no-sync azsqlcd "$@"; }
 
 azsqlcd lint                                                # file rules of the working tree
+azsqlcd fmt --check                                         # check canonical NF000 table formatting
 azsqlcd gen --name <short_name>                             # write the migration for a table change
 azsqlcd gen --resum                                         # after a hand edit of a new migration
 azsqlcd verify --base "$(git merge-base origin/main HEAD)"  # the check of the pull request
@@ -91,5 +92,6 @@ procedure and trigger is sent after the migration, in dependency order, in the s
 - No schema file states `AUTHORIZATION`. The principal that runs the deploy then owns the schemas
   `product`, `sales` and `stock`. The tool does not change the owner of a schema later
   (`SCHEMA_OWNER_CHANGE`): a database administrator does.
-- The tool manages no user, role or permission. Grant rights on the three schemas by hand.
+- By default `[security]` is off and the tool manages no user, role or permission. Grant rights on
+  the three schemas by hand, or opt in to declarative security (`docs/setup.md`, section 7).
 - `.github/` is the copy of the template. The workflows run only in a repository of their own.

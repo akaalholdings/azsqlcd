@@ -44,11 +44,21 @@ def no_process(monkeypatch: pytest.MonkeyPatch):
 
 
 class FakeGitHub:
-    def __init__(self) -> None:
+    def __init__(self, repo: str = REPO) -> None:
+        self.repo = repo
+        owner, name = repo.split("/", 1)
         self.environments: dict[str, dict[str, Any]] = {}
         self.branch_policies: dict[str, dict[int, str]] = {}
         self.rulesets: dict[int, dict[str, Any]] = {}
         self.oidc: dict[str, Any] = {"use_default": True}
+        self.access_level: str = "none"
+        self.runner_groups: list[dict[str, Any]] | Exception = []
+        self.repo_meta: dict[str, Any] = {
+            "id": 2002,
+            "name": name,
+            "full_name": repo,
+            "owner": {"login": owner, "id": 1001},
+        }
         self.writes: list[tuple[str, str]] = []
         self._next_id = 100
 
@@ -91,7 +101,7 @@ class FakeGitHub:
             if rule["type"] == "required_status_checks":
                 for check in rule["parameters"]["required_status_checks"]:
                     check["integration_id"] = 15368
-        return {"id": ruleset_id, "source_type": "Repository", "source": REPO, **answer}
+        return {"id": ruleset_id, "source_type": "Repository", "source": self.repo, **answer}
 
     def __call__(self, method: str, path: str, body: Mapping[str, Any] | None) -> Any:
         path = path.split("?")[0]
@@ -99,10 +109,26 @@ class FakeGitHub:
             self.writes.append((method, path))
         parts = path.split("/")
         if parts[0] == "orgs":
+            if parts[2:] == ["actions", "runner-groups"]:
+                assert parts[1] == self.repo.split("/", 1)[0]
+                if isinstance(self.runner_groups, Exception):
+                    raise self.runner_groups
+                return {
+                    "total_count": len(self.runner_groups),
+                    "runner_groups": copy.deepcopy(self.runner_groups),
+                }
             assert parts[1:] == ["akaalholdings", "teams", "dba"]
             return {"id": TEAM_ID, "slug": "dba"}
-        assert "/".join(parts[:3]) == f"repos/{REPO}"
+        assert "/".join(parts[:3]) == f"repos/{self.repo}"
         match method, parts[3:]:
+            case "GET", []:
+                return copy.deepcopy(self.repo_meta)
+            case "GET", ["actions", "permissions", "access"]:
+                return {"access_level": self.access_level}
+            case "PUT", ["actions", "permissions", "access"]:
+                assert body is not None
+                self.access_level = str(body["access_level"])
+                return None
             case "GET", ["environments"]:
                 return {"environments": [self._environment(name) for name in self.environments]}
             case "PUT", ["environments", name]:
@@ -702,6 +728,36 @@ def test_one_function_starts_processes():
     assert start < source.index("subprocess.run(") < source.index("\ndef ", start + 1)
 
 
+def test_gh_decodes_output_as_utf8_with_replacement(monkeypatch: pytest.MonkeyPatch):
+    from types import SimpleNamespace
+
+    calls: list[tuple[list[str], dict[str, Any]]] = []
+
+    def fake_run(command: list[str], **kwargs: Any) -> Any:
+        calls.append((command, kwargs))
+        return SimpleNamespace(returncode=0, stdout='{"id": 42}', stderr="")
+
+    monkeypatch.setattr(setup_repo.subprocess, "run", fake_run)
+    assert setup_repo.gh("GET", "orgs/contoso/teams/dba") == {"id": 42}
+    assert setup_repo.gh("PUT", "repos/contoso/db-sales/environments/dev", {"a": 1}) == {"id": 42}
+    assert len(calls) == 2
+    for _, kwargs in calls:
+        assert kwargs["capture_output"] is True
+        assert kwargs["text"] is True
+        assert kwargs["encoding"] == "utf-8"
+        assert kwargs["errors"] == "replace"
+        assert kwargs["check"] is False
+    assert calls[0][1]["input"] is None
+    assert calls[1][1]["input"] == '{"a": 1}' and calls[1][0][-2:] == ["--input", "-"]
+
+    def failing_run(command: list[str], **kwargs: Any) -> Any:
+        return SimpleNamespace(returncode=1, stdout="", stderr="HTTP 403 forbidden\n")
+
+    monkeypatch.setattr(setup_repo.subprocess, "run", failing_run)
+    with pytest.raises(setup_repo.SetupError, match="HTTP 403 forbidden"):
+        setup_repo.gh("GET", "orgs/contoso/teams/dba")
+
+
 def test_the_check_names_the_merge_methods_that_the_repository_allows_beyond_squash():
     github = at_policy()
     rebase_merge_allowed(github)
@@ -753,3 +809,835 @@ def test_subject_prefix_is_an_option_of_print_azure_only_and_is_checked():
         setup_repo.main(["--repo", REPO, "--check", "--dba-team", "dba", "--subject-prefix", IMMUTABLE])
     with pytest.raises(SystemExit):
         setup_repo.main(["--repo", REPO, "--print-azure", "--subject-prefix", "repo:a/b:environment:prod"])
+
+
+# ------------------------------------------------------------------ WP2-3: non-weakening merge
+
+
+def test_stricter_ruleset_settings_pass_check_and_report_preserved():
+    github = at_policy()
+    body = ruleset(github, "azsqlcd-main")
+    body["conditions"]["ref_name"]["include"] = ["refs/heads/main", "refs/heads/release/*"]
+    body["rules"].append({"type": "required_linear_history"})
+    pr_params = rule(body, "pull_request")["parameters"]
+    pr_params["required_approving_review_count"] = 3
+    pr_params["required_review_thread_resolution"] = True
+    check_params = rule(body, "required_status_checks")["parameters"]
+    check_params["strict_required_status_checks_policy"] = True
+    check_params["required_status_checks"].append({"context": "security-scan"})
+
+    code, lines = check(github)
+    assert code == 0 and github.writes == []
+    notes = [line for line in lines if line.startswith("note: stricter setting preserved: ")]
+    joined = "\n".join(notes)
+    assert "refs/heads/release/*" in joined
+    assert "required_linear_history" in joined
+    assert "required_approving_review_count is 3 (policy >= 1)" in joined
+    assert "required_review_thread_resolution is True (policy False)" in joined
+    assert "strict_required_status_checks_policy is True (policy False)" in joined
+    assert "security-scan" in joined
+    assert lines[-1] == f"{REPO} meets the policy"
+
+    apply_code, _ = apply(github)
+    assert apply_code == 0 and github.writes == []
+
+
+def test_apply_merges_without_weakening_stricter_ruleset_settings():
+    github = at_policy()
+    body = ruleset(github, "azsqlcd-main")
+    body["conditions"]["ref_name"]["include"] = ["refs/heads/main", "refs/heads/release/*"]
+    body["rules"].append({"type": "required_linear_history"})
+    pr_params = rule(body, "pull_request")["parameters"]
+    pr_params["required_approving_review_count"] = 3
+    pr_params["required_review_thread_resolution"] = True
+    pr_params["dismiss_stale_reviews_on_push"] = False  # weakened
+    check_params = rule(body, "required_status_checks")["parameters"]
+    check_params["strict_required_status_checks_policy"] = True
+    check_params["do_not_enforce_on_create"] = True
+    check_params["required_status_checks"] = [{"context": "security-scan"}]  # missing verify / verify
+
+    code, check_lines = check(github)
+    assert code == 1 and github.writes == []
+    assert any(line.startswith("differs: ruleset azsqlcd-main:") for line in check_lines)
+    assert any(line.startswith("note: stricter setting preserved:") for line in check_lines)
+
+    apply_code, apply_lines = apply(github)
+    assert apply_code == 0
+    assert len(github.writes) == 1 and github.writes[0][0] == "PUT"
+    assert any(line.startswith("note: stricter setting preserved:") for line in apply_lines)
+
+    updated = ruleset(github, "azsqlcd-main")
+    assert updated["conditions"]["ref_name"]["include"] == ["refs/heads/main", "refs/heads/release/*"]
+    assert any(r["type"] == "required_linear_history" for r in updated["rules"])
+    updated_pr = rule(updated, "pull_request")["parameters"]
+    assert updated_pr["required_approving_review_count"] == 3
+    assert updated_pr["required_review_thread_resolution"] is True
+    assert updated_pr["dismiss_stale_reviews_on_push"] is True
+    assert updated_pr["allowed_merge_methods"] == ["squash"]
+    updated_checks = rule(updated, "required_status_checks")["parameters"]
+    assert updated_checks["strict_required_status_checks_policy"] is True
+    assert updated_checks["do_not_enforce_on_create"] is True
+    assert sorted(c["context"] for c in updated_checks["required_status_checks"]) == [
+        "security-scan",
+        "verify / verify",
+    ]
+
+    github.writes.clear()
+    assert apply(github)[0] == 0 and github.writes == []
+    assert check(github)[0] == 0
+
+
+def test_stricter_environment_settings_pass_check_and_are_preserved_on_apply():
+    github = at_policy()
+    # Stricter settings on reviewed environments: prevent_self_review on preprod (AND semantics).
+    # Unreviewed deploy environments (test): adding a reviewer, prevent_self_review, or disabling
+    # admin bypass is stricter than zero reviewers.
+    github.environments["preprod"]["prevent_self_review"] = True
+    github.environments["test"]["reviewers"] = [{"type": "Team", "id": 77}]
+    github.environments["test"]["prevent_self_review"] = True
+    github.environments["test"]["can_admins_bypass"] = False
+
+    code, lines = check(github)
+    assert code == 0 and github.writes == []
+    joined = "\n".join(lines)
+    assert "environment preprod: prevent_self_review is True (policy False)" in joined
+    assert "environment test: extra reviewer(s) ['Team:77']" in joined
+    assert "environment test: prevent_self_review is True (policy False)" in joined
+    assert "environment test: admin bypass is disabled" in joined
+
+    # Now weaken prod (drop DBA team and self-review guard) and test (open branches).
+    github.environments["prod"]["reviewers"] = []
+    github.environments["prod"]["prevent_self_review"] = False
+    github.environments["test"]["deployment_branch_policy"] = None
+    github.branch_policies["test"] = {}
+
+    assert check(github)[0] == 1
+    assert apply(github)[0] == 0
+    assert github.environments["prod"]["reviewers"] == [{"type": "Team", "id": TEAM_ID}]
+    assert github.environments["prod"]["prevent_self_review"] is True
+    assert github.environments["preprod"]["prevent_self_review"] is True
+    assert github.environments["test"]["reviewers"] == [{"type": "Team", "id": 77}]
+    assert github.environments["test"]["prevent_self_review"] is True
+    assert github.environments["test"]["can_admins_bypass"] is False
+    assert list(github.branch_policies["test"].values()) == ["main"]
+
+    github.writes.clear()
+    assert apply(github)[0] == 0 and github.writes == []
+    assert check(github)[0] == 0
+
+
+def test_extra_reviewer_on_reviewed_environment_weakens_dba_approval_and_is_removed():
+    # GitHub environment required reviewers use ANY-1 (OR) semantics: an extra user or team on
+    # preprod or prod lets that reviewer approve without DBA sign-off.
+    github = at_policy()
+    github.environments["prod"]["reviewers"] = [
+        {"type": "Team", "id": TEAM_ID},
+        {"type": "User", "id": 9},
+    ]
+    github.environments["preprod"]["reviewers"] = [
+        {"type": "Team", "id": TEAM_ID},
+        {"type": "Team", "id": 99},
+    ]
+    github.environments["preprod"]["prevent_self_review"] = True
+
+    code, lines = check(github)
+    assert code == 1 and github.writes == []
+    joined = "\n".join(lines)
+    assert "differs: environment prod: extra unauthorized reviewer(s) ['User:9']" in joined
+    assert "differs: environment preprod: extra unauthorized reviewer(s) ['Team:99']" in joined
+    assert not any("extra reviewer(s) ['User:9']" in line and line.startswith("note:") for line in lines)
+
+    assert apply(github)[0] == 0
+    assert github.environments["prod"]["reviewers"] == [{"type": "Team", "id": TEAM_ID}]
+    assert github.environments["preprod"]["reviewers"] == [{"type": "Team", "id": TEAM_ID}]
+    # Stricter prevent_self_review on preprod is still preserved when unauthorized reviewers are removed.
+    assert github.environments["preprod"]["prevent_self_review"] is True
+    assert check(github)[0] == 0
+
+
+def test_stricter_tag_ruleset_extra_rule_and_pattern_preserved_on_repair():
+    github = at_policy()
+    tags = ruleset(github, "azsqlcd-tags")
+    tags["conditions"]["ref_name"]["include"] = ["refs/tags/r*", "refs/tags/v*", "refs/tags/prod-*"]
+    tags["rules"] = [{"type": "update"}, {"type": "creation"}]  # missing deletion, extra creation
+
+    assert check(github)[0] == 1
+    assert apply(github)[0] == 0
+    repaired = ruleset(github, "azsqlcd-tags")
+    assert repaired["conditions"]["ref_name"]["include"] == [
+        "refs/tags/prod-*",
+        "refs/tags/r*",
+        "refs/tags/v*",
+    ]
+    assert {r["type"] for r in repaired["rules"]} == {"update", "deletion", "creation"}
+    assert check(github)[0] == 0
+
+
+def test_boolean_approval_count_is_rejected_and_repaired():
+    desired, _ = setup_repo.desired_rulesets()
+    live = {**copy.deepcopy(desired), "id": 1}
+    rule(live, "pull_request")["parameters"]["required_approving_review_count"] = True
+    problems = setup_repo.ruleset_problems(desired, live)
+    assert any("required_approving_review_count" in p for p in problems)
+    merged = setup_repo.merge_ruleset(desired, live)
+    assert rule(merged, "pull_request")["parameters"]["required_approving_review_count"] == 1
+
+
+# ------------------------------------------------------------------ --tool-repo governance
+
+
+def apply_tool(github: FakeGitHub) -> tuple[int, list[str]]:
+    lines: list[str] = []
+    return setup_repo.run_tool_repo(github, github.repo, False, lines.append), lines
+
+
+def check_tool(github: FakeGitHub) -> tuple[int, list[str]]:
+    lines: list[str] = []
+    return setup_repo.run_tool_repo(github, github.repo, True, lines.append), lines
+
+
+def test_tool_required_checks_match_ci_workflow_matrix():
+    ci = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
+    matrix = ci["jobs"]["test"]["strategy"]["matrix"]
+    expected = tuple(
+        f"test ({os_name}, {python_ver})" for os_name in matrix["os"] for python_ver in matrix["python"]
+    )
+    assert setup_repo.TOOL_REQUIRED_CHECKS == expected
+    assert len(setup_repo.TOOL_REQUIRED_CHECKS) == 4
+
+
+def test_tool_repo_apply_and_check_sets_access_and_rulesets_idempotently():
+    tool_repo = setup_repo.TOOL_REPO
+    github = FakeGitHub(repo=tool_repo)
+
+    code, lines = check_tool(github)
+    assert code == 1 and github.writes == []
+    assert len([line for line in lines if line.startswith("differs: ")]) == 3
+
+    code, lines = apply_tool(github)
+    assert code == 0
+    assert github.access_level == "organization"
+    assert sorted(r["name"] for r in github.rulesets.values()) == ["azsqlcd-main", "azsqlcd-tags"]
+    assert github.writes == [
+        ("PUT", f"repos/{tool_repo}/actions/permissions/access"),
+        ("POST", f"repos/{tool_repo}/rulesets"),
+        ("POST", f"repos/{tool_repo}/rulesets"),
+    ]
+    branch = ruleset(github, "azsqlcd-main")
+    assert branch["bypass_actors"] == []
+    pr_params = rule(branch, "pull_request")["parameters"]
+    assert pr_params["required_approving_review_count"] == 1
+    assert pr_params["dismiss_stale_reviews_on_push"] is True
+    assert pr_params["require_last_push_approval"] is True
+    check_items = rule(branch, "required_status_checks")["parameters"]["required_status_checks"]
+    checks = [c["context"] for c in check_items]
+    assert checks == list(setup_repo.TOOL_REQUIRED_CHECKS)
+
+    tags = ruleset(github, "azsqlcd-tags")
+    assert tags["bypass_actors"] == []
+    assert tags["conditions"]["ref_name"] == {"include": ["refs/tags/v*"], "exclude": []}
+    assert {r["type"] for r in tags["rules"]} == {"update", "deletion"}
+
+    github.writes.clear()
+    assert apply_tool(github)[0] == 0 and github.writes == []
+    assert check_tool(github) == (0, [f"{tool_repo} meets the policy"])
+
+
+def test_tool_repo_preserves_stricter_settings_and_repairs_weakened_ones():
+    github = FakeGitHub(repo=setup_repo.TOOL_REPO)
+    assert apply_tool(github)[0] == 0
+    github.writes.clear()
+
+    # Add stricter governance to the tool repository.
+    branch = ruleset(github, "azsqlcd-main")
+    pr_params = rule(branch, "pull_request")["parameters"]
+    pr_params["required_approving_review_count"] = 2
+    pr_params["require_code_owner_review"] = True
+    pr_params["allowed_merge_methods"] = ["squash"]
+    rule(branch, "required_status_checks")["parameters"]["required_status_checks"].append({"context": "lint"})
+    tags = ruleset(github, "azsqlcd-tags")
+    tags["rules"].append({"type": "creation"})
+
+    code, lines = check_tool(github)
+    assert code == 0 and github.writes == []
+    joined = "\n".join(lines)
+    assert "required_approving_review_count is 2 (policy >= 1)" in joined
+    assert "require_code_owner_review is True (policy False)" in joined
+    assert "allowed_merge_methods is ['squash']" in joined
+    assert "extra check(s) ['lint']" in joined
+    assert "extra rule(s) ['creation']" in joined
+
+    # Weaken access level, drop one CI check, and add a bypass actor on tags.
+    github.access_level = "user"
+    checks = rule(branch, "required_status_checks")["parameters"]["required_status_checks"]
+    rule(branch, "required_status_checks")["parameters"]["required_status_checks"] = [
+        c for c in checks if c["context"] != "test (windows-latest, 3.14)"
+    ]
+    tags["bypass_actors"] = [{"actor_id": 1, "actor_type": "OrganizationAdmin"}]
+
+    code, lines = check_tool(github)
+    assert code == 1 and len([line for line in lines if line.startswith("differs: ")]) == 3
+
+    assert apply_tool(github)[0] == 0
+    assert github.access_level == "organization"
+    repaired_branch = ruleset(github, "azsqlcd-main")
+    repaired_pr = rule(repaired_branch, "pull_request")["parameters"]
+    assert repaired_pr["required_approving_review_count"] == 2
+    assert repaired_pr["require_code_owner_review"] is True
+    assert repaired_pr["allowed_merge_methods"] == ["squash"]
+    repaired_checks = sorted(
+        c["context"]
+        for c in rule(repaired_branch, "required_status_checks")["parameters"]["required_status_checks"]
+    )
+    assert repaired_checks == sorted([*setup_repo.TOOL_REQUIRED_CHECKS, "lint"])
+    repaired_tags = ruleset(github, "azsqlcd-tags")
+    assert repaired_tags["bypass_actors"] == []
+    assert {r["type"] for r in repaired_tags["rules"]} == {"update", "deletion", "creation"}
+    assert check_tool(github)[0] == 0
+
+
+def test_main_tool_repo_cli_apply_and_check(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    github = FakeGitHub(repo=setup_repo.TOOL_REPO)
+    monkeypatch.setattr(setup_repo, "gh", github)
+
+    assert setup_repo.main(["--repo", setup_repo.TOOL_REPO, "--tool-repo"]) == 0
+    assert f"{setup_repo.TOOL_REPO} meets the policy" in capsys.readouterr().out
+    github.writes.clear()
+    assert setup_repo.main(["--repo", setup_repo.TOOL_REPO, "--tool-repo", "--check"]) == 0
+    assert github.writes == []
+    assert capsys.readouterr().out.strip() == f"{setup_repo.TOOL_REPO} meets the policy"
+
+
+# ------------------------------------------------------------------ runner-group split check
+
+
+def _runner_group(
+    name: str,
+    workflows: list[str],
+    *,
+    tag: str = "refs/tags/v0.3.0",
+    restricted: bool = True,
+    visibility: str = "selected",
+    public: bool = False,
+) -> dict[str, Any]:
+    return {
+        "id": 10,
+        "name": name,
+        "visibility": visibility,
+        "allows_public_repositories": public,
+        "restricted_to_workflows": restricted,
+        "selected_workflows": [f"{setup_repo.TOOL_REPO}/.github/workflows/{wf}@{tag}" for wf in workflows],
+    }
+
+
+def test_check_runners_standard_two_groups_pass_including_multi_tag_upgrade():
+    github = at_policy()
+    all_wfs = list(setup_repo.ALL_RUNNER_WORKFLOWS)
+    nonprod = _runner_group("azsql-nonprod", all_wfs, tag="refs/tags/v0.3.0")
+    # During a tool upgrade, two tags of the same allowed workflows coexist.
+    nonprod["selected_workflows"].append(
+        f"{setup_repo.TOOL_REPO}/.github/workflows/stage.yml@refs/tags/v1.0.0"
+    )
+    prod = _runner_group("azsql-prod", all_wfs, tag="v0.3.0")
+    github.runner_groups = [nonprod, prod]
+
+    lines: list[str] = []
+    code = setup_repo.run(github, REPO, "dba", True, lines.append, check_runners=True)
+    assert code == 0 and lines == [f"{REPO} meets the policy"]
+
+
+def test_check_runners_managed_identity_split_and_drift_rejection_on_deploy():
+    github = at_policy()
+    plan_wfs = list(setup_repo.PLAN_WORKFLOWS)
+    deploy_wfs = list(setup_repo.DEPLOY_WORKFLOWS)
+    github.runner_groups = [
+        _runner_group("azsql-nonprod", plan_wfs),
+        _runner_group("azsql-prod", plan_wfs),
+        _runner_group("azsql-nonprod-deploy", deploy_wfs),
+        _runner_group("azsql-prod-deploy", deploy_wfs),
+    ]
+
+    lines: list[str] = []
+    assert setup_repo.run(github, REPO, "dba", True, lines.append, managed_identity=True) == 0
+    assert lines == [f"{REPO} meets the policy"]
+
+    # Allowing drift.yml on a deploy runner group must fail with a specific message.
+    github.runner_groups[3]["selected_workflows"].append(
+        f"{setup_repo.TOOL_REPO}/.github/workflows/drift.yml@refs/tags/v0.3.0"
+    )
+    lines.clear()
+    assert setup_repo.run(github, REPO, "dba", True, lines.append, managed_identity=True) == 1
+    assert any("azsql-prod-deploy" in line and "must not allow drift.yml" in line for line in lines)
+
+    # Allowing resolve.yml on a split plan runner group must also fail.
+    github.runner_groups[3]["selected_workflows"].pop()
+    github.runner_groups[0]["selected_workflows"].append(
+        f"{setup_repo.TOOL_REPO}/.github/workflows/resolve.yml@refs/tags/v0.3.0"
+    )
+    lines.clear()
+    assert setup_repo.run(github, REPO, "dba", True, lines.append, managed_identity=True) == 1
+    assert any("azsql-nonprod" in line and "disallowed workflow" in line for line in lines)
+
+    # Missing -deploy twin must fail.
+    github.runner_groups = [
+        _runner_group("azsql-nonprod", plan_wfs),
+        _runner_group("azsql-prod", plan_wfs),
+    ]
+    lines.clear()
+    assert setup_repo.run(github, REPO, "dba", True, lines.append, managed_identity=True) == 1
+    assert any("runner group azsql-nonprod-deploy: does not exist" in line for line in lines)
+    assert any("runner group azsql-prod-deploy: does not exist" in line for line in lines)
+
+
+def test_check_runners_catches_unrestricted_foreign_and_open_groups_and_accepts_stricter_subset():
+    bad_groups = [
+        {
+            "name": "azsql-nonprod",
+            "visibility": "all",
+            "allows_public_repositories": True,
+            "restricted_to_workflows": False,
+            "selected_workflows": [],
+        },
+        {
+            "name": "azsql-prod",
+            "visibility": "selected",
+            "allows_public_repositories": False,
+            "restricted_to_workflows": True,
+            "selected_workflows": [
+                "contoso/other/.github/workflows/stage.yml@v1.0.0",
+                f"{setup_repo.TOOL_REPO}/.github/workflows/stage.yml",
+            ],
+        },
+    ]
+    problems, notes = setup_repo.runner_group_findings(bad_groups, managed_identity=False)
+    assert len(problems) == 2 and notes == []
+    assert "allows_public_repositories is true" in problems[0]
+    assert "visibility is 'all'" in problems[0]
+    assert "workflow access is not restricted" in problems[0]
+    assert "outside" in problems[1]
+    assert "missing a ref pin" in problems[1]
+
+    # Stricter subset (e.g. onboard.yml removed after onboarding) passes with a preserved note.
+    stricter_groups = [
+        _runner_group("azsql-nonprod", list(setup_repo.ALL_RUNNER_WORKFLOWS)),
+        _runner_group("azsql-prod", ["stage.yml", "resolve.yml", "drift.yml"]),
+    ]
+    problems, notes = setup_repo.runner_group_findings(stricter_groups, managed_identity=False)
+    assert problems == []
+    assert notes == ["runner group azsql-prod: omits workflow(s) ['onboard.yml']"]
+
+
+def test_check_runners_403_no_org_admin_reports_manual_line_without_crashing():
+    github = at_policy()
+    github.runner_groups = setup_repo.SetupError(
+        "gh api GET orgs/akaalholdings/actions/runner-groups failed: HTTP 403 Must have admin rights"
+    )
+    lines: list[str] = []
+    code = setup_repo.run(github, REPO, "dba", True, lines.append, managed_identity=True)
+    assert code == 1
+    assert len(lines) == 1
+    assert lines[0].startswith("manual: runner groups (")
+    assert "org admin rights required" in lines[0]
+    for group in ("azsql-nonprod", "azsql-prod", "azsql-nonprod-deploy", "azsql-prod-deploy"):
+        assert group in lines[0]
+
+    # Unexpected non-permission errors still fail loud.
+    github.runner_groups = setup_repo.SetupError(
+        "gh api GET orgs/akaalholdings/actions/runner-groups failed: HTTP 500 Internal Server Error"
+    )
+    with pytest.raises(setup_repo.SetupError, match="HTTP 500"):
+        setup_repo.run(github, REPO, "dba", True, lines.append, check_runners=True)
+
+
+def test_main_check_runners_and_tool_repo_integration(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    github = FakeGitHub(repo=setup_repo.TOOL_REPO)
+    assert apply_tool(github)[0] == 0
+    github.runner_groups = [
+        _runner_group("azsql-nonprod", list(setup_repo.ALL_RUNNER_WORKFLOWS)),
+        _runner_group("azsql-prod", list(setup_repo.ALL_RUNNER_WORKFLOWS)),
+    ]
+    monkeypatch.setattr(setup_repo, "gh", github)
+    assert setup_repo.main(["--repo", setup_repo.TOOL_REPO, "--tool-repo", "--check", "--check-runners"]) == 0
+    assert capsys.readouterr().out.strip() == f"{setup_repo.TOOL_REPO} meets the policy"
+
+
+# ------------------------------------------------------------------ OIDC auto-detect and --with-security
+
+
+def test_print_azure_detect_subject_applies_immutable_prefix_from_api(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    github = FakeGitHub()
+    github.oidc = {
+        "use_default": False,
+        "include_claim_keys": ["repo", "context", "job_workflow_ref"],
+        "sub_claim_prefix": IMMUTABLE,
+    }
+    monkeypatch.setattr(setup_repo, "gh", github)
+
+    assert setup_repo.main(["--repo", REPO, "--print-azure", "--detect-subject"]) == 0
+    printed = capsys.readouterr().out
+    subjects = [
+        line.split('--subject "')[1].split('"')[0] for line in printed.splitlines() if "--subject " in line
+    ]
+    assert subjects and all(text.startswith(IMMUTABLE + ":environment:") for text in subjects)
+    assert "Detected immutable OIDC subject prefix from GitHub API" in printed
+    assert "OIDC customization already includes job_workflow_ref" in printed
+    assert github.writes == []
+
+
+def test_print_azure_detect_subject_without_prefix_warns_with_repo_and_owner_ids(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    github = FakeGitHub()
+    github.oidc = {"use_default": True}
+    github.repo_meta = {
+        "id": 8888,
+        "name": "db-sales",
+        "full_name": REPO,
+        "owner": {"login": REPO.split("/", 1)[0], "id": 7777},
+    }
+    monkeypatch.setattr(setup_repo, "gh", github)
+
+    assert setup_repo.main(["--repo", REPO, "--print-azure", "--detect-subject"]) == 0
+    printed = capsys.readouterr().out
+    owner = REPO.split("/", 1)[0]
+    assert "owner_id=7777, repo_id=8888" in printed
+    assert f"--subject-prefix 'repo:{owner}@7777/db-sales@8888'" in printed
+    assert f'subject "repo:{REPO}:environment:dev"' in printed
+
+
+def test_print_azure_detect_subject_warns_on_custom_id_claims_and_case_mismatch(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    github = FakeGitHub()
+    github.oidc = {
+        "use_default": False,
+        "include_claim_keys": ["repository_id", "repository_owner_id", "job_workflow_ref"],
+    }
+    github.repo_meta["full_name"] = REPO.upper()
+    monkeypatch.setattr(setup_repo, "gh", github)
+
+    assert setup_repo.main(["--repo", REPO, "--print-azure", "--detect-subject"]) == 0
+    printed = capsys.readouterr().out
+    assert "WARNING: OIDC customization uses custom claims" in printed
+    assert "WARNING: GitHub canonical repository name" in printed
+
+
+def test_run_notes_custom_repository_id_oidc_claims():
+    github = at_policy()
+    github.oidc = {
+        "use_default": False,
+        "include_claim_keys": ["repository_id", "context", "job_workflow_ref"],
+    }
+    code, lines = check(github)
+    assert code == 0
+    assert any("--print-azure --detect-subject" in line for line in lines)
+
+
+def _match_group(pattern: str, text: str) -> str:
+    match = re.search(pattern, text)
+    assert match is not None, f"{pattern!r} did not match {text!r}"
+    return match.group(1)
+
+
+def test_print_azure_with_security_offline_emits_gated_security_identities(
+    capsys: pytest.CaptureFixture[str],
+):
+    assert setup_repo.main(["--repo", REPO, "--print-azure", "--with-security"]) == 0
+    printed = capsys.readouterr().out
+    lines = printed.splitlines()
+
+    created = [
+        _match_group(r'--name "\$PROJECT-([a-z-]+)"', line)
+        for line in lines
+        if line.startswith("az identity create")
+    ]
+    assert created == [
+        "nonprod-plan",
+        "prod-plan",
+        "nonprod-deploy",
+        "test-deploy",
+        "preprod-deploy",
+        "prod-deploy",
+        "dev-security",
+        "sandbox-security",
+        "test-security",
+        "preprod-security",
+        "prod-security",
+    ]
+    assert not any(line.startswith("az role") for line in lines)
+
+    creds = credentials(lines)
+    short_security = {(i, s) for i, s in creds if i.endswith("-security") and "job_workflow_ref" not in s}
+    assert short_security == {
+        ("dev-security", f"repo:{REPO}:environment:dev-security"),
+        ("sandbox-security", f"repo:{REPO}:environment:sandbox-security"),
+        ("test-security", f"repo:{REPO}:environment:test-security"),
+        ("preprod-security", f"repo:{REPO}:environment:preprod-security"),
+    }
+    # prod-security must never have a short subject (A29).
+    assert not any(s.endswith(":environment:prod-security") for _, s in creds)
+
+    tag = f"v{setup_repo.tool_version()}"
+    long_security = {(i, s) for i, s in creds if i.endswith("-security") and "job_workflow_ref" in s}
+    assert long_security == {
+        (
+            f"{stage}-security",
+            f"repo:{REPO}:environment:{stage}-security:job_workflow_ref:"
+            f"{setup_repo.TOOL_REPO}/.github/workflows/stage.yml@refs/tags/{tag}",
+        )
+        for stage in setup_repo.STAGES
+    }
+
+    names = [
+        (
+            _match_group(r'--identity-name "([^"]+)"', line),
+            _match_group(r'create --name "([^"]+)"', line),
+        )
+        for line in lines
+        if line.startswith("az identity federated-credential create")
+    ]
+    assert len(names) == len(set(names)) == 48
+    assert all(re.fullmatch(r"[A-Za-z0-9_-]{3,120}", name) for _, name in names)
+    switch = printed.index(f"gh api --method PUT repos/{REPO}/actions/oidc/customization/sub")
+    assert switch > printed.rindex("az identity federated-credential create")
+
+
+# ------------------------------------------------------------------ --bump tag upgrade helper
+
+
+def test_bump_offline_prints_create_checklist_and_delete_in_order(capsys: pytest.CaptureFixture[str]):
+    assert setup_repo.main(["--repo", REPO, "--bump", "v0.3.0", "v1.0.0"]) == 0
+    printed = capsys.readouterr().out
+    lines = printed.splitlines()
+
+    creates = [line for line in lines if line.startswith("az identity federated-credential create")]
+    deletes = [line for line in lines if line.startswith("az identity federated-credential delete")]
+    assert len(creates) == 30
+    assert len(deletes) == 30
+    assert all("@refs/tags/v1.0.0" in line and "-v1-0-0" in line for line in creates)
+    assert all("-v0-3-0" in line and "--yes" in line for line in deletes)
+
+    # Order invariant: every create comes before the workflow PR checklist; every delete comes after.
+    last_create = max(
+        i for i, line in enumerate(lines) if line.startswith("az identity federated-credential create")
+    )
+    first_delete = min(
+        i for i, line in enumerate(lines) if line.startswith("az identity federated-credential delete")
+    )
+    checklist_lines = [i for i, line in enumerate(lines) if ".github/workflows/db.yml" in line]
+    assert checklist_lines and last_create < checklist_lines[0] < first_delete
+
+    # Mentions the 20-credential limit and all three database-repo workflow files.
+    assert "20 federated credentials" in printed
+    assert ".github/workflows/db.yml" in printed
+    assert ".github/workflows/onboard.yml" in printed
+    assert ".github/workflows/resolve.yml" in printed
+    assert "@v0.3.0" in printed and "@v1.0.0" in printed
+    assert "never drift.yml" in printed
+
+    # Deleted names match the long credential names generated by azure_commands for v0.3.0.
+    old_azure_long = {
+        (
+            _match_group(r'--identity-name "([^"]+)"', line),
+            _match_group(r'create --name "([^"]+)"', line),
+        )
+        for line in azure(version="0.3.0")
+        if line.startswith("az identity federated-credential create") and "job_workflow_ref" in line
+    }
+    deleted_pairs = {
+        (
+            _match_group(r'--identity-name "([^"]+)"', line),
+            _match_group(r'delete --name "([^"]+)"', line),
+        )
+        for line in deletes
+    }
+    assert deleted_pairs == old_azure_long
+
+
+def test_bump_supports_subject_prefix_and_with_security(capsys: pytest.CaptureFixture[str]):
+    assert (
+        setup_repo.main(
+            [
+                "--repo",
+                REPO,
+                "--bump",
+                "v0.3.0",
+                "v1.0.0",
+                "--subject-prefix",
+                IMMUTABLE,
+                "--with-security",
+            ]
+        )
+        == 0
+    )
+    printed = capsys.readouterr().out
+    lines = printed.splitlines()
+    creates = [line for line in lines if line.startswith("az identity federated-credential create")]
+    deletes = [line for line in lines if line.startswith("az identity federated-credential delete")]
+    assert len(creates) == 35 and len(deletes) == 35
+    assert all(f'--subject "{IMMUTABLE}:environment:' in line for line in creates)
+    assert any("$PROJECT-prod-security" in line for line in creates)
+    assert any("$PROJECT-prod-security" in line for line in deletes)
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--repo", REPO, "--tool-repo", "--dba-team", "dba"],
+        ["--repo", REPO, "--tool-repo", "--print-azure"],
+        ["--repo", REPO, "--tool-repo", "--bump", "v0.3.0", "v1.0.0"],
+        ["--repo", REPO, "--print-azure", "--check-runners"],
+        ["--repo", REPO, "--print-azure", "--managed-identity"],
+        ["--repo", REPO, "--bump", "v0.3.0", "v1.0.0", "--check-runners"],
+        ["--repo", REPO, "--detect-subject", "--dba-team", "dba", "--check"],
+        ["--repo", REPO, "--print-azure", "--detect-subject", "--subject-prefix", IMMUTABLE],
+        ["--repo", REPO, "--with-security", "--dba-team", "dba", "--check"],
+        ["--repo", REPO, "--bump", "v0.3.0", "v0.3.0"],
+        ["--repo", REPO, "--bump", "0.3.0", "v1.0.0"],
+        ["--repo", REPO, "--bump", "v0.3.0", "v1.0.0; echo pwn"],
+        ["--repo", REPO, "--bump", "v0.3.0", "v1.0.0", "--detect-subject"],
+    ],
+)
+def test_new_cli_invalid_argument_combinations_exit_2(argv):
+    with pytest.raises(SystemExit) as stop:
+        setup_repo.main(argv)
+    assert stop.value.code == 2
+
+
+# ------------------------------------------------------------------ P1-4: --tool-sha OIDC & runner checks
+
+SAMPLE_SHA = "a" * 40
+SAMPLE_SHA_2 = "b" * 40
+
+
+def test_print_azure_tool_sha_emits_sha_oidc_subjects_and_slugs(capsys: pytest.CaptureFixture[str]):
+    assert setup_repo.main(["--repo", REPO, "--print-azure", "--tool-sha", SAMPLE_SHA]) == 0
+    printed = capsys.readouterr().out
+    lines = printed.splitlines()
+    long_creds = [(i, s) for i, s in credentials(lines) if "job_workflow_ref" in s]
+    assert len(long_creds) == 30
+    assert all(s.endswith(f"@{SAMPLE_SHA}") for _, s in long_creds)
+    assert all("@refs/tags/" not in s for _, s in long_creds)
+    assert f"-sha-{SAMPLE_SHA[:12]}" in printed
+    assert f"at commit {SAMPLE_SHA}" in printed
+
+
+def test_bump_supports_tag_to_sha_and_sha_to_sha(capsys: pytest.CaptureFixture[str]):
+    assert setup_repo.main(["--repo", REPO, "--bump", "v1.0.0", SAMPLE_SHA]) == 0
+    printed = capsys.readouterr().out
+    creates = [
+        line for line in printed.splitlines() if line.startswith("az identity federated-credential create")
+    ]
+    deletes = [
+        line for line in printed.splitlines() if line.startswith("az identity federated-credential delete")
+    ]
+    assert len(creates) == 30 and len(deletes) == 30
+    assert all(f'@{SAMPLE_SHA}"' in line and f"-sha-{SAMPLE_SHA[:12]}" in line for line in creates)
+    assert all("-v1-0-0" in line for line in deletes)
+
+    assert setup_repo.main(["--repo", REPO, "--bump", SAMPLE_SHA, SAMPLE_SHA_2]) == 0
+    printed2 = capsys.readouterr().out
+    assert f'@{SAMPLE_SHA_2}"' in printed2
+    assert f"-sha-{SAMPLE_SHA[:12]}" in printed2
+
+
+def test_check_runners_with_tool_sha_rejects_tag_mismatch_and_accepts_matching_sha():
+    github = at_policy()
+    all_wfs = list(setup_repo.ALL_RUNNER_WORKFLOWS)
+    github.runner_groups = [
+        _runner_group("azsql-nonprod", all_wfs, tag=SAMPLE_SHA),
+        _runner_group("azsql-prod", all_wfs, tag=SAMPLE_SHA),
+    ]
+    lines: list[str] = []
+    assert (
+        setup_repo.run(github, REPO, "dba", True, lines.append, check_runners=True, expected_ref=SAMPLE_SHA)
+        == 0
+    )
+
+    github.runner_groups[1] = _runner_group("azsql-prod", all_wfs, tag="refs/tags/v1.0.0")
+    lines.clear()
+    assert (
+        setup_repo.run(github, REPO, "dba", True, lines.append, check_runners=True, expected_ref=SAMPLE_SHA)
+        == 1
+    )
+    assert any("expected" in line and SAMPLE_SHA in line for line in lines)
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--repo", REPO, "--print-azure", "--tool-sha", "not-a-sha"],
+        ["--repo", REPO, "--print-azure", "--tool-sha", "A" * 40],
+        ["--repo", REPO, "--dba-team", "dba", "--check", "--tool-sha", SAMPLE_SHA],
+        ["--repo", REPO, "--bump", "v0.3.0", "v1.0.0", "--tool-sha", SAMPLE_SHA],
+        ["--repo", REPO, "--dba-team", "dba", "--solo-maintainer"],
+    ],
+)
+def test_tool_sha_invalid_args_exit_2(argv):
+    with pytest.raises(SystemExit) as stop:
+        setup_repo.main(argv)
+    assert stop.value.code == 2
+
+
+def test_tool_repo_public_repository_skips_actions_access_and_applies_rulesets():
+    """Public repositories get HTTP 422 on actions/permissions/access; setup_repo skips that endpoint."""
+    tool_repo = "akaalholdings/azsqlcd"
+    github = FakeGitHub(tool_repo)
+    github.repo_meta["private"] = False
+    github.repo_meta["owner"]["type"] = "User"
+
+    def guard_no_access(method: str, path: str, body: Mapping[str, Any] | None) -> Any:
+        assert "actions/permissions/access" not in path, f"must not call {method} {path} on public repo"
+        return github(method, path, body)
+
+    lines: list[str] = []
+    assert setup_repo.run_tool_repo(guard_no_access, tool_repo, True, lines.append) == 1
+    assert any("public repository" in line for line in lines)
+    assert any("ruleset azsqlcd-main: does not exist" in line for line in lines)
+
+    lines.clear()
+    assert setup_repo.run_tool_repo(guard_no_access, tool_repo, False, lines.append) == 0
+    assert not any("actions/permissions/access" in path for _, path in github.writes)
+    lines.clear()
+    assert setup_repo.run_tool_repo(guard_no_access, tool_repo, True, lines.append) == 0
+
+
+def test_tool_repo_private_user_owned_repository_sets_user_access_level():
+    tool_repo = "akaalholdings/azsqlcd"
+    github = FakeGitHub(tool_repo)
+    github.repo_meta["private"] = True
+    github.repo_meta["owner"]["type"] = "User"
+    lines: list[str] = []
+    assert setup_repo.run_tool_repo(github, tool_repo, False, lines.append) == 0
+    assert github.access_level == "user"
+    lines.clear()
+    assert setup_repo.run_tool_repo(github, tool_repo, True, lines.append) == 0
+
+
+def test_tool_repo_solo_maintainer_keeps_pr_and_ci_checks_while_allowing_zero_reviews():
+    tool_repo = "akaalholdings/azsqlcd"
+    github = FakeGitHub(tool_repo)
+    github.repo_meta["private"] = False
+    github.repo_meta["owner"]["type"] = "User"
+    lines: list[str] = []
+    assert setup_repo.run_tool_repo(github, tool_repo, False, lines.append, solo_maintainer=True) == 0
+    assert any("--solo-maintainer" in line for line in lines)
+    main_rs = ruleset(github, setup_repo.BRANCH_RULESET)
+    pr_params = rule(main_rs, "pull_request")["parameters"]
+    assert pr_params["required_approving_review_count"] == 0
+    assert pr_params["require_last_push_approval"] is False
+    checks = {
+        c["context"] for c in rule(main_rs, "required_status_checks")["parameters"]["required_status_checks"]
+    }
+    assert checks == set(setup_repo.TOOL_REQUIRED_CHECKS)
+    # Solo check passes; default (organisation) check still flags review count < 1 and last_push_approval.
+    assert setup_repo.run_tool_repo(github, tool_repo, True, [].append, solo_maintainer=True) == 0
+    org_lines: list[str] = []
+    assert setup_repo.run_tool_repo(github, tool_repo, True, org_lines.append, solo_maintainer=False) == 1
+    assert any("required_approving_review_count" in line for line in org_lines)

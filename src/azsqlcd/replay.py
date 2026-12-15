@@ -70,43 +70,74 @@ from azsqlcd.model import (
     TABLE_COMPRESSIONS,
     AddColumn,
     AddConstraint,
+    AddExtendedProperty,
     AliasType,
     AlterColumn,
     AlterColumnProperty,
+    AlterConstraintState,
+    AlterExternalDataSource,
+    AlterIndexState,
+    AlterPartitionSchemeNextUsed,
     AlterSequence,
+    AlterTriggerState,
+    ChangeTracking,
     Check,
     Column,
     Constraint,
+    CreateExternalDataSource,
+    CreateExternalFileFormat,
+    CreateExternalTable,
     CreateIndex,
+    CreatePartitionFunction,
+    CreatePartitionScheme,
     CreateSchema,
     CreateSequence,
     CreateSynonym,
     CreateTable,
     CreateType,
+    DatabaseObject,
     DefaultConstraint,
     DropColumn,
     DropConstraint,
+    DropExtendedProperty,
+    DropExternalDataSource,
+    DropExternalFileFormat,
+    DropExternalTable,
     DropIndex,
+    DropPartitionFunction,
+    DropPartitionScheme,
     DropSchema,
     DropSequence,
     DropSynonym,
     DropTable,
     DropType,
     Expression,
+    ExtendedProperty,
+    ExternalDataSource,
+    ExternalTable,
     ForeignKey,
     Index,
     KeyColumn,
     MaskColumn,
+    MergePartitionFunction,
     Model,
+    ModelObject,
+    MutableModel,
     Operation,
     Partition,
+    PartitionFunction,
+    PartitionScheme,
     Place,
     PrimaryKey,
     RebuildTable,
     Rename,
     Schema,
     Sequence,
+    SetChangeTracking,
     SetSystemVersioning,
+    SplitPartitionFunction,
+    SwitchPartition,
+    Synonym,
     Table,
     TableType,
     Temporal,
@@ -114,6 +145,7 @@ from azsqlcd.model import (
     Unique,
     UnmaskColumn,
     UnversionedTable,
+    UpdateExtendedProperty,
     fold,
     place_on,
 )
@@ -220,8 +252,10 @@ def _constraint_names(table: Table) -> Iterator[str]:
 
 def _holder(model: Model, schema: str, name: str) -> str | None:
     """What has the name in the object namespace of the schema; None when the name is free."""
+    if isinstance(model, MutableModel):
+        return model.holder(schema, name)
     for obj in model.values():
-        if isinstance(obj, Schema | AliasType | TableType) or not _same(obj.schema, schema):
+        if isinstance(obj, DatabaseObject | AliasType | TableType) or not _same(obj.schema, schema):
             continue
         if _same(obj.name, name):
             return obj.key
@@ -501,6 +535,11 @@ def _is_history(temporal: Temporal, other: Temporal) -> bool:
 def _need_not_history(model: Model, key: str, schema: str, name: str) -> None:
     """A new name cannot be the name of the history table of a table that is versioned now: the
     engine holds the history table as an object of that schema."""
+    if isinstance(model, MutableModel):
+        owner = model.history_owner(schema, name)
+        if owner is not None:
+            _blocked(key, f"the name {names.quote(name)} is taken by the history table of {owner}")
+        return
     for table in _tables(model):
         t = table.temporal
         if t is not None and _same(t.history_schema, schema) and _same(t.history_table, name):
@@ -513,7 +552,16 @@ def _set_system_versioning(model: Model, op: SetSystemVersioning) -> Model:
     if not op.on:
         if table.temporal is None:
             _blocked(table.key, "SYSTEM_VERSIONING = OFF: the table is not system-versioned")
-        return model.replace(UnversionedTable(*parts, on=table.on))
+        return model.replace(
+            UnversionedTable(
+                *parts,
+                compression=table.compression,
+                on=table.on,
+                partition_compressions=table.partition_compressions,
+                change_tracking=table.change_tracking,
+                extended_properties=table.extended_properties,
+            )
+        )
     if table.temporal is not None:
         _blocked(table.key, "SYSTEM_VERSIONING = ON: the table is system-versioned already")
     start = [c.name for c in table.columns if c.generated == "ROW_START"]
@@ -530,7 +578,17 @@ def _set_system_versioning(model: Model, op: SetSystemVersioning) -> Model:
     temporal = Temporal(start[0], end[0], op.history_schema, op.history_table, op.retention)
     _need_history(model, table, temporal)
     try:
-        return model.replace(Table(*parts, temporal, on=table.on))
+        return model.replace(
+            Table(
+                *parts,
+                temporal,
+                compression=table.compression,
+                on=table.on,
+                partition_compressions=table.partition_compressions,
+                change_tracking=table.change_tracking,
+                extended_properties=table.extended_properties,
+            )
+        )
     except ValueError as e:
         _blocked(table.key, str(e))
 
@@ -671,13 +729,27 @@ def _drop_constraint(model: Model, op: DropConstraint) -> Model:
         if isinstance(constraint, PrimaryKey) and table.temporal is not None:
             message = f"{_label(constraint)} is the PRIMARY KEY of a system-versioned table: it cannot go"
             _blocked(table.key, message)
+        if isinstance(constraint, PrimaryKey) and table.change_tracking is not None:
+            message = (
+                f"{_label(constraint)} is the PRIMARY KEY of a change-tracked table: "
+                "disable CHANGE_TRACKING first"
+            )
+            _blocked(table.key, message)
         compression = table.compression
         if isinstance(constraint, PrimaryKey | Unique) and constraint.clustered:
             compression = _heap_compression(constraint)
+        props = tuple(
+            p
+            for p in table.extended_properties
+            if not (
+                p.level2_type == "CONSTRAINT" and p.level2_name is not None and _same(p.level2_name, op.name)
+            )
+        )
         rest = replace(
             table,
             constraints=tuple(c for c in table.constraints if c is not constraint),
             compression=compression,
+            extended_properties=props,
         )
         if isinstance(constraint, PrimaryKey | Unique):
             _need_no_key_user(model, table, constraint.columns, _label(constraint))
@@ -685,7 +757,18 @@ def _drop_constraint(model: Model, op: DropConstraint) -> Model:
     for column in table.columns:
         default = column.default
         if default is not None and default.name is not None and _same(default.name, op.name):
-            return model.replace(_with_column(table, column, replace(column, default=None)))
+            props = tuple(
+                p
+                for p in table.extended_properties
+                if not (
+                    p.level2_type == "CONSTRAINT"
+                    and p.level2_name is not None
+                    and _same(p.level2_name, op.name)
+                )
+            )
+            return model.replace(
+                replace(_with_column(table, column, replace(column, default=None)), extended_properties=props)
+            )
     _blocked(table.key, f"the table has no constraint {names.quote(op.name)}")
 
 
@@ -768,15 +851,40 @@ def _rebuild_table(model: Model, op: RebuildTable) -> Model:
             f"the table has the clustered columnstore index {names.quote(item.name or '')}: its "
             "DATA_COMPRESSION is COLUMNSTORE or COLUMNSTORE_ARCHIVE",
         )
+    if op.partition_number is not None:
+        if table.on is None:
+            _blocked(table.key, "REBUILD PARTITION = <n> needs a partitioned table")
+        if item is None:
+            part_map = dict(table.partition_compressions)
+            part_map[op.partition_number] = op.compression
+            return model.replace(
+                replace(table, compression=None, partition_compressions=tuple(sorted(part_map.items())))
+            )
+        part_map = dict(item.partition_compressions)
+        part_map[op.partition_number] = op.compression
+        opts = tuple(pair for pair in item.options if pair[0] != "DATA_COMPRESSION")
+        rebuilt = replace(item, options=opts, partition_compressions=tuple(sorted(part_map.items())))
+        if isinstance(rebuilt, Index):
+            return model.replace(
+                replace(table, indexes=tuple(rebuilt if i is item else i for i in table.indexes))
+            )
+        constraints = tuple(rebuilt if c is item else c for c in table.constraints)
+        return model.replace(replace(table, constraints=constraints))
     if item is None:
-        return model.replace(replace(table, compression=None if op.compression == "NONE" else op.compression))
+        return model.replace(
+            replace(
+                table,
+                compression=None if op.compression == "NONE" else op.compression,
+                partition_compressions=(),
+            )
+        )
     # the engine rebuilds the clustered index with this compression. The compression that no option
     # gives (NONE, COLUMNSTORE) is stated by no option, as the catalog reads it back
     found = {**dict(item.options), "DATA_COMPRESSION": op.compression}
     if op.compression in ("NONE", "COLUMNSTORE"):
         del found["DATA_COMPRESSION"]
     options = tuple(sorted(found.items()))
-    rebuilt = replace(item, options=options)
+    rebuilt = replace(item, options=options, partition_compressions=())
     if isinstance(rebuilt, Index):
         return model.replace(
             replace(table, indexes=tuple(rebuilt if i is item else i for i in table.indexes))
@@ -812,7 +920,18 @@ def _drop_column(model: Model, op: DropColumn) -> Model:
         _blocked(table.key, f"DROP COLUMN {names.quote(column.name)} is blocked by {_some(users)}")
     if len(table.columns) == 1:
         _blocked(table.key, f"column {names.quote(column.name)} is the only column of the table")
-    return model.replace(replace(table, columns=tuple(c for c in table.columns if c is not column)))
+    props = tuple(
+        p
+        for p in table.extended_properties
+        if not (p.level2_type == "COLUMN" and p.level2_name is not None and _same(p.level2_name, column.name))
+    )
+    return model.replace(
+        replace(
+            table,
+            columns=tuple(c for c in table.columns if c is not column),
+            extended_properties=props,
+        )
+    )
 
 
 def _create_table(model: Model, table: Table) -> Model:
@@ -861,6 +980,18 @@ def _alter_sequence(model: Model, op: AlterSequence) -> Model:
 
 # ------------------------------------------------------------------ sp_rename
 def _map_tables(model: Model, change: Callable[[Table], Table]) -> Model:
+    if isinstance(model, MutableModel):
+        changed: list[tuple[Table, Table]] = []
+        for obj in list(model.values()):
+            if isinstance(obj, Table):
+                updated = change(obj)
+                if updated is not obj:
+                    changed.append((obj, updated))
+        for old, _ in changed:
+            model.remove(old.key)
+        for _, new in changed:
+            model.add(new)
+        return model
     return Model(change(obj) if isinstance(obj, Table) else obj for obj in model.values())
 
 
@@ -1008,6 +1139,156 @@ def _rename(model: Model, op: Rename) -> Model:
     return _rename_constraint(model, schema, op.old[1], new, what)
 
 
+def _set_change_tracking(model: Model, op: SetChangeTracking) -> Model:
+    table = _table(model, op.schema, op.table)
+    if op.enabled:
+        if table.change_tracking is not None:
+            _blocked(table.key, "CHANGE_TRACKING is already enabled on this table")
+        if not any(isinstance(c, PrimaryKey) for c in table.constraints):
+            _blocked(table.key, "ENABLE CHANGE_TRACKING requires a PRIMARY KEY on the table")
+        return model.replace(replace(table, change_tracking=ChangeTracking(op.track_columns_updated)))
+    if table.change_tracking is None:
+        _blocked(table.key, "DISABLE CHANGE_TRACKING: CHANGE_TRACKING is not enabled on this table")
+    return model.replace(replace(table, change_tracking=None))
+
+
+def _ext_prop_owner(
+    model: Model, schema: str, obj_type: str | None, obj_name: str | None
+) -> Schema | Table | ExternalTable | TableType | AliasType | Sequence | Synonym | None:
+    if obj_type is None:
+        key = names.object_key("SCHEMA", None, schema)
+        obj = model.get(key)
+        if not isinstance(obj, Schema):
+            _blocked(key, "the schema does not exist")
+        return obj
+    assert obj_name is not None
+    if obj_type in ("VIEW", "PROCEDURE", "FUNCTION", "TRIGGER"):
+        return None
+    if obj_type == "TABLE":
+        tkey = names.object_key("TABLE", schema, obj_name)
+        found = model.get(tkey)
+        if isinstance(found, Table):
+            return found
+        ekey = names.object_key("EXTERNAL_TABLE", schema, obj_name)
+        efound = model.get(ekey)
+        if isinstance(efound, ExternalTable):
+            return efound
+        _blocked(tkey, "the table does not exist")
+    key = names.object_key(obj_type, schema, obj_name)
+    obj = model.get(key)
+    if not isinstance(obj, TableType | AliasType | Sequence | Synonym):
+        _blocked(key, f"the {obj_type.lower()} does not exist")
+    return obj
+
+
+def _check_level2(obj: ModelObject, level2_type: str | None, level2_name: str | None) -> None:
+    if level2_type is None or level2_name is None:
+        return
+    if level2_type == "COLUMN":
+        if not isinstance(obj, Table | ExternalTable | TableType) or not any(
+            _same(c.name, level2_name) for c in obj.columns
+        ):
+            _blocked(obj.key, f"no column {names.quote(level2_name)} for extended property")
+    elif level2_type == "INDEX":
+        if not isinstance(obj, Table) or not _has_index_name(obj, level2_name):
+            _blocked(obj.key, f"no index {names.quote(level2_name)} for extended property")
+    elif level2_type == "CONSTRAINT":
+        if not isinstance(obj, Table) or (
+            obj.constraint(level2_name) is None
+            and not any(
+                c.default is not None and c.default.name is not None and _same(c.default.name, level2_name)
+                for c in obj.columns
+            )
+        ):
+            _blocked(obj.key, f"no constraint {names.quote(level2_name)} for extended property")
+
+
+def _prop_sig(name: str, l2_type: str | None, l2_name: str | None) -> tuple[str, str | None, str | None]:
+    return (fold(name), l2_type, fold(l2_name) if l2_name is not None else None)
+
+
+def _extended_property(
+    model: Model, op: AddExtendedProperty | UpdateExtendedProperty | DropExtendedProperty
+) -> Model:
+    owner = _ext_prop_owner(model, op.schema, op.obj_type, op.obj_name)
+    if owner is None:
+        return model
+    _check_level2(owner, op.level2_type, op.level2_name)
+    sig = _prop_sig(op.name, op.level2_type, op.level2_name)
+    existing = next(
+        (p for p in owner.extended_properties if _prop_sig(p.name, p.level2_type, p.level2_name) == sig),
+        None,
+    )
+    if isinstance(op, AddExtendedProperty):
+        if existing is not None:
+            _blocked(owner.key, f"extended property {op.name!r} already exists")
+        prop = ExtendedProperty(op.name, op.value, op.level2_type, op.level2_name)
+        return model.replace(replace(owner, extended_properties=(*owner.extended_properties, prop)))
+    if isinstance(op, UpdateExtendedProperty):
+        if existing is None:
+            _blocked(owner.key, f"extended property {op.name!r} does not exist")
+        prop = ExtendedProperty(op.name, op.value, op.level2_type, op.level2_name)
+        props = tuple(prop if p is existing else p for p in owner.extended_properties)
+        return model.replace(replace(owner, extended_properties=props))
+    if existing is None:
+        _blocked(owner.key, f"extended property {op.name!r} does not exist")
+    props = tuple(p for p in owner.extended_properties if p is not existing)
+    return model.replace(replace(owner, extended_properties=props))
+
+
+def _alter_constraint_state(model: Model, op: AlterConstraintState) -> Model:
+    table = _table(model, op.schema, op.table)
+    if op.name is not None:
+        found = table.constraint(op.name)
+        if not isinstance(found, Check | ForeignKey):
+            _blocked(table.key, f"the table has no CHECK or FOREIGN KEY constraint {names.quote(op.name)}")
+    return model
+
+
+def _alter_trigger_state(model: Model, op: AlterTriggerState) -> Model:
+    _table(model, op.schema, op.table)
+    return model
+
+
+def _alter_index_state(model: Model, op: AlterIndexState) -> Model:
+    table = _table(model, op.schema, op.table)
+    if op.name is None:
+        return model
+    idx = table.index(op.name)
+    con = table.constraint(op.name)
+    if idx is None and not isinstance(con, PrimaryKey | Unique):
+        _blocked(table.key, f"the table has no index or key {names.quote(op.name)}")
+    if op.action == "DISABLE" or not op.options:
+        return model
+    target = idx if idx is not None else con
+    assert isinstance(target, Index | PrimaryKey | Unique)
+    if op.partition_number is not None and "DATA_COMPRESSION" in dict(op.options):
+        if table.on is None and not isinstance(target.on, Partition):
+            _blocked(table.key, "ALTER INDEX ... REBUILD PARTITION = <n> needs a partitioned index")
+        comp = dict(op.options)["DATA_COMPRESSION"]
+        pmap = dict(target.partition_compressions)
+        pmap[op.partition_number] = comp
+        rest_opts = tuple(pair for pair in target.options if pair[0] != "DATA_COMPRESSION")
+        updated = replace(target, options=rest_opts, partition_compressions=tuple(sorted(pmap.items())))
+    else:
+        merged = {**dict(target.options), **dict(op.options)}
+        implied = "COLUMNSTORE" if isinstance(target, Index) and target.columnstore else "NONE"
+        if merged.get("DATA_COMPRESSION") == implied:
+            del merged["DATA_COMPRESSION"]
+        updated = replace(
+            target,
+            options=tuple(sorted(merged.items())),
+            partition_compressions=()
+            if "DATA_COMPRESSION" in dict(op.options)
+            else target.partition_compressions,
+        )
+    if isinstance(updated, Index):
+        return model.replace(replace(table, indexes=tuple(updated if i is idx else i for i in table.indexes)))
+    return model.replace(
+        replace(table, constraints=tuple(updated if c is con else c for c in table.constraints))
+    )
+
+
 # ------------------------------------------------------------------ public
 def apply(model: Model, op: Operation) -> Model:
     """The model after one operation. ReplayError (op_index 0) when a precondition fails.
@@ -1033,7 +1314,11 @@ def apply(model: Model, op: Operation) -> Model:
             key = names.object_key("SCHEMA", None, op.name)
             if key not in model:
                 _blocked(key, "the schema does not exist")
-            inside = [o.key for o in model.values() if not isinstance(o, Schema) and _same(o.schema, op.name)]
+            inside = [
+                o.key
+                for o in model.values()
+                if not isinstance(o, DatabaseObject) and _same(o.schema, op.name)
+            ]
             inside += [
                 f"the history table {names.qualified(t.temporal.history_schema, t.temporal.history_table)} "
                 f"of {t.key}"
@@ -1042,6 +1327,156 @@ def apply(model: Model, op: Operation) -> Model:
             ]
             if inside:
                 _blocked(key, f"the schema is not empty: it holds {_some(inside)}")
+            return model.remove(key)
+        case CreatePartitionFunction():
+            if op.function.key in model:
+                _blocked(op.function.key, "the partition function exists already")
+            return model.add(op.function)
+        case DropPartitionFunction():
+            key = names.object_key("PARTITION_FUNCTION", None, op.name)
+            if key not in model:
+                _blocked(key, "the partition function does not exist")
+            users = [
+                obj.key
+                for obj in model.values()
+                if isinstance(obj, PartitionScheme) and _same(obj.function, op.name)
+            ]
+            if users:
+                _blocked(key, f"the partition function is used by {_some(users)}")
+            return model.remove(key)
+        case SplitPartitionFunction():
+            key = names.object_key("PARTITION_FUNCTION", None, op.name)
+            fn = model.get(key)
+            if not isinstance(fn, PartitionFunction):
+                _blocked(key, "the partition function does not exist")
+            if any(b == op.boundary for b in fn.boundaries):
+                _blocked(key, "SPLIT RANGE: the boundary value exists already")
+            return model.replace(replace(fn, boundaries=(*fn.boundaries, op.boundary)))
+        case MergePartitionFunction():
+            key = names.object_key("PARTITION_FUNCTION", None, op.name)
+            fn = model.get(key)
+            if not isinstance(fn, PartitionFunction):
+                _blocked(key, "the partition function does not exist")
+            if not any(b == op.boundary for b in fn.boundaries):
+                _blocked(key, "MERGE RANGE: the boundary value does not exist")
+            kept = tuple(b for b in fn.boundaries if b != op.boundary)
+            return model.replace(replace(fn, boundaries=kept))
+        case CreatePartitionScheme():
+            if op.scheme.key in model:
+                _blocked(op.scheme.key, "the partition scheme exists already")
+            fn_key = names.object_key("PARTITION_FUNCTION", None, op.scheme.function)
+            if fn_key not in model:
+                _blocked(
+                    op.scheme.key, f"partition function {names.quote(op.scheme.function)} does not exist"
+                )
+            return model.add(op.scheme)
+        case DropPartitionScheme():
+            key = names.object_key("PARTITION_SCHEME", None, op.name)
+            if key not in model:
+                _blocked(key, "the partition scheme does not exist")
+            users = [
+                t.key
+                for t in _tables(model)
+                if (t.on is not None and _same(t.on.scheme, op.name))
+                or any(
+                    isinstance(item.on, Partition) and _same(item.on.scheme, op.name)
+                    for _, item in t.placed_items()
+                )
+            ]
+            if users:
+                _blocked(key, f"the partition scheme is used by {_some(users)}")
+            return model.remove(key)
+        case AlterPartitionSchemeNextUsed():
+            key = names.object_key("PARTITION_SCHEME", None, op.name)
+            if key not in model:
+                _blocked(key, "the partition scheme does not exist")
+            return model
+        case SwitchPartition():
+            src = _table(model, op.source_schema, op.source_table)
+            dst = _table(model, op.target_schema, op.target_table)
+            src_sig = [(c.type, c.nullable) for c in src.columns]
+            dst_sig = [(c.type, c.nullable) for c in dst.columns]
+            if src_sig != dst_sig:
+                _blocked(src.key, "SWITCH requires source and target tables to have the same column list")
+            return model
+        case CreateExternalDataSource():
+            if op.source.key in model:
+                _blocked(op.source.key, "the external data source exists already")
+            return model.add(op.source)
+        case AlterExternalDataSource():
+            existing_ds = model.get(op.source.key)
+            if not isinstance(existing_ds, ExternalDataSource):
+                _blocked(op.source.key, "the external data source does not exist")
+            updated = replace(
+                existing_ds,
+                location=op.source.location,
+                source_type=op.source.source_type
+                if op.source.source_type is not None
+                else existing_ds.source_type,
+                database_name=(
+                    op.source.database_name
+                    if op.source.database_name is not None
+                    else existing_ds.database_name
+                ),
+                credential=op.source.credential
+                if op.source.credential is not None
+                else existing_ds.credential,
+                shard_map_name=(
+                    op.source.shard_map_name
+                    if op.source.shard_map_name is not None
+                    else existing_ds.shard_map_name
+                ),
+                pushdown=op.source.pushdown if op.source.pushdown is not None else existing_ds.pushdown,
+            )
+            return model.replace(updated)
+        case DropExternalDataSource():
+            key = names.object_key("EXTERNAL_DATA_SOURCE", None, op.name)
+            if key not in model:
+                _blocked(key, "the external data source does not exist")
+            users = [
+                obj.key
+                for obj in model.values()
+                if isinstance(obj, ExternalTable) and _same(obj.data_source, op.name)
+            ]
+            if users:
+                _blocked(key, f"the external data source is used by {_some(users)}")
+            return model.remove(key)
+        case CreateExternalFileFormat():
+            if op.file_format.key in model:
+                _blocked(op.file_format.key, "the external file format exists already")
+            return model.add(op.file_format)
+        case DropExternalFileFormat():
+            key = names.object_key("EXTERNAL_FILE_FORMAT", None, op.name)
+            if key not in model:
+                _blocked(key, "the external file format does not exist")
+            users = [
+                obj.key
+                for obj in model.values()
+                if isinstance(obj, ExternalTable)
+                and obj.file_format is not None
+                and _same(obj.file_format, op.name)
+            ]
+            if users:
+                _blocked(key, f"the external file format is used by {_some(users)}")
+            return model.remove(key)
+        case CreateExternalTable():
+            et = op.table
+            _need_schema(model, et.key, et.schema)
+            _need_free(model, et.key, et.schema, et.name)
+            ds_key = names.object_key("EXTERNAL_DATA_SOURCE", None, et.data_source)
+            if ds_key not in model:
+                _blocked(et.key, f"external data source {names.quote(et.data_source)} does not exist")
+            if et.file_format is not None:
+                ff_key = names.object_key("EXTERNAL_FILE_FORMAT", None, et.file_format)
+                if ff_key not in model:
+                    _blocked(et.key, f"external file format {names.quote(et.file_format)} does not exist")
+            for col in et.columns:
+                _need_type(model, et.key, col.type, f"column {names.quote(col.name)}")
+            return model.add(et)
+        case DropExternalTable():
+            key = names.object_key("EXTERNAL_TABLE", op.schema, op.name)
+            if key not in model:
+                _blocked(key, "the external table does not exist")
             return model.remove(key)
         case CreateType():
             key = op.type.key
@@ -1162,8 +1597,18 @@ def apply(model: Model, op: Operation) -> Model:
                 )
                 _blocked(table.key, f"the table has no index {names.quote(op.name)}{hint}")
             compression = _heap_compression(index) if index.clustered else table.compression
+            props = tuple(
+                p
+                for p in table.extended_properties
+                if not (
+                    p.level2_type == "INDEX" and p.level2_name is not None and _same(p.level2_name, op.name)
+                )
+            )
             rest = replace(
-                table, indexes=tuple(i for i in table.indexes if i is not index), compression=compression
+                table,
+                indexes=tuple(i for i in table.indexes if i is not index),
+                compression=compression,
+                extended_properties=props,
             )
             if index.unique and index.filter is None:
                 _need_no_key_user(model, table, index.columns, f"index {names.quote(index.name)}")
@@ -1172,6 +1617,16 @@ def apply(model: Model, op: Operation) -> Model:
             return _rename(model, op)
         case SetSystemVersioning():
             return _set_system_versioning(model, op)
+        case SetChangeTracking():
+            return _set_change_tracking(model, op)
+        case AddExtendedProperty() | UpdateExtendedProperty() | DropExtendedProperty():
+            return _extended_property(model, op)
+        case AlterConstraintState():
+            return _alter_constraint_state(model, op)
+        case AlterTriggerState():
+            return _alter_trigger_state(model, op)
+        case AlterIndexState():
+            return _alter_index_state(model, op)
         case MaskColumn() | UnmaskColumn():
             return _mask_column(model, op)
         case _:
@@ -1180,9 +1635,14 @@ def apply(model: Model, op: Operation) -> Model:
 
 def replay(model: Model, ops: Iterable[Operation]) -> Model:
     """The model after every operation, in order. A ReplayError carries the index of the operation."""
+    working: Model | None = None
     for index, op in enumerate(ops):
+        if working is None:
+            working = MutableModel.from_model(model)
         try:
-            model = apply(model, op)
+            working = apply(working, op)
         except ReplayError as e:
             raise ReplayError(index, e.object_key, e.message) from None
-    return model
+    if working is None:
+        return model
+    return working.freeze() if isinstance(working, MutableModel) else working

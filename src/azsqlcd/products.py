@@ -367,7 +367,7 @@ def object_files(config: Config, files: Mapping[str, bytes]) -> dict[str, list[s
             kind, stem = names.key_for_path(path)
         except ValueError:
             continue
-        if kind == "SCHEMA" or "." not in stem:
+        if kind in names.ONE_PART_KINDS or "." not in stem:
             continue
         schema, name = stem.split(".", 1)
         product = product_of(config, schema, name)

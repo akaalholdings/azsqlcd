@@ -18,6 +18,11 @@ from azsqlcd.model import (
     AddColumn,
     AlterColumn,
     Column,
+    CreateExternalDataSource,
+    CreateExternalFileFormat,
+    CreateExternalTable,
+    CreatePartitionFunction,
+    CreatePartitionScheme,
     CreateSchema,
     CreateSequence,
     CreateSynonym,
@@ -47,6 +52,14 @@ def model_of(*statements: str) -> Model:
             case CreateTable(table=obj) | CreateSchema(schema=obj) | CreateType(type=obj):
                 objects.append(obj)
             case CreateSequence(sequence=obj) | CreateSynonym(synonym=obj):
+                objects.append(obj)
+            case (
+                CreatePartitionFunction(function=obj)
+                | CreatePartitionScheme(scheme=obj)
+                | CreateExternalDataSource(source=obj)
+                | CreateExternalFileFormat(file_format=obj)
+                | CreateExternalTable(table=obj)
+            ):
                 objects.append(obj)
             case other:
                 raise AssertionError(f"not a CREATE of an object: {other!r}")
@@ -152,6 +165,24 @@ WORLD = model_of(
     MASKED,
     WIDE,
     CCI,
+    "CREATE PARTITION FUNCTION [PF_Main] (date) AS RANGE RIGHT FOR VALUES ('2025-01-01', '2026-01-01')",
+    "CREATE PARTITION FUNCTION [PF_Idle] (int) AS RANGE LEFT FOR VALUES (10)",
+    "CREATE PARTITION FUNCTION [PF_Orphan] (int) AS RANGE LEFT FOR VALUES (10)",
+    "CREATE PARTITION SCHEME [PS_Main] AS PARTITION [PF_Main] ALL TO ([PRIMARY])",
+    "CREATE PARTITION SCHEME [PS_Idle] AS PARTITION [PF_Idle] ALL TO ([PRIMARY])",
+    "CREATE EXTERNAL DATA SOURCE [EDS_Main] WITH (TYPE = BLOB_STORAGE, LOCATION = N'https://main.blob.core.windows.net')",
+    "CREATE EXTERNAL DATA SOURCE [EDS_Idle] WITH (TYPE = BLOB_STORAGE, LOCATION = N'https://idle.blob.core.windows.net')",
+    "CREATE EXTERNAL FILE FORMAT [EFF_Main] WITH (FORMAT_TYPE = PARQUET)",
+    "CREATE EXTERNAL FILE FORMAT [EFF_Idle] WITH (FORMAT_TYPE = PARQUET)",
+    "CREATE EXTERNAL TABLE [s].[ExtMain] ([Id] int NOT NULL) "
+    "WITH (DATA_SOURCE = [EDS_Main], LOCATION = N'/main', FILE_FORMAT = [EFF_Main])",
+    "CREATE TABLE [s].[PartStage] ([Id] int NOT NULL, [D] date NOT NULL) ON [PS_Main]([D])",
+    "CREATE TABLE [s].[PartLive] ([Id] int NOT NULL, [D] date NOT NULL) ON [PS_Main]([D])",
+)
+WORLD = run(
+    WORLD,
+    "EXEC sys.sp_addextendedproperty @name = N'MS_Description', @value = N'Live partition table', "
+    "@level0type = N'SCHEMA', @level0name = N's', @level1type = N'TABLE', @level1name = N'PartLive'",
 )
 ADD_FK = "ALTER TABLE [s].[U] ADD CONSTRAINT [FK_X] FOREIGN KEY "
 RENAME = "EXEC sys.sp_rename N'[s].{}', N'{}', N'{}'"
@@ -160,6 +191,94 @@ NEW_SEQUENCE = "CREATE SEQUENCE {} AS int START WITH 1 INCREMENT BY 1 MINVALUE 1
 # (statement, object key of the error, a phrase of its message)
 BLOCKED = [
     # ---- column properties, heap compression, columnstore
+    # ---- partitions and external objects
+    (
+        "CREATE PARTITION FUNCTION [PF_Main] (int) AS RANGE RIGHT FOR VALUES (1)",
+        "PARTITION_FUNCTION:[PF_Main]",
+        "exists already",
+    ),
+    (
+        "DROP PARTITION FUNCTION [PF_Main]",
+        "PARTITION_FUNCTION:[PF_Main]",
+        "used by PARTITION_SCHEME:[PS_Main]",
+    ),
+    (
+        "ALTER PARTITION FUNCTION [PF_Main]() SPLIT RANGE ('2026-01-01')",
+        "PARTITION_FUNCTION:[PF_Main]",
+        "boundary value exists already",
+    ),
+    (
+        "ALTER PARTITION FUNCTION [PF_Main]() MERGE RANGE ('2099-01-01')",
+        "PARTITION_FUNCTION:[PF_Main]",
+        "boundary value does not exist",
+    ),
+    (
+        "CREATE PARTITION SCHEME [PS_New] AS PARTITION [PF_Missing] ALL TO ([PRIMARY])",
+        "PARTITION_SCHEME:[PS_New]",
+        "does not exist",
+    ),
+    ("DROP PARTITION SCHEME [PS_Main]", "PARTITION_SCHEME:[PS_Main]", "used by"),
+    (
+        "ALTER PARTITION SCHEME [PS_Missing] NEXT USED [PRIMARY]",
+        "PARTITION_SCHEME:[PS_Missing]",
+        "does not exist",
+    ),
+    (
+        "ALTER TABLE [s].[PartStage] SWITCH PARTITION 1 TO [s].[One] PARTITION 1",
+        "TABLE:[s].[PartStage]",
+        "same column list",
+    ),
+    (
+        "CREATE EXTERNAL DATA SOURCE [EDS_Main] WITH (LOCATION = N'https://dup.example')",
+        "EXTERNAL_DATA_SOURCE:[EDS_Main]",
+        "exists already",
+    ),
+    (
+        "ALTER EXTERNAL DATA SOURCE [EDS_Missing] SET LOCATION = N'https://new.example'",
+        "EXTERNAL_DATA_SOURCE:[EDS_Missing]",
+        "does not exist",
+    ),
+    ("DROP EXTERNAL DATA SOURCE [EDS_Main]", "EXTERNAL_DATA_SOURCE:[EDS_Main]", "used by EXTERNAL_TABLE"),
+    (
+        "CREATE EXTERNAL FILE FORMAT [EFF_Main] WITH (FORMAT_TYPE = PARQUET)",
+        "EXTERNAL_FILE_FORMAT:[EFF_Main]",
+        "exists already",
+    ),
+    ("DROP EXTERNAL FILE FORMAT [EFF_Main]", "EXTERNAL_FILE_FORMAT:[EFF_Main]", "used by EXTERNAL_TABLE"),
+    (
+        "CREATE EXTERNAL TABLE [s].[ExtNew] ([Id] int NOT NULL) WITH (DATA_SOURCE = [EDS_Missing])",
+        "EXTERNAL_TABLE:[s].[ExtNew]",
+        "does not exist",
+    ),
+    ("DROP EXTERNAL TABLE [s].[ExtMissing]", "EXTERNAL_TABLE:[s].[ExtMissing]", "does not exist"),
+    # ---- change tracking, extended properties, constraint/trigger/index state
+    ("ALTER TABLE [s].[One] ENABLE CHANGE_TRACKING", "TABLE:[s].[One]", "requires a PRIMARY KEY"),
+    ("ALTER TABLE [s].[P] DISABLE CHANGE_TRACKING", "TABLE:[s].[P]", "not enabled"),
+    (
+        "EXEC sys.sp_addextendedproperty @name = N'MS_Description', @value = N'Dup', "
+        "@level0type = N'SCHEMA', @level0name = N's', @level1type = N'TABLE', @level1name = N'PartLive'",
+        "TABLE:[s].[PartLive]",
+        "already exists",
+    ),
+    (
+        "EXEC sys.sp_updateextendedproperty @name = N'Missing', @value = N'Val', "
+        "@level0type = N'SCHEMA', @level0name = N's', @level1type = N'TABLE', @level1name = N'PartLive'",
+        "TABLE:[s].[PartLive]",
+        "does not exist",
+    ),
+    (
+        "EXEC sys.sp_dropextendedproperty @name = N'Missing', "
+        "@level0type = N'SCHEMA', @level0name = N's', @level1type = N'TABLE', @level1name = N'PartLive'",
+        "TABLE:[s].[PartLive]",
+        "does not exist",
+    ),
+    (
+        "ALTER TABLE [s].[T] NOCHECK CONSTRAINT [PK_T]",
+        "TABLE:[s].[T]",
+        "no CHECK or FOREIGN KEY constraint",
+    ),
+    ("DISABLE TRIGGER [s].[tr_Missing] ON [s].[Missing]", "TABLE:[s].[Missing]", "the table does not exist"),
+    ("ALTER INDEX [IX_Missing] ON [s].[T] DISABLE", "TABLE:[s].[T]", "no index or key"),
     (PROPERTY.format("Guid", "ADD ROWGUIDCOL"), "TABLE:[s].[Wide]", "[Guid] is already ROWGUIDCOL"),
     (PROPERTY.format("Other", "ADD ROWGUIDCOL"), "TABLE:[s].[Wide]", "more than one ROWGUIDCOL column"),
     (PROPERTY.format("Num", "ADD ROWGUIDCOL"), "TABLE:[s].[Wide]", "the data type uniqueidentifier"),
@@ -653,6 +772,35 @@ ACCEPTED = [
     RENAME.format("[CK_T]", "CK_T2", "OBJECT"),
     RENAME.format("[DF_T]", "DF_T2", "OBJECT"),
     RENAME.format("[PK_T]", "PK_T2", "OBJECT"),
+    # ---- partitions and external objects
+    "CREATE PARTITION FUNCTION [PF_New] (int) AS RANGE RIGHT FOR VALUES (100)",
+    "DROP PARTITION FUNCTION [PF_Orphan]",
+    "ALTER PARTITION FUNCTION [PF_Main]() SPLIT RANGE ('2027-01-01')",
+    "ALTER PARTITION FUNCTION [PF_Main]() MERGE RANGE ('2025-01-01')",
+    "CREATE PARTITION SCHEME [PS_New] AS PARTITION [PF_Main] ALL TO ([PRIMARY])",
+    "DROP PARTITION SCHEME [PS_Idle]",
+    "ALTER PARTITION SCHEME [PS_Main] NEXT USED [PRIMARY]",
+    "ALTER TABLE [s].[PartStage] SWITCH PARTITION 1 TO [s].[PartLive] PARTITION 1",
+    "CREATE EXTERNAL DATA SOURCE [EDS_New] WITH (TYPE = BLOB_STORAGE, LOCATION = N'https://new.blob.core.windows.net')",
+    "ALTER EXTERNAL DATA SOURCE [EDS_Main] SET LOCATION = N'https://updated.blob.core.windows.net'",
+    "DROP EXTERNAL DATA SOURCE [EDS_Idle]",
+    "CREATE EXTERNAL FILE FORMAT [EFF_New] "
+    "WITH (FORMAT_TYPE = DELIMITEDTEXT, FORMAT_OPTIONS (FIELD_TERMINATOR = N','))",
+    "DROP EXTERNAL FILE FORMAT [EFF_Idle]",
+    "CREATE EXTERNAL TABLE [s].[ExtNew] ([Id] int NOT NULL) "
+    "WITH (DATA_SOURCE = [EDS_Main], LOCATION = N'/new')",
+    "DROP EXTERNAL TABLE [s].[ExtMain]",
+    # ---- change tracking, extended properties, constraint/trigger/index state
+    "ALTER TABLE [s].[P] ENABLE CHANGE_TRACKING WITH (TRACK_COLUMNS_UPDATED = ON)",
+    "EXEC sys.sp_addextendedproperty @name = N'MS_Description', @value = N'Order table', "
+    "@level0type = N'SCHEMA', @level0name = N's', @level1type = N'TABLE', @level1name = N'T'",
+    "EXEC sys.sp_updateextendedproperty @name = N'MS_Description', @value = N'Updated desc', "
+    "@level0type = N'SCHEMA', @level0name = N's', @level1type = N'TABLE', @level1name = N'PartLive'",
+    "EXEC sys.sp_dropextendedproperty @name = N'MS_Description', "
+    "@level0type = N'SCHEMA', @level0name = N's', @level1type = N'TABLE', @level1name = N'PartLive'",
+    "ALTER TABLE [s].[T] WITH CHECK CHECK CONSTRAINT [CK_T]",
+    "DISABLE TRIGGER [s].[tr_Audit] ON [s].[T]",
+    "ALTER INDEX [IX_T] ON [s].[T] REBUILD WITH (DATA_COMPRESSION = PAGE)",
 ]
 
 
@@ -672,8 +820,15 @@ def test_a_near_miss_of_a_precondition_replays_and_changes_the_model(statement: 
     before = WORLD.to_canonical_json()
     after = apply(WORLD, parse_statement(statement))
     assert WORLD.to_canonical_json() == before, "apply() returns a new model"
-    # two of the statements change no property: RESTART, and a rename to the same name in other letters
-    same = statement in ("ALTER SEQUENCE [s].[Seq] RESTART", RENAME.format("[T].[Free]", "FREE", "COLUMN"))
+    # statements that intentionally leave the model unchanged (runtime-only ops, RESTART, case-only rename)
+    same = statement in (
+        "ALTER SEQUENCE [s].[Seq] RESTART",
+        RENAME.format("[T].[Free]", "FREE", "COLUMN"),
+        "ALTER PARTITION SCHEME [PS_Main] NEXT USED [PRIMARY]",
+        "ALTER TABLE [s].[PartStage] SWITCH PARTITION 1 TO [s].[PartLive] PARTITION 1",
+        "ALTER TABLE [s].[T] WITH CHECK CHECK CONSTRAINT [CK_T]",
+        "DISABLE TRIGGER [s].[tr_Audit] ON [s].[T]",
+    )
     assert (after == WORLD) == same
 
 
@@ -996,9 +1151,14 @@ def without_one_part(model: Model) -> Iterator[Model]:
                     smaller = replace(obj, **{part: items[:i] + items[i + 1 :]})
                 except ValueError:
                     # a temporal table without a period column or without its key is no table of the
-                    # model, and neither is a table or an index without its partitioning column
-                    assert obj.temporal is not None or part == "columns"
-                    assert obj.temporal is not None or items[i].name in partitioning_columns(obj)
+                    # model, a table with CHANGE_TRACKING needs a primary key, and neither is a table
+                    # or an index without its partitioning column
+                    assert obj.temporal is not None or obj.change_tracking is not None or part == "columns"
+                    assert (
+                        obj.temporal is not None
+                        or obj.change_tracking is not None
+                        or items[i].name in partitioning_columns(obj)
+                    )
                     continue
                 yield model.replace(smaller)
 
@@ -1720,6 +1880,26 @@ def test_versioning_off_and_on_keep_the_place_of_a_partitioned_temporal_table():
     assert table(off, "Rate").on == M.Partition("PS_Day", "Day")
     on = "ALTER TABLE [s].[Rate] SET (SYSTEM_VERSIONING = ON (HISTORY_TABLE = [s].[Rate_History]))"
     assert run(off, on) == model
+
+
+def test_versioning_off_and_on_keep_heap_compression_of_a_temporal_table():
+    """Temporal heap (nonclustered PK + heap DATA_COMPRESSION) keeps compression across OFF and ON."""
+    versioned = (
+        "CREATE TABLE [s].[HeapTemp] ([Id] int NOT NULL, "
+        "[From] datetime2(7) GENERATED ALWAYS AS ROW START NOT NULL, "
+        "[To] datetime2(7) GENERATED ALWAYS AS ROW END NOT NULL, "
+        "CONSTRAINT [PK_HeapTemp] PRIMARY KEY NONCLUSTERED ([Id]), "
+        "PERIOD FOR SYSTEM_TIME ([From], [To])) "
+        "WITH (DATA_COMPRESSION = PAGE, SYSTEM_VERSIONING = ON (HISTORY_TABLE = [s].[HeapTemp_History]))"
+    )
+    model = model_of("CREATE SCHEMA [s]", versioned)
+    assert table(model, "HeapTemp").compression == "PAGE"
+    off = run(model, "ALTER TABLE [s].[HeapTemp] SET (SYSTEM_VERSIONING = OFF)")
+    assert table(off, "HeapTemp").compression == "PAGE"
+    on = "ALTER TABLE [s].[HeapTemp] SET (SYSTEM_VERSIONING = ON (HISTORY_TABLE = [s].[HeapTemp_History]))"
+    restored = run(off, on)
+    assert table(restored, "HeapTemp").compression == "PAGE"
+    assert restored == model
 
 
 def test_a_new_partitioned_table_is_created_where_its_statement_says_with_its_keys():

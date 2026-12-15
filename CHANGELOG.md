@@ -6,6 +6,151 @@ number and date. Version numbers follow semantic versioning.
 
 ## Unreleased
 
+## 1.0.0 - 2026-12-14
+
+### Added
+
+- Full partition management in the table model: `PARTITION_FUNCTION` (`schema/partition_functions/`)
+  and `PARTITION_SCHEME` (`schema/partition_schemes/`), plus per-partition `DATA_COMPRESSION`
+  (`ON PARTITIONS (...)` and `REBUILD PARTITION = <n>`), and `SPLIT`/`MERGE`/`SWITCH` guards.
+- External objects in the table model: `EXTERNAL_DATA_SOURCE` (`schema/external_data_sources/`),
+  `EXTERNAL_FILE_FORMAT` (`schema/external_file_formats/`), and `EXTERNAL_TABLE`
+  (`schema/external_tables/`), with environment-scoped `${AZSQLCD_VAR_<NAME>}` placeholder
+  resolution via `[env.<name>.vars]` (secret-checked and guarded against cross-environment leaks).
+- Indexed views: schema-bound views (`WITH SCHEMABINDING`) with trailing `GO`-separated clustered
+  and nonclustered indexes in the same module file, transactional drop/recreate on view body changes
+  with `REBUILD_INDEXED_VIEW` plan notes, catalog read-back, and drift detection. Plain views with
+  indexes remain refused (`INDEXED_VIEW`).
+- Extended properties (`MS_Description` and named properties) on schemas, tables, columns, indexes,
+  constraints, types, sequences, synonyms, and modules, emitted via idempotent
+  `sp_addextendedproperty`, `sp_updateextendedproperty`, and `sp_dropextendedproperty` batches with
+  drift detection.
+- Table-level Change Tracking (`ENABLE`/`DISABLE CHANGE_TRACKING`, `TRACK_COLUMNS_UPDATED`) in the
+  table model, parser, emitter, diff, replay, catalog read-back, and drift.
+- Explicit constraint, trigger, and index state transitions in migrations:
+  `ALTER TABLE ... CHECK/NOCHECK CONSTRAINT`, `ENABLE/DISABLE TRIGGER`, and
+  `ALTER INDEX ... DISABLE/REBUILD`, with catalog read-back.
+- Controlled non-data DDL escape hatch: `-- azsqlcd:ddl` batches gated by
+  `[project] allow_unmodelled_ddl = true` (off by default, `DDL000`) and explicit
+  `-- azsqlcd:allow UNMODELLED_DDL` lines, enforcing zero DML (`DDL_DML_FORBIDDEN`), zero
+  transaction-control sabotage (`DDL_BATCH_FORBIDDEN`), and optional `-- azsqlcd:updates` for
+  hand-written table rebuilds.
+- New CLI commands and options:
+  - `azsqlcd fmt [--check]` to format table-class files under `schema/` to canonical `NF000` form.
+  - `azsqlcd adopt --env E --target T --object KEY [--out DIR] [--overwrite]` to export one live
+    unmanaged object into its canonical repository file for onboarding.
+  - `azsqlcd plan --connect-only` for read-only connectivity, fence, state-table, and permission
+    preflight checks.
+- Opt-in declarative database security (`[security] enabled = true`, default `false`): Entra and
+  managed-identity users (env-mapped, zero passwords), custom database roles, role memberships, and
+  `GRANT`/`DENY`/`REVOKE` files under `schema/security/`, with a hard blocklist preventing CI/CD
+  from granting high-privilege roles or permissions (`db_owner`, `db_securityadmin`, `CONTROL`,
+  `ALTER ANY USER`, and related grants). Supports `mode = "separate_identity"` (default, via
+  `azsqlcd setup-sql --security` and `azsqlcd deploy --security` without advancing
+  `recorded_release_seq` or changing `STATE_VERSION = 1`) and `mode = "shared_deploy_identity"`.
+- Dropped-module grant visibility: `plan` emits `DROPPED_MODULE_GRANTS` notes whenever a release
+  drops a module that holds live explicit grants, even when `[security] enabled = false`.
+- Optional `[project] schema_owner_policy = "deploy_identity" | "dba_precreated"` (`N3-F2`).
+- Workflow upgrades:
+  - `verify.yml` accepts optional `sqlproj` input for independent offline Microsoft SQL Projects
+    (`dotnet build -p:NetCoreBuild=true`) validation on pull requests with zero database access.
+  - `onboard.yml` now supports `action = align` (plan identity, read-only) and uploads `report.json`
+    from `baseline`.
+  - `drift.yml` now accepts optional `export_object` and `target` inputs for `drift --export`.
+  - `resolve.yml` now passes `--out resolve-report` and uploads `report.json`.
+  - `stage.yml` now supports optional `security: true` and `runs-on-security` inputs for the
+    separate-identity `<env>-security` deploy job, gated on `SECURITY_PENDING:` in `plan.json`,
+    optional `wave` input (`azsqlcd targets --wave N` + `wave` on targets in `azsqlcd.toml`) for
+    canary and batched multi-target production rollouts with wave-scoped artefacts, `--verify-clean`
+    post-deploy `NOOP` verification under the deploy lock (`POST_DEPLOY_NOT_CLEAN`), fail-closed
+    promotion proof (`exact_release_applied`), fail-closed environment approvals, and
+    immutable-release-safe `evidence-mode` (`artifact` default, `branch`, or legacy `release`).
+- Governance and porting upgrades:
+  - `scripts/setup_repo.py`: `--tool-repo` governance setup/check (with automatic public-repo and
+    user-owned-repo `actions/permissions/access` handling and `--solo-maintainer` support),
+    exact DBA reviewer enforcement on reviewed environments, `--tool-sha` OIDC alignment,
+    `--check-runners` runner-group split verification, `--managed-identity`, `--detect-subject`,
+    `--with-security`, and `--bump` tag/SHA upgrade command generator.
+  - `scripts/port_to_org.py`: `--runs-on-light`, `--runs-on-nonprod`, `--runs-on-prod`,
+    `--pin-sha` commit-SHA pinning, and `--stages` configurable stage subsets.
+- Committed end-to-end live verification suite `scripts/live_cli_e2e.py` covering passes P0 to P5
+  against a disposable Azure SQL Database (with offline unit tests in
+  `tests/unit/test_live_cli_e2e.py`).
+
+### Changed
+
+- `plan.ReadCache` eliminates duplicate `azsqlcd` state reads (`N1-F4`) and caches A36 transitive
+  dependant closures within one plan (`N5-06`).
+- `gen.validate_model` replays migrations into a mutable model copy (`N5-01`), bringing 2,000-table
+  offline `verify` from ~100 s to under 1 s.
+- `templates/db-repo/` and `examples/demo-db/` now include `.gitignore` with `.azsqlcd/` and pin
+  reusable workflows at `@v1.0.0`.
+- `stage.yml` `audit` step reads approval timestamps (`approved_at` / `updated_at` / `created_at`)
+  from the GitHub approvals API when present before falling back to UTC clock time.
+- `stage.yml` `incident` job suppresses bogus `azsqlcd-incident` issues when a reviewer explicitly
+  rejected the environment approval gate.
+
+### Fixed
+
+- `N6-F2`: reject duplicate clustered primary key / unique constraint / clustered index definitions
+  in `model.py` and `parse.py`.
+- Temporal heap replay (`replay.py`) no longer drops `DATA_COMPRESSION` across
+  `SYSTEM_VERSIONING = OFF` / `ON`.
+- `N2-F5`: `plan` and `drift` detect migrations withdrawn with no replacement after a database
+  already applied them (`WITHDRAWN_APPLIED`).
+- `N2-F1`: module-only fixes recover cleanly after a rolled-back migration (both `xfail` markers
+  removed).
+- Enforce `DATA000` (`data_batches = false`) at `plan`/`deploy` runtime as well as `lint`.
+- Require `allow LONG_LOCK` on `ALTER COLUMN` changes that rewrite data.
+- `A2`: order `setup-sql` metadata check before state inserts.
+- `A16`: nontransactional `resolve --mark-not-applied` read-back and `--force-no-readback` support.
+- `SignInFilter` keyword collision, `TOKEN_TOO_SHORT` managed-identity message, and microsecond
+  triage log filenames to prevent same-second collisions.
+- Windows hazards: `N4-03` case-exact `schema/`, `N4-07` UTF-8 BOM in `overwrite-ack.toml`,
+  `N4-11` `\r` stripping on workflow `jq` outputs, `N4-13` atomic `gen --resum`, `N4-14` OS junk
+  file skip, `N4-15` UTF-8 in `setup_repo.py`, `N4-17` explicit UTF-8 in tests.
+- `WP2-2`: attempt-scoped report and triage log artefacts plus `attempt=` checks in `record` and
+  `incident` so `gh run rerun --failed` never mislabels earlier attempts while keeping `plan`
+  artefacts available to retried `deploy` jobs.
+- `WP2-3`: `setup_repo.py` apply mode merges rulesets without weakening stricter existing settings
+  while requiring exact reviewer matching on reviewed environments (`preprod`, `prod`) because
+  GitHub environment required reviewers use ANY-1 (OR) semantics.
+- `WP2-4`: `action.yml` distinguishes signal kills (`exit >= 128`, e.g. OOM or timeout) from
+  startup/usage failures instead of reporting "tool did not start" for killed processes.
+- End-to-end review hardening:
+  - **P0-1 (silent module drop)**: fixed `plan.compute_plan` with `table_model = true` so
+    multi-chunk `first_converge` deployments above `module_chunk` (100) preserve every transaction
+    unit instead of discarding chunks after the first; added plan completeness (`TOOL_DEFECT`) and
+    execution completeness (`TOOL_DEFECT_AFTER_DISPATCH`) invariants in `plan.py` and `runner.py`,
+    sweeping dependants across all deployed chunks on the final object-changing unit.
+  - **P0-2 (`ALREADY_PAST` promotion proof)**: `plan.compute_plan` now verifies via
+    `state.has_ok_release` whether the exact `(release_seq, manifest_sha256, tool_digest)` ended
+    `ok` on the target (`exact_release_applied` in `plan.json` and `action.yml` outputs;
+    `EXACT_RELEASE_NOT_PROVEN` note when absent). `stage.yml` `gate` and ungated `deploy`
+    `verify_promotion` fail closed when an upstream target is `ALREADY_PAST` without that proof.
+  - **P0-3 (fail-closed approvals and exact DBA reviewers)**: added `require_approval` and
+    `prevent_self_review` environment config keys, `stage.yml` inputs and fail-closed `audit`
+    checks before `azure/login`, runner-side enforcement (`APPROVAL_REQUIRED`,
+    `SELF_APPROVAL_REFUSED`), and exact reviewer matching on `preprod`/`prod` in
+    `scripts/setup_repo.py`.
+  - **P1-2 (external-table catalog columns)**: corrected `catalog_tables._external_tables_sql` to
+    select `et.[remote_schema_name]`, `et.[remote_object_name]`, and join on `eds.[data_source_id]`.
+  - **P1-3 (separate security deploy binding)**: `deploy --security` now rejects stale releases
+    (`SECURITY_STALE_RELEASE`), rejects releases ahead of pending schema changes
+    (`SECURITY_SCHEMA_PENDING`), and requires/verifies approved `security_plan_sha256` under the
+    deploy lock on gated environments (`SECURITY_PLAN_REQUIRED`, `INLINE_PLAN_GATED`, `STALE_PLAN`).
+  - **P1-4 (SHA-pinned OIDC alignment)**: added `--tool-sha <40-hex-sha>` to `scripts/setup_repo.py`
+    (`--print-azure`, `--check-runners`, `--managed-identity`) and SHA support to `--bump`, aligned
+    with `scripts/port_to_org.py --pin-sha`.
+  - **P1-5 and P1-6 (immutable-release-safe evidence and multi-target retry completeness)**:
+    `stage.yml` `record` now collects every target's latest-attempt `plan.json` and `report.json`
+    under its own attempt number across retries, and supports `evidence-mode` = `'artifact'`
+    (default, compatible with GitHub Immutable Releases), `'branch'` (append-only orphan branch
+    `azsqlcd-evidence`), or `'release'` (legacy GitHub Release attachment without duplicates).
+  - Documented post-stage application validation hooks in `templates/db-repo/.github/workflows/db.yml`
+    (and `examples/demo-db/`), GitHub private-repository environment-reviewer licensing, and
+    `table_model = true` production onboarding requirements.
+
 ## 0.3.0 - 2026-10-28
 
 ### Added

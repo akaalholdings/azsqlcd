@@ -523,21 +523,57 @@ def _check_place(on: Place | None, options: Options, kind: str, name: str | None
         )
 
 
+def _check_partition_compressions(
+    compressions: tuple[tuple[int, str], ...],
+    allowed: tuple[str, ...],
+    where: str,
+    *,
+    has_uniform: bool = False,
+) -> None:
+    if not compressions:
+        return
+    if has_uniform:
+        raise ValueError(f"{where}: cannot combine uniform DATA_COMPRESSION with per-partition compression")
+    seen: set[int] = set()
+    for part, value in compressions:
+        if type(part) is not int or part < 1:
+            raise ValueError(f"{where}: partition number must be a positive integer, not {part!r}")
+        if part in seen:
+            raise ValueError(f"{where}: partition {part} has DATA_COMPRESSION stated more than once")
+        seen.add(part)
+        if value not in allowed:
+            raise ValueError(f"{where}: partition {part} DATA_COMPRESSION cannot be {value!r}")
+
+
+_ROWSTORE_COMPRESSIONS = ("NONE", "ROW", "PAGE")
+_COLUMNSTORE_COMPRESSIONS = ("COLUMNSTORE", "COLUMNSTORE_ARCHIVE")
+PARTITION_RANGE_SIDES = ("LEFT", "RIGHT")
+EXTERNAL_DATA_SOURCE_TYPES = ("RDBMS", "BLOB_STORAGE", "HADOOP", "SHARD_MAP_MANAGER")
+EXTERNAL_FILE_FORMAT_TYPES = ("DELIMITEDTEXT", "PARQUET", "ORC", "JSON", "DELTA")
+
+
 @dataclass(frozen=True, eq=False)
 class PrimaryKey(_Node):
-    _unordered: ClassVar[frozenset[str]] = frozenset({"options"})
-    _exact: ClassVar[frozenset[str]] = frozenset({"options", "on"})
-    _sparse: ClassVar[frozenset[str]] = frozenset({"on"})
+    _unordered: ClassVar[frozenset[str]] = frozenset({"options", "partition_compressions"})
+    _exact: ClassVar[frozenset[str]] = frozenset({"options", "on", "partition_compressions"})
+    _sparse: ClassVar[frozenset[str]] = frozenset({"on", "partition_compressions"})
 
     name: str | None  # None only inside a table type
     clustered: bool
     columns: tuple[KeyColumn, ...]
     options: Options = ()  # declared options from INDEX_OPTION_VALUES, sorted by name
     on: Place | None = None  # the module text says what None is
+    partition_compressions: tuple[tuple[int, str], ...] = ()
 
     def __post_init__(self) -> None:
         _check_options(self.options)
         _check_place(self.on, self.options, "PRIMARY KEY", self.name)
+        _check_partition_compressions(
+            self.partition_compressions,
+            _ROWSTORE_COMPRESSIONS,
+            _labelled("PRIMARY KEY", self.name),
+            has_uniform="DATA_COMPRESSION" in dict(self.options),
+        )
 
     def _canonical(self, name: str) -> object:
         return _without_implied(self.options, "NONE") if name == "options" else getattr(self, name)
@@ -545,19 +581,26 @@ class PrimaryKey(_Node):
 
 @dataclass(frozen=True, eq=False)
 class Unique(_Node):
-    _unordered: ClassVar[frozenset[str]] = frozenset({"options"})
-    _exact: ClassVar[frozenset[str]] = frozenset({"options", "on"})
-    _sparse: ClassVar[frozenset[str]] = frozenset({"on"})
+    _unordered: ClassVar[frozenset[str]] = frozenset({"options", "partition_compressions"})
+    _exact: ClassVar[frozenset[str]] = frozenset({"options", "on", "partition_compressions"})
+    _sparse: ClassVar[frozenset[str]] = frozenset({"on", "partition_compressions"})
 
     name: str | None  # None only inside a table type
     clustered: bool
     columns: tuple[KeyColumn, ...]
     options: Options = ()
     on: Place | None = None
+    partition_compressions: tuple[tuple[int, str], ...] = ()
 
     def __post_init__(self) -> None:
         _check_options(self.options)
         _check_place(self.on, self.options, "UNIQUE", self.name)
+        _check_partition_compressions(
+            self.partition_compressions,
+            _ROWSTORE_COMPRESSIONS,
+            _labelled("UNIQUE", self.name),
+            has_uniform="DATA_COMPRESSION" in dict(self.options),
+        )
 
     def _canonical(self, name: str) -> object:
         return _without_implied(self.options, "NONE") if name == "options" else getattr(self, name)
@@ -605,9 +648,9 @@ class Index(_Node):
     included holds the column list of a nonclustered one. A clustered one holds every column of
     the table, so it has no list and no filter. Its options come from COLUMNSTORE_OPTION_VALUES."""
 
-    _unordered: ClassVar[frozenset[str]] = frozenset({"included", "options"})
-    _exact: ClassVar[frozenset[str]] = frozenset({"options", "on"})
-    _sparse: ClassVar[frozenset[str]] = frozenset({"columnstore", "on"})
+    _unordered: ClassVar[frozenset[str]] = frozenset({"included", "options", "partition_compressions"})
+    _exact: ClassVar[frozenset[str]] = frozenset({"options", "on", "partition_compressions"})
+    _sparse: ClassVar[frozenset[str]] = frozenset({"columnstore", "on", "partition_compressions"})
 
     name: str
     unique: bool
@@ -618,14 +661,27 @@ class Index(_Node):
     options: Options = ()  # declared options from INDEX_OPTION_VALUES, sorted by name
     columnstore: bool = False
     on: Place | None = None
+    partition_compressions: tuple[tuple[int, str], ...] = ()
 
     def __post_init__(self) -> None:
         if not self.columnstore:
             _check_options(self.options)
             _check_place(self.on, self.options, "index", self.name)
+            _check_partition_compressions(
+                self.partition_compressions,
+                _ROWSTORE_COMPRESSIONS,
+                _labelled("index", self.name),
+                has_uniform="DATA_COMPRESSION" in dict(self.options),
+            )
             return
         _check_options(self.options, COLUMNSTORE_OPTION_VALUES)
         _check_place(self.on, self.options, "index", self.name)
+        _check_partition_compressions(
+            self.partition_compressions,
+            _COLUMNSTORE_COMPRESSIONS,
+            f"columnstore index {self.name!r}",
+            has_uniform="DATA_COMPRESSION" in dict(self.options),
+        )
         where = f"columnstore index {self.name!r}"
         if self.unique or any(c.descending for c in self.columns):
             raise ValueError(f"{where} cannot be UNIQUE and its ORDER columns cannot be DESC")
@@ -642,15 +698,167 @@ class Index(_Node):
 
 # ------------------------------------------------------------------ objects
 @dataclass(frozen=True, eq=False)
-class Schema(_Node):
-    kind: ClassVar[str] = "SCHEMA"
+class DatabaseObject(_Node):
+    """Base for one-part database-scoped model objects (schemas, partition functions/schemes,
+    external data sources/file formats)."""
+
+    kind: ClassVar[str]
 
     name: str
-    owner: str | None = None  # AUTHORIZATION; None = not declared
 
     @property
     def key(self) -> str:
         return names.object_key(self.kind, None, self.name)
+
+
+EXTENDED_PROP_LEVEL1_TYPES = (
+    "TABLE",
+    "TYPE",
+    "SEQUENCE",
+    "SYNONYM",
+    "VIEW",
+    "PROCEDURE",
+    "FUNCTION",
+    "TRIGGER",
+)
+EXTENDED_PROP_LEVEL2_TYPES = ("COLUMN", "INDEX", "CONSTRAINT")
+
+
+@dataclass(frozen=True, eq=False)
+class ExtendedProperty(_Node):
+    """One extended property (e.g. MS_Description) on a schema, object, or sub-object."""
+
+    _exact: ClassVar[frozenset[str]] = frozenset({"value", "level2_type"})
+    _sparse: ClassVar[frozenset[str]] = frozenset({"level2_type", "level2_name"})
+
+    name: str
+    value: str
+    level2_type: str | None = None
+    level2_name: str | None = None
+
+    def __post_init__(self) -> None:
+        if not self.name:
+            raise ValueError("extended property name cannot be empty")
+        if (self.level2_type is None) != (self.level2_name is None):
+            raise ValueError(
+                f"extended property {self.name!r}: level2_type and level2_name must be given together"
+            )
+        if self.level2_type is not None and self.level2_type not in EXTENDED_PROP_LEVEL2_TYPES:
+            raise ValueError(
+                f"extended property {self.name!r}: level2_type must be one of {EXTENDED_PROP_LEVEL2_TYPES}"
+            )
+
+
+@dataclass(frozen=True, eq=False)
+class ChangeTracking(_Node):
+    """ALTER TABLE ... ENABLE CHANGE_TRACKING [WITH (TRACK_COLUMNS_UPDATED = ON | OFF)]."""
+
+    track_columns_updated: bool = False
+
+
+def _check_extended_properties(props: tuple[ExtendedProperty, ...], where: str) -> None:
+    seen: set[tuple[str, str | None, str | None]] = set()
+    for p in props:
+        sig = (fold(p.name), p.level2_type, fold(p.level2_name) if p.level2_name is not None else None)
+        if sig in seen:
+            raise ValueError(f"{where}: duplicate extended property {p.name!r}")
+        seen.add(sig)
+
+
+@dataclass(frozen=True, eq=False)
+class Schema(DatabaseObject):
+    kind: ClassVar[str] = "SCHEMA"
+    _unordered: ClassVar[frozenset[str]] = frozenset({"extended_properties"})
+    _sparse: ClassVar[frozenset[str]] = frozenset({"extended_properties"})
+
+    owner: str | None = None  # AUTHORIZATION; None = not declared
+    extended_properties: tuple[ExtendedProperty, ...] = ()
+
+    def __post_init__(self) -> None:
+        _check_extended_properties(self.extended_properties, f"SCHEMA {names.quote(self.name)}")
+
+
+@dataclass(frozen=True, eq=False)
+class PartitionFunction(DatabaseObject):
+    """CREATE PARTITION FUNCTION [name] (type) AS RANGE LEFT | RIGHT FOR VALUES (...)."""
+
+    kind: ClassVar[str] = "PARTITION_FUNCTION"
+    _unordered: ClassVar[frozenset[str]] = frozenset({"boundaries"})
+    _exact: ClassVar[frozenset[str]] = frozenset({"range_side"})
+
+    input_type: TypeRef
+    range_side: str  # LEFT | RIGHT
+    boundaries: tuple[Expression, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.range_side not in PARTITION_RANGE_SIDES:
+            raise ValueError(f"partition function {self.name!r}: RANGE must be LEFT or RIGHT")
+        if self.input_type.schema is not None:
+            raise ValueError(f"partition function {self.name!r}: input type must be a built-in type")
+
+
+@dataclass(frozen=True, eq=False)
+class PartitionScheme(DatabaseObject):
+    """CREATE PARTITION SCHEME [name] AS PARTITION [fn] ALL TO ([PRIMARY]) | TO ([fg1], ...)."""
+
+    kind: ClassVar[str] = "PARTITION_SCHEME"
+    _sparse: ClassVar[frozenset[str]] = frozenset({"all_to", "filegroups"})
+
+    function: str
+    all_to: str | None = None
+    filegroups: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if (self.all_to is None) == (not self.filegroups):
+            raise ValueError(
+                f"partition scheme {self.name!r}: state either ALL TO ([filegroup]) or TO ([fg1], ...)"
+            )
+
+
+@dataclass(frozen=True, eq=False)
+class ExternalDataSource(DatabaseObject):
+    """CREATE EXTERNAL DATA SOURCE [name] WITH (TYPE = ..., LOCATION = '...', ...)."""
+
+    kind: ClassVar[str] = "EXTERNAL_DATA_SOURCE"
+    _exact: ClassVar[frozenset[str]] = frozenset({"source_type", "location", "database_name", "pushdown"})
+    _sparse: ClassVar[frozenset[str]] = frozenset(
+        {"source_type", "database_name", "credential", "shard_map_name", "pushdown"}
+    )
+
+    location: str
+    source_type: str | None = None
+    database_name: str | None = None
+    credential: str | None = None
+    shard_map_name: str | None = None
+    pushdown: str | None = None  # ON | OFF
+
+    def __post_init__(self) -> None:
+        if not self.location:
+            raise ValueError(f"external data source {self.name!r}: LOCATION is required")
+        if self.source_type is not None and self.source_type not in EXTERNAL_DATA_SOURCE_TYPES:
+            raise ValueError(
+                f"external data source {self.name!r}: TYPE must be one of {EXTERNAL_DATA_SOURCE_TYPES}"
+            )
+        if self.pushdown is not None and self.pushdown not in ("ON", "OFF"):
+            raise ValueError(f"external data source {self.name!r}: PUSHDOWN must be ON or OFF")
+
+
+@dataclass(frozen=True, eq=False)
+class ExternalFileFormat(DatabaseObject):
+    """CREATE EXTERNAL FILE FORMAT [name] WITH (FORMAT_TYPE = ..., ...)."""
+
+    kind: ClassVar[str] = "EXTERNAL_FILE_FORMAT"
+    _unordered: ClassVar[frozenset[str]] = frozenset({"options"})
+    _exact: ClassVar[frozenset[str]] = frozenset({"format_type", "options"})
+
+    format_type: str
+    options: Options = ()
+
+    def __post_init__(self) -> None:
+        if self.format_type not in EXTERNAL_FILE_FORMAT_TYPES:
+            raise ValueError(
+                f"external file format {self.name!r}: FORMAT_TYPE must be one of {EXTERNAL_FILE_FORMAT_TYPES}"
+            )
 
 
 @dataclass(frozen=True, eq=False)
@@ -668,14 +876,24 @@ class _SchemaObject(_Node):
 @dataclass(frozen=True, eq=False)
 class AliasType(_SchemaObject):
     kind: ClassVar[str] = "TYPE"
+    _unordered: ClassVar[frozenset[str]] = frozenset({"extended_properties"})
+    _sparse: ClassVar[frozenset[str]] = frozenset({"extended_properties"})
 
     base: TypeRef
     nullable: bool
+    extended_properties: tuple[ExtendedProperty, ...] = ()
+
+    def __post_init__(self) -> None:
+        _check_extended_properties(
+            self.extended_properties, f"TYPE {names.qualified(self.schema, self.name)}"
+        )
 
 
 @dataclass(frozen=True, eq=False)
 class Sequence(_SchemaObject):
     kind: ClassVar[str] = "SEQUENCE"
+    _unordered: ClassVar[frozenset[str]] = frozenset({"extended_properties"})
+    _sparse: ClassVar[frozenset[str]] = frozenset({"extended_properties"})
 
     type: TypeRef
     start: int
@@ -685,14 +903,28 @@ class Sequence(_SchemaObject):
     cycle: bool
     cached: bool  # False = NO CACHE
     cache_size: int | None = None  # None with cached = the engine default size
+    extended_properties: tuple[ExtendedProperty, ...] = ()
+
+    def __post_init__(self) -> None:
+        _check_extended_properties(
+            self.extended_properties, f"SEQUENCE {names.qualified(self.schema, self.name)}"
+        )
 
 
 @dataclass(frozen=True, eq=False)
 class Synonym(_SchemaObject):
     kind: ClassVar[str] = "SYNONYM"
+    _unordered: ClassVar[frozenset[str]] = frozenset({"extended_properties"})
+    _sparse: ClassVar[frozenset[str]] = frozenset({"extended_properties"})
 
     target_schema: str
     target_name: str
+    extended_properties: tuple[ExtendedProperty, ...] = ()
+
+    def __post_init__(self) -> None:
+        _check_extended_properties(
+            self.extended_properties, f"SYNONYM {names.qualified(self.schema, self.name)}"
+        )
 
 
 def _duplicate(found: Iterable[str | None]) -> str | None:
@@ -735,6 +967,11 @@ class _Tabular(_SchemaObject):
             raise ValueError(f"{where} has more than one ROWGUIDCOL column")
         if sum(i.columnstore for i in self.indexes) > 1:
             raise ValueError(f"{where} has more than one columnstore index")
+        clustered_count = sum(
+            isinstance(c, PrimaryKey | Unique) and c.clustered for c in self.constraints
+        ) + sum(i.clustered for i in self.indexes)
+        if clustered_count > 1:
+            raise ValueError(f"{where} has more than one clustered key or index")
 
     def column(self, name: str) -> Column | None:
         return next((c for c in self.columns if fold(c.name) == fold(name)), None)
@@ -799,8 +1036,20 @@ def _check_retention(retention: tuple[int, str] | None) -> None:
 @dataclass(frozen=True, eq=False)
 class Table(_Tabular):
     kind: ClassVar[str] = "TABLE"
-    _exact: ClassVar[frozenset[str]] = frozenset({"compression"})
-    _sparse: ClassVar[frozenset[str]] = frozenset({"temporal", "compression", "on"})
+    _unordered: ClassVar[frozenset[str]] = frozenset(
+        {"constraints", "indexes", "partition_compressions", "extended_properties"}
+    )
+    _exact: ClassVar[frozenset[str]] = frozenset({"compression", "partition_compressions"})
+    _sparse: ClassVar[frozenset[str]] = frozenset(
+        {
+            "temporal",
+            "compression",
+            "on",
+            "partition_compressions",
+            "change_tracking",
+            "extended_properties",
+        }
+    )
     _period_needs_versioning: ClassVar[bool] = True
 
     temporal: Temporal | None = None  # None = not system-versioned
@@ -810,10 +1059,17 @@ class Table(_Tabular):
     # The partition scheme and the partitioning column of the heap or of the clustered key or
     # index; None = not partitioned.
     on: Partition | None = None
+    # Per-partition DATA_COMPRESSION of a partitioned heap: ((part_num, 'NONE'|'ROW'|'PAGE'), ...).
+    partition_compressions: tuple[tuple[int, str], ...] = ()
+    change_tracking: ChangeTracking | None = None
+    extended_properties: tuple[ExtendedProperty, ...] = ()
 
     def __post_init__(self) -> None:
         super().__post_init__()
         where = f"TABLE {names.qualified(self.schema, self.name)}"
+        _check_extended_properties(self.extended_properties, where)
+        if self.change_tracking is not None and not any(isinstance(c, PrimaryKey) for c in self.constraints):
+            raise ValueError(f"{where}: CHANGE_TRACKING requires a PRIMARY KEY constraint")
         unnamed = [c for c in self.constraints if c.name is None]
         if unnamed or any(c.default is not None and c.default.name is None for c in self.columns):
             raise ValueError(f"{where} has an unnamed constraint")
@@ -826,6 +1082,19 @@ class Table(_Tabular):
                     f"{where}: DATA_COMPRESSION of the table is the compression of a heap; state it on "
                     f"the clustered key or index {names.quote(clustered.name or '')}"
                 )
+        if self.partition_compressions:
+            clustered = self.clustered_item()
+            if clustered is not None:
+                raise ValueError(
+                    f"{where}: per-partition DATA_COMPRESSION of the table is for a heap; state it on "
+                    f"the clustered key or index {names.quote(clustered.name or '')}"
+                )
+            _check_partition_compressions(
+                self.partition_compressions,
+                _ROWSTORE_COMPRESSIONS,
+                where,
+                has_uniform=self.compression is not None,
+            )
         self._check_places(where)
         generated = [c for c in self.columns if c.generated is not None]
         if self.temporal is None:
@@ -953,12 +1222,17 @@ class TableType(_Tabular):
     """CREATE TYPE ... AS TABLE. Its constraints cannot be named and it has no foreign key."""
 
     kind: ClassVar[str] = "TYPE"
+    _unordered: ClassVar[frozenset[str]] = frozenset({"constraints", "indexes", "extended_properties"})
+    _sparse: ClassVar[frozenset[str]] = frozenset({"extended_properties"})
+
+    extended_properties: tuple[ExtendedProperty, ...] = ()
 
     def __post_init__(self) -> None:
         super().__post_init__()
         if any(isinstance(c, ForeignKey) for c in self.constraints):
             raise ValueError(f"TYPE {names.qualified(self.schema, self.name)} cannot have a foreign key")
         kind = f"TYPE {names.qualified(self.schema, self.name)}"
+        _check_extended_properties(self.extended_properties, kind)
         if any(c.sparse for c in self.columns):
             raise ValueError(f"{kind} cannot have a SPARSE column")
         not_for_replication = [c for c in self.constraints if isinstance(c, Check) and c.not_for_replication]
@@ -973,7 +1247,51 @@ class TableType(_Tabular):
             raise ValueError(f"{where}: this version has no masked column in a table type")
 
 
-ModelObject = Schema | AliasType | TableType | Sequence | Synonym | Table
+@dataclass(frozen=True, eq=False)
+class ExternalTable(_SchemaObject):
+    """CREATE EXTERNAL TABLE [schema].[name] (...) WITH (DATA_SOURCE = [ds], ...)."""
+
+    kind: ClassVar[str] = "EXTERNAL_TABLE"
+    _unordered: ClassVar[frozenset[str]] = frozenset({"reject_options", "extended_properties"})
+    _exact: ClassVar[frozenset[str]] = frozenset({"location", "reject_options"})
+    _sparse: ClassVar[frozenset[str]] = frozenset(
+        {"schema_name", "object_name", "location", "file_format", "reject_options", "extended_properties"}
+    )
+
+    columns: tuple[Column, ...]
+    data_source: str
+    schema_name: str | None = None
+    object_name: str | None = None
+    location: str | None = None
+    file_format: str | None = None
+    reject_options: Options = ()
+    extended_properties: tuple[ExtendedProperty, ...] = ()
+
+    def __post_init__(self) -> None:
+        where = f"EXTERNAL_TABLE {names.qualified(self.schema, self.name)}"
+        _check_extended_properties(self.extended_properties, where)
+        if not self.columns:
+            raise ValueError(f"{where} has no column")
+        dup = _duplicate(c.name for c in self.columns)
+        if dup is not None:
+            raise ValueError(f"{where} has two columns named {names.quote(dup)}")
+        if not self.data_source:
+            raise ValueError(f"{where}: DATA_SOURCE is required")
+
+
+ModelObject = (
+    Schema
+    | PartitionFunction
+    | PartitionScheme
+    | ExternalDataSource
+    | ExternalFileFormat
+    | AliasType
+    | TableType
+    | Sequence
+    | Synonym
+    | Table
+    | ExternalTable
+)
 
 _MODEL_CLASSES: dict[str, type] = {
     cls.__name__: cls
@@ -986,12 +1304,18 @@ _MODEL_CLASSES: dict[str, type] = {
         Column,
         KeyColumn,
         Partition,
+        ExtendedProperty,
+        ChangeTracking,
         PrimaryKey,
         Unique,
         ForeignKey,
         Check,
         Index,
         Schema,
+        PartitionFunction,
+        PartitionScheme,
+        ExternalDataSource,
+        ExternalFileFormat,
         AliasType,
         Sequence,
         Synonym,
@@ -999,6 +1323,7 @@ _MODEL_CLASSES: dict[str, type] = {
         Table,
         UnversionedTable,
         TableType,
+        ExternalTable,
     )
 }
 
@@ -1096,21 +1421,39 @@ class Model(Mapping[str, ModelObject]):
     def __hash__(self) -> int:
         return hash(self.to_canonical_json())
 
+    @classmethod
+    def _from_dict(cls, objects: dict[str, ModelObject]) -> Model:
+        """Internal fast path that wraps an already-folded, sorted dict without re-running __init__."""
+        out = object.__new__(cls)
+        out._objects = objects
+        return out
+
     def add(self, obj: ModelObject) -> Model:
         """A new model that also holds obj. ValueError when its key exists."""
-        return Model([*self._objects.values(), obj])
+        folded = fold(obj.key)
+        if folded in self._objects:
+            raise ValueError(f"object exists: {obj.key}")
+        updated = dict(self._objects)
+        updated[folded] = obj
+        return Model._from_dict(dict(sorted(updated.items())))
 
     def remove(self, key: str) -> Model:
         """A new model without the object. KeyError when the key is absent."""
-        if key not in self:
+        folded = fold(key)
+        if folded not in self._objects:
             raise KeyError(key)
-        return Model(obj for k, obj in self._objects.items() if k != fold(key))
+        updated = dict(self._objects)
+        del updated[folded]
+        return Model._from_dict(updated)
 
     def replace(self, obj: ModelObject) -> Model:
         """A new model where obj takes the place of the object with the same key. KeyError when absent."""
-        if obj.key not in self:
+        folded = fold(obj.key)
+        if folded not in self._objects:
             raise KeyError(obj.key)
-        return Model(obj if k == fold(obj.key) else old for k, old in self._objects.items())
+        updated = dict(self._objects)
+        updated[folded] = obj
+        return Model._from_dict(updated)
 
     def to_canonical_json(self) -> str:
         """Sorted, compact JSON of the comparison form. Equal models give equal text."""
@@ -1124,7 +1467,7 @@ class Model(Mapping[str, ModelObject]):
         if not isinstance(data, dict):
             raise ValueError("canonical model JSON is an object of object keys")
         objects = [_revive(value) for value in data.values()]
-        if not all(isinstance(obj, Schema | _SchemaObject) for obj in objects):
+        if not all(isinstance(obj, DatabaseObject | _SchemaObject) for obj in objects):
             raise ValueError("canonical model JSON holds something that is not a schema object")
         model = cls(objects)
         if list(model._objects) != sorted(data):
@@ -1149,6 +1492,119 @@ class Model(Mapping[str, ModelObject]):
             paths = _diff(_canon(mine, expressions), _canon(theirs, expressions), "")
             out.extend((mine.key, p) for p in paths)
         return out
+
+
+class MutableModel(Model):
+    """In-place mutable working model with O(1) add/remove/replace and schema-namespace indexes.
+
+    Used inside replay loops (validate_model, replay.replay, gen) to avoid O(N^2) model rebuilds
+    and O(N) namespace scans (N5-01). Call freeze() to obtain an immutable sorted Model.
+    """
+
+    __slots__ = ("_holders", "_history_tables")
+
+    def __init__(self, objects: Iterable[ModelObject] = ()) -> None:
+        super().__init__(objects)
+        self._holders: dict[tuple[str, str], dict[str, str]] = {}
+        self._history_tables: dict[tuple[str, str], dict[str, str]] = {}
+        for obj in self._objects.values():
+            self._index_obj(obj)
+
+    @classmethod
+    def from_model(cls, model: Model) -> MutableModel:
+        """Copy an immutable Model into a fresh MutableModel without calling Model.__init__."""
+        out = object.__new__(cls)
+        out._objects = dict(model._objects)
+        out._holders = {}
+        out._history_tables = {}
+        for obj in out._objects.values():
+            out._index_obj(obj)
+        return out
+
+    def _obj_names(self, obj: ModelObject) -> list[tuple[tuple[str, str], str]]:
+        if isinstance(obj, DatabaseObject | AliasType | TableType):
+            return []
+        schema_f = fold(obj.schema)
+        entries: list[tuple[tuple[str, str], str]] = [((schema_f, fold(obj.name)), obj.key)]
+        if isinstance(obj, Table):
+            label = f"a constraint of {obj.key}"
+            for constraint in obj.constraints:
+                if constraint.name is not None:
+                    entries.append(((schema_f, fold(constraint.name)), label))
+            for column in obj.columns:
+                if column.default is not None and column.default.name is not None:
+                    entries.append(((schema_f, fold(column.default.name)), label))
+        return entries
+
+    def _index_obj(self, obj: ModelObject) -> None:
+        owner_f = fold(obj.key)
+        for slot, label in self._obj_names(obj):
+            self._holders.setdefault(slot, {})[owner_f] = label
+        if isinstance(obj, Table) and obj.temporal is not None:
+            t = obj.temporal
+            hslot = (fold(t.history_schema), fold(t.history_table))
+            self._history_tables.setdefault(hslot, {})[owner_f] = obj.key
+
+    def _unindex_obj(self, obj: ModelObject) -> None:
+        owner_f = fold(obj.key)
+        for slot, _ in self._obj_names(obj):
+            bucket = self._holders.get(slot)
+            if bucket is not None:
+                bucket.pop(owner_f, None)
+                if not bucket:
+                    del self._holders[slot]
+        if isinstance(obj, Table) and obj.temporal is not None:
+            t = obj.temporal
+            hslot = (fold(t.history_schema), fold(t.history_table))
+            hbucket = self._history_tables.get(hslot)
+            if hbucket is not None:
+                hbucket.pop(owner_f, None)
+                if not hbucket:
+                    del self._history_tables[hslot]
+
+    def __iter__(self) -> Iterator[str]:
+        return (self._objects[k].key for k in sorted(self._objects))
+
+    def add(self, obj: ModelObject) -> MutableModel:
+        folded = fold(obj.key)
+        if folded in self._objects:
+            raise ValueError(f"object exists: {obj.key}")
+        self._objects[folded] = obj
+        self._index_obj(obj)
+        return self
+
+    def remove(self, key: str) -> MutableModel:
+        folded = fold(key)
+        if folded not in self._objects:
+            raise KeyError(key)
+        old = self._objects.pop(folded)
+        self._unindex_obj(old)
+        return self
+
+    def replace(self, obj: ModelObject) -> MutableModel:
+        folded = fold(obj.key)
+        if folded not in self._objects:
+            raise KeyError(obj.key)
+        old = self._objects[folded]
+        self._unindex_obj(old)
+        self._objects[folded] = obj
+        self._index_obj(obj)
+        return self
+
+    def holder(self, schema: str, name: str) -> str | None:
+        bucket = self._holders.get((fold(schema), fold(name)))
+        if not bucket:
+            return None
+        return bucket[min(bucket)]
+
+    def history_owner(self, schema: str, name: str) -> str | None:
+        bucket = self._history_tables.get((fold(schema), fold(name)))
+        if not bucket:
+            return None
+        return bucket[min(bucket)]
+
+    def freeze(self) -> Model:
+        return Model._from_dict(dict(sorted(self._objects.items())))
 
 
 # ------------------------------------------------------------------ operations (one per statement)
@@ -1265,12 +1721,12 @@ class AlterColumnProperty(_Node):
 
 @dataclass(frozen=True, eq=False)
 class RebuildTable(_Node):
-    """ALTER TABLE ... REBUILD [PARTITION = ALL] WITH (DATA_COMPRESSION = NONE | ROW | PAGE), or
-    COLUMNSTORE | COLUMNSTORE_ARCHIVE for a table with a clustered columnstore index."""
+    """ALTER TABLE ... REBUILD [PARTITION = ALL | <n>] WITH (DATA_COMPRESSION = NONE | ROW | PAGE),
+    or COLUMNSTORE | COLUMNSTORE_ARCHIVE for a table with a clustered columnstore index."""
 
     _unordered: ClassVar[frozenset[str]] = frozenset({"exec_options"})
     _exact: ClassVar[frozenset[str]] = frozenset({"compression", "exec_options"})
-    _sparse: ClassVar[frozenset[str]] = frozenset({"all_partitions"})
+    _sparse: ClassVar[frozenset[str]] = frozenset({"all_partitions", "partition_number"})
 
     schema: str
     table: str
@@ -1278,10 +1734,18 @@ class RebuildTable(_Node):
     exec_options: Options = ()  # ONLINE, MAXDOP, SORT_IN_TEMPDB; not part of the model
     # PARTITION = ALL is written: the form for a partitioned table. The model changes the same way.
     all_partitions: bool = False
+    # PARTITION = <n>: updates only partition <n> in partition_compressions.
+    partition_number: int | None = None
 
     def __post_init__(self) -> None:
         if self.compression not in REBUILD_COMPRESSIONS:
             raise ValueError(f"DATA_COMPRESSION of a table cannot be {self.compression!r}")
+        if self.all_partitions and self.partition_number is not None:
+            raise ValueError("REBUILD cannot specify both PARTITION = ALL and a partition number")
+        if self.partition_number is not None and (
+            type(self.partition_number) is not int or self.partition_number < 1
+        ):
+            raise ValueError(f"partition number must be a positive integer, not {self.partition_number!r}")
 
 
 @dataclass(frozen=True, eq=False)
@@ -1408,9 +1872,255 @@ class UnmaskColumn(_Node):
     column: str
 
 
+@dataclass(frozen=True, eq=False)
+class CreatePartitionFunction(_Node):
+    function: PartitionFunction
+
+
+@dataclass(frozen=True, eq=False)
+class DropPartitionFunction(_Node):
+    name: str
+
+
+@dataclass(frozen=True, eq=False)
+class SplitPartitionFunction(_Node):
+    name: str
+    boundary: Expression
+
+
+@dataclass(frozen=True, eq=False)
+class MergePartitionFunction(_Node):
+    name: str
+    boundary: Expression
+
+
+@dataclass(frozen=True, eq=False)
+class CreatePartitionScheme(_Node):
+    scheme: PartitionScheme
+
+
+@dataclass(frozen=True, eq=False)
+class DropPartitionScheme(_Node):
+    name: str
+
+
+@dataclass(frozen=True, eq=False)
+class AlterPartitionSchemeNextUsed(_Node):
+    name: str
+    filegroup: str
+
+
+@dataclass(frozen=True, eq=False)
+class SwitchPartition(_Node):
+    source_schema: str
+    source_table: str
+    target_schema: str
+    target_table: str
+    source_partition: int | None = None
+    target_partition: int | None = None
+
+
+@dataclass(frozen=True, eq=False)
+class CreateExternalDataSource(_Node):
+    source: ExternalDataSource
+
+
+@dataclass(frozen=True, eq=False)
+class AlterExternalDataSource(_Node):
+    source: ExternalDataSource
+
+
+@dataclass(frozen=True, eq=False)
+class DropExternalDataSource(_Node):
+    name: str
+
+
+@dataclass(frozen=True, eq=False)
+class CreateExternalFileFormat(_Node):
+    file_format: ExternalFileFormat
+
+
+@dataclass(frozen=True, eq=False)
+class DropExternalFileFormat(_Node):
+    name: str
+
+
+@dataclass(frozen=True, eq=False)
+class CreateExternalTable(_Node):
+    table: ExternalTable
+
+
+@dataclass(frozen=True, eq=False)
+class DropExternalTable(_Node):
+    schema: str
+    name: str
+
+
+@dataclass(frozen=True, eq=False)
+class SetChangeTracking(_Node):
+    """ALTER TABLE [s].[t] ENABLE|DISABLE CHANGE_TRACKING [WITH (TRACK_COLUMNS_UPDATED = ON|OFF)]."""
+
+    _sparse: ClassVar[frozenset[str]] = frozenset({"track_columns_updated"})
+
+    schema: str
+    table: str
+    enabled: bool
+    track_columns_updated: bool = False
+
+    def __post_init__(self) -> None:
+        if not self.enabled and self.track_columns_updated:
+            raise ValueError("DISABLE CHANGE_TRACKING cannot set TRACK_COLUMNS_UPDATED")
+
+
+@dataclass(frozen=True, eq=False)
+class AddExtendedProperty(_Node):
+    """EXEC sys.sp_addextendedproperty @name=..., @value=..., @level0type=N'SCHEMA', ..."""
+
+    _exact: ClassVar[frozenset[str]] = frozenset({"obj_type", "value", "level2_type"})
+    _sparse: ClassVar[frozenset[str]] = frozenset({"obj_type", "obj_name", "level2_type", "level2_name"})
+
+    schema: str
+    name: str
+    value: str
+    obj_type: str | None = None
+    obj_name: str | None = None
+    level2_type: str | None = None
+    level2_name: str | None = None
+
+    def __post_init__(self) -> None:
+        ExtendedProperty(self.name, self.value, self.level2_type, self.level2_name)
+        if (self.obj_type is None) != (self.obj_name is None):
+            raise ValueError("level1type and level1name must be given together")
+        if self.obj_type is not None and self.obj_type not in EXTENDED_PROP_LEVEL1_TYPES:
+            raise ValueError(f"unsupported @level1type {self.obj_type!r}")
+        if self.level2_type is not None and self.obj_type is None:
+            raise ValueError("@level2type requires @level1type")
+
+
+@dataclass(frozen=True, eq=False)
+class UpdateExtendedProperty(_Node):
+    """EXEC sys.sp_updateextendedproperty @name=..., @value=..., @level0type=N'SCHEMA', ..."""
+
+    _exact: ClassVar[frozenset[str]] = frozenset({"obj_type", "value", "level2_type"})
+    _sparse: ClassVar[frozenset[str]] = frozenset({"obj_type", "obj_name", "level2_type", "level2_name"})
+
+    schema: str
+    name: str
+    value: str
+    obj_type: str | None = None
+    obj_name: str | None = None
+    level2_type: str | None = None
+    level2_name: str | None = None
+
+    def __post_init__(self) -> None:
+        ExtendedProperty(self.name, self.value, self.level2_type, self.level2_name)
+        if (self.obj_type is None) != (self.obj_name is None):
+            raise ValueError("level1type and level1name must be given together")
+        if self.obj_type is not None and self.obj_type not in EXTENDED_PROP_LEVEL1_TYPES:
+            raise ValueError(f"unsupported @level1type {self.obj_type!r}")
+        if self.level2_type is not None and self.obj_type is None:
+            raise ValueError("@level2type requires @level1type")
+
+
+@dataclass(frozen=True, eq=False)
+class DropExtendedProperty(_Node):
+    """EXEC sys.sp_dropextendedproperty @name=..., @level0type=N'SCHEMA', ..."""
+
+    _exact: ClassVar[frozenset[str]] = frozenset({"obj_type", "level2_type"})
+    _sparse: ClassVar[frozenset[str]] = frozenset({"obj_type", "obj_name", "level2_type", "level2_name"})
+
+    schema: str
+    name: str
+    obj_type: str | None = None
+    obj_name: str | None = None
+    level2_type: str | None = None
+    level2_name: str | None = None
+
+    def __post_init__(self) -> None:
+        ExtendedProperty(self.name, "", self.level2_type, self.level2_name)
+        if (self.obj_type is None) != (self.obj_name is None):
+            raise ValueError("level1type and level1name must be given together")
+        if self.obj_type is not None and self.obj_type not in EXTENDED_PROP_LEVEL1_TYPES:
+            raise ValueError(f"unsupported @level1type {self.obj_type!r}")
+        if self.level2_type is not None and self.obj_type is None:
+            raise ValueError("@level2type requires @level1type")
+
+
+@dataclass(frozen=True, eq=False)
+class AlterConstraintState(_Node):
+    """ALTER TABLE [s].[t] [WITH CHECK | WITH NOCHECK] CHECK | NOCHECK CONSTRAINT [name] | ALL."""
+
+    _sparse: ClassVar[frozenset[str]] = frozenset({"with_check"})
+
+    schema: str
+    table: str
+    name: str | None  # None = ALL
+    check: bool  # True = CHECK (enable), False = NOCHECK (disable)
+    with_check: bool | None = None  # True = WITH CHECK, False = WITH NOCHECK
+
+    def __post_init__(self) -> None:
+        if self.with_check is True and not self.check:
+            raise ValueError("WITH CHECK cannot be combined with NOCHECK CONSTRAINT")
+
+
+@dataclass(frozen=True, eq=False)
+class AlterTriggerState(_Node):
+    """ENABLE | DISABLE TRIGGER [s].[trg] | ALL ON [s].[t] (or ALTER TABLE ... ENABLE|DISABLE TRIGGER)."""
+
+    schema: str
+    table: str
+    name: str | None  # None = ALL
+    enabled: bool
+
+
+@dataclass(frozen=True, eq=False)
+class AlterIndexState(_Node):
+    """ALTER INDEX [ix] | ALL ON [s].[t] DISABLE | REBUILD [PARTITION = ALL | <n>] [WITH (...)]."""
+
+    _unordered: ClassVar[frozenset[str]] = frozenset({"options", "exec_options"})
+    _exact: ClassVar[frozenset[str]] = frozenset({"action", "options", "exec_options"})
+    _sparse: ClassVar[frozenset[str]] = frozenset(
+        {"partition_number", "all_partitions", "options", "exec_options"}
+    )
+
+    schema: str
+    table: str
+    name: str | None  # None = ALL
+    action: str  # DISABLE | REBUILD
+    partition_number: int | None = None
+    all_partitions: bool = False
+    options: Options = ()
+    exec_options: Options = ()
+
+    def __post_init__(self) -> None:
+        if self.action not in ("DISABLE", "REBUILD"):
+            raise ValueError("ALTER INDEX action must be DISABLE or REBUILD")
+        if self.action == "DISABLE" and (
+            self.partition_number is not None or self.all_partitions or self.options or self.exec_options
+        ):
+            raise ValueError("ALTER INDEX ... DISABLE takes no PARTITION or WITH options")
+        if self.partition_number is not None and (self.partition_number < 1 or self.all_partitions):
+            raise ValueError("partition_number must be >= 1 and mutually exclusive with all_partitions")
+
+
 Operation = (
     CreateSchema
     | DropSchema
+    | CreatePartitionFunction
+    | DropPartitionFunction
+    | SplitPartitionFunction
+    | MergePartitionFunction
+    | CreatePartitionScheme
+    | DropPartitionScheme
+    | AlterPartitionSchemeNextUsed
+    | SwitchPartition
+    | CreateExternalDataSource
+    | AlterExternalDataSource
+    | DropExternalDataSource
+    | CreateExternalFileFormat
+    | DropExternalFileFormat
+    | CreateExternalTable
+    | DropExternalTable
     | CreateType
     | DropType
     | CreateSequence
@@ -1431,6 +2141,13 @@ Operation = (
     | DropIndex
     | Rename
     | SetSystemVersioning
+    | SetChangeTracking
+    | AddExtendedProperty
+    | UpdateExtendedProperty
+    | DropExtendedProperty
+    | AlterConstraintState
+    | AlterTriggerState
+    | AlterIndexState
     | MaskColumn
     | UnmaskColumn
 )

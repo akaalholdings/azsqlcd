@@ -2128,3 +2128,67 @@ and A45). A46 is their combination.
 - A held migration that mixes objects that an environment does not manage and managed objects is
   held without a refusal. When `promote_to` is raised, the plan for that environment stops with 22
   `MIXED_NOT_MANAGED`. Split it by withdraw and replace before the raise.
+
+
+## 20. Version 1.0.0 closures and remaining live proofs (2026-12-14)
+
+The following defects and coverage gaps from earlier sections are closed in 1.0.0 and verified by
+the offline unit and `FakeDatabase` closed-loop test suite:
+
+- **Performance and caching**: `N5-01` (quadratic replay in `gen.validate_model` replaced by
+  `MutableModel`; 2,000-table offline `verify` runs in under 1 s), `N1-F4` (duplicate state reads
+  eliminated via `plan.ReadCache`), `N5-06` (A36 transitive dependant closures cached per plan).
+- **Correctness and runtime guards**: `N6-F2` (duplicate clustered key/index rejection), temporal
+  heap compression loss across `SYSTEM_VERSIONING = OFF` / `ON`, `N2-F5` (`WITHDRAWN_APPLIED`
+  detection in `plan` and `drift`), `N2-F1` (module-only recovery after a rolled-back migration;
+  both `xfail` markers removed), runtime `DATA000` guard, `LONG_LOCK` on data-rewriting
+  `ALTER COLUMN`, `[project] schema_owner_policy` (`N3-F2`), `setup-sql` meta-check ordering (`A2`),
+  nontransactional `resolve --mark-not-applied` read-back (`A16`), `SignInFilter` keyword collision,
+  managed-identity `TOKEN_TOO_SHORT` message, and microsecond triage log filenames.
+- **Windows and workflow hardening**: `N4-03`, `N4-07`, `N4-11`, `N4-13`, `N4-14`, `N4-15`,
+  `N4-17`, `WP2-2` (attempt-scoped report/log artefacts and `attempt=` filtering in `record` and
+  `incident`), `WP2-3` (non-weakening `setup_repo.py` apply), `WP2-4` (`action.yml` signal-kill vs
+  startup diagnostics), `approved_utc` capture from GitHub approvals API, rejected-approval
+  incident suppression, `onboard.yml` `align` + baseline report upload, `resolve.yml` report upload,
+  `drift.yml` `--export` dispatch, and optional `stage.yml` `security` job.
+- **Full non-data Azure SQL coverage**: partition functions, partition schemes, per-partition
+  compression, external data sources, external file formats, external tables with
+  `[env.<name>.vars]`, schema-bound indexed views, extended properties (`MS_Description` and named
+  properties), table-level Change Tracking, explicit constraint/trigger/index state DDL,
+  `-- azsqlcd:ddl` controlled non-data escape hatch, `azsqlcd fmt`, `azsqlcd adopt`,
+  `azsqlcd plan --connect-only`, and opt-in `[security]` management plus `DROPPED_MODULE_GRANTS`.
+- **Governance and porting**: `scripts/setup_repo.py` (`--tool-repo`, `--check-runners`,
+  `--managed-identity`, `--detect-subject`, `--with-security`, `--bump`, `--tool-sha`),
+  `scripts/port_to_org.py` (`--runs-on-light`, `--runs-on-nonprod`, `--runs-on-prod`, `--pin-sha`,
+  `--stages`), and `.gitignore` (`.azsqlcd/`) in `templates/db-repo/` and `examples/demo-db/`.
+- **End-to-end review hardening (2026-12-14)**:
+  - Fixed P0-1 silent omission of module chunks beyond `module_chunk` when `table_model = true`,
+    plus plan and execution completeness invariants (`TOOL_DEFECT` / `TOOL_DEFECT_AFTER_DISPATCH`).
+  - Fixed P0-2 `ALREADY_PAST` promotion proof: `plan.compute_plan` checks `state.has_ok_release`
+    for the exact `(release_seq, manifest_sha256, tool_digest)` and `stage.yml` (`gate` and ungated
+    `verify_promotion`) blocks promotion when unproven.
+  - Fixed P0-3 fail-closed approval enforcement (`require_approval`, `prevent_self_review` in
+    `azsqlcd.toml`, `runner.py`, and `stage.yml` `audit` before `azure/login`) and exact reviewer
+    matching on `preprod`/`prod` in `scripts/setup_repo.py`.
+  - Fixed P1-2 external-table catalog column names (`et.[remote_schema_name]`,
+    `et.[remote_object_name]`, `eds.[data_source_id]`), P1-3 separate security deploy release
+    binding and approved `security_plan_sha256` verification, P1-4 `--tool-sha` OIDC subject
+    alignment, and P1-5/P1-6 immutable-release-safe `evidence-mode` (`artifact` default, `branch`,
+    `release`) with multi-target retry completeness across attempts.
+
+### Still not proven live (as of 2026-12-14)
+
+- None of the 1.0.0 additions or review hardening fixes above have run against a live Azure SQL
+  Database yet (they are proven by offline unit tests and `FakeDatabase`, including the corrected
+  `sys.external_tables` / `sys.external_data_sources` query). Run `scripts/live_cli_e2e.py` against
+  a disposable Azure SQL Database to prove them live (`docs/live-testing.md`, section 14).
+- Post-login GitHub Actions steps (gate, environment approvals, fail-closed `require-approval` and
+  `prevent-self-review` enforcement, rejected-approval suppression, `<env>-security` job,
+  `evidence-mode` `artifact`/`branch` storage, runner groups, OIDC subject matching against Entra
+  for tags and SHAs, managed-identity runner split) have not yet run on live GitHub Actions runners
+  (G1 to G7, W1 to W15, B1 to B6).
+- Private-repository environment required reviewers depend on GitHub Enterprise; consumer
+  repositories, runner isolation, and production point-in-time restore cutover rehearsals remain
+  operator responsibilities prior to production cutover.
+- Live database execution on Windows and Python 3.14 remains unproven (only the offline unit tests
+  run on `windows-latest` and Python 3.14 in `ci.yml`).

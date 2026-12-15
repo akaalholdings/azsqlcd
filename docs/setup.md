@@ -54,6 +54,10 @@ role; all rights are database rights (section 6).
 | `<project>-prod-deploy` | prod | deploy |
 
 1. Print the commands: `uv run python scripts/setup_repo.py --repo <owner>/<name> --print-azure`
+   When reusable workflows are pinned to a 40-hex commit SHA (`scripts/port_to_org.py --pin-sha`),
+   pass `--tool-sha <40-hex-sha>` so section 3 emits `@<sha>` in `job_workflow_ref` instead of
+   `@refs/tags/v<version>`. GitHub sends `@<sha>` for SHA-pinned reusable workflows, and Entra
+   compares the subject literally.
    The subject of a federated credential must be equal to the subject that GitHub sends. GitHub
    can send the immutable form `repo:OWNER@OWNER_ID/REPO@REPO_ID:environment:ENV` (seen on GitHub
    Actions on 2026-10-07), and not `repo:OWNER/REPO:environment:ENV`. Read what GitHub sends for
@@ -274,11 +278,28 @@ account, three things differ:
      names under `[identities]`: `monkey_deploy` is refused. The file holds no secrets.
    - An environment name is one of dev, sandbox, test, preprod, prod, disposable.
    - A target id is unique in the file and holds only letters, digits, `_` and `-`.
-   - Leave `table_model = false` until the onboarding pull request (section 7).
+   - Leave `table_model = false` until the onboarding pull request (section 7). Complete baseline
+     onboarding and switch to `table_model = true` (with `drift = "block"` on controlled
+     environments) before adopting `azsqlcd` for production databases.
+   - `require_approval = true` (recommended on `preprod` and `prod`) makes both `stage.yml`
+     (before Azure sign-in) and `azsqlcd deploy` fail closed (`APPROVAL_REQUIRED`) if no GitHub
+     environment approval exists for the run. `prevent_self_review = true` (recommended on `prod`)
+     also requires at least one approver distinct from `github.triggering_actor`
+     (`SELF_APPROVAL_REFUSED`). Both require `gated = true` and must match `require-approval` and
+     `prevent-self-review` in `.github/workflows/db.yml`.
 4. Edit `.github/CODEOWNERS`: the DBA team. The team needs write access to the repository.
-5. `gated` in `azsqlcd.toml` and `gated` of the stage in `.github/workflows/db.yml` must be equal.
-   The stage stops if they differ. `gated = true` means: plan job, approval, deploy of that plan.
-   The tool also refuses `deploy --inline-plan` for a gated environment (`INLINE_PLAN_GATED`).
+5. `gated`, `require_approval` and `prevent_self_review` in `azsqlcd.toml` and on the stage in
+   `.github/workflows/db.yml` must be equal. The stage stops if they differ. `gated = true` means:
+   plan job, approval, deploy of that plan. The tool also refuses `deploy --inline-plan` for a
+   gated environment (`INLINE_PLAN_GATED`).
+   - Evidence storage (`evidence-mode` in `stage.yml`): defaults to `artifact` (uploads
+     `plan.json`, `report.json` and `evidence-manifest-*.json` as workflow artefacts, compatible
+     with GitHub Immutable Releases). Set `evidence-mode: branch` for long-term append-only storage
+     on orphan branch `azsqlcd-evidence`, or `evidence-mode: release` for legacy GitHub Release
+     asset attachment (incompatible with Immutable Releases).
+   - Post-stage application validation: insert automated smoke, integration or performance check
+     jobs between stages in `db.yml` (see the commented `validate_test` hook in the template)
+     using ordinary application credentials before promoting to the next stage.
 6. Keep the verify job of `db.yml` as the template has it: it calls the reusable `verify.yml`,
    whose checkout has `fetch-depth: 0`. `verify` reads the files of the base commit and the
    first-parent history of `main`; with a shallow checkout it cannot read them and the check
@@ -297,7 +318,14 @@ account, three things differ:
    It creates or corrects:
    - ten environments: dev, sandbox, test, preprod, prod and a `-plan` twin of each;
    - deployment branch `main` only, on all ten;
-   - reviewers: the DBA team on preprod and prod; prevent self-review on prod;
+   - reviewers: exact match of the DBA team on `preprod` and `prod`; prevent self-review on `prod`.
+     GitHub environment required reviewers use ANY-1 (OR) semantics: an extra user or team on a
+     reviewed environment lets that reviewer approve without DBA sign-off, so `--check` fails on
+     extra reviewers on `preprod`/`prod` and apply removes them.
+     Note on GitHub licensing: GitHub Free, Pro and Team restrict environment required reviewers to
+     public repositories. Private database repositories require GitHub Enterprise Cloud or Server
+     for environment required reviewers; without it, `require_approval = true` fails closed until
+     an independently enforced approval mechanism is configured.
    - branch ruleset `azsqlcd-main` on `main`: pull request, one approval, code-owner review, stale
      approvals dismissed, approval of the most recent push, squash merge only, required check
      `verify / verify`, no deletion, no force push, no bypass actors;
@@ -1053,6 +1081,136 @@ pull request, then `azsqlcd gen --resum`; `azsqlcd verify` proves that the migra
 model of the file. `docs/runbook.md`, "Partitioned tables", lists the findings. The engine
 writes the rows again and holds a long lock for each build: plan the time.
 
+From tool version 1.0.0, partition functions (`schema/partition_functions/*.sql`), partition
+schemes (`schema/partition_schemes/*.sql`), and per-partition compression (`ON PARTITIONS (...)`,
+`REBUILD PARTITION = <n>`) are natively modelled alongside partitioned tables.
+
+### External objects and environment variables
+
+From tool version 1.0.0, external data sources (`schema/external_data_sources/*.sql`), external
+file formats (`schema/external_file_formats/*.sql`), and external tables
+(`schema/external_tables/*.sql`) are supported in the table model. Environment-specific URLs and
+locations use `${AZSQLCD_VAR_<NAME>}` placeholders resolved from `[env.<name>.vars]` in
+`azsqlcd.toml`:
+
+```toml
+[env.dev.vars]
+LAKE_URL = "https://stcontosodev.dfs.core.windows.net/curated"
+```
+
+Secret-like keys and values are refused by `lint` and `plan`, and any placeholder referenced by an
+object file must be defined for the target environment.
+
+### Indexed views, extended properties, Change Tracking and object state
+
+From tool version 1.0.0:
+
+- **Indexed views**: schema-bound views (`WITH SCHEMABINDING`) may declare clustered and
+  nonclustered indexes in trailing `GO`-separated batches inside the same view file. When the view
+  body changes, `deploy` drops the view indexes, runs `CREATE OR ALTER VIEW`, and recreates the
+  indexes inside the same transaction (surfaced as `REBUILD_INDEXED_VIEW` in the plan).
+- **Extended properties**: `MS_Description` and named extended properties on schemas, tables,
+  columns, indexes, constraints, types, sequences, synonyms, and modules are parsed, emitted via
+  idempotent `sp_addextendedproperty` / `sp_updateextendedproperty` / `sp_dropextendedproperty`, and
+  checked for drift.
+- **Change Tracking**: table-level `ENABLE` / `DISABLE CHANGE_TRACKING` (including
+  `TRACK_COLUMNS_UPDATED`) is modelled on tables. Database-level Change Tracking remains an
+  administrator prerequisite.
+- **Constraint, trigger and index state**: explicit migrations may run
+  `ALTER TABLE ... CHECK/NOCHECK CONSTRAINT`, `ENABLE/DISABLE TRIGGER`, and
+  `ALTER INDEX ... DISABLE/REBUILD` with catalog read-back.
+
+### Controlled non-data DDL escape hatch (`-- azsqlcd:ddl`), `fmt`, `adopt` and `plan --connect-only`
+
+For non-data Azure SQL DDL outside the native model (such as Row-Level Security policies,
+database-scoped configurations, partition `SPLIT`/`MERGE`/`SWITCH`, or hand-written table
+rebuilds), enable the escape hatch in `azsqlcd.toml`:
+
+```toml
+[project]
+allow_unmodelled_ddl = true  # default false (DDL000)
+```
+
+Mark the batch with `-- azsqlcd:ddl` and pair it with `-- azsqlcd:allow UNMODELLED_DDL <object> reason: <why>`.
+DML (`INSERT`, `UPDATE`, `DELETE`, `MERGE`, `TRUNCATE`, `BULK INSERT`) is always refused inside
+`-- azsqlcd:ddl` (`DDL_DML_FORBIDDEN`), as are transaction-control sabotage statements
+(`DDL_BATCH_FORBIDDEN`), secrets, and forbidden security statements. When a hand-written DDL batch
+rebuilds a modelled table, add `-- azsqlcd:updates [schema].[table]` so `verify` and read-back
+track the target table cleanly.
+
+Three additional CLI commands simplify daily work and onboarding:
+
+- `azsqlcd fmt [--check]`: format table-class files under `schema/` to canonical `NF000` form.
+- `azsqlcd adopt --env <env> --target <target> --object <KEY> [--out DIR] [--overwrite]`: read-only
+  export of one live unmanaged object into its canonical repository file, with next steps printed.
+- `azsqlcd plan --connect-only --env <env> --target <target>`: verify network reachability,
+  authentication, database fence, state tables, and read permissions without writing anything.
+
+### Opt-in declarative security (`[security]`)
+
+By default `[security] enabled = false` and `azsqlcd` manages no principals or permissions. Even
+with security disabled, `plan` surfaces `DROPPED_MODULE_GRANTS` notes whenever a release drops a
+module that holds explicit live grants.
+
+To manage Entra/managed-identity users (zero passwords), custom database roles, role memberships,
+and `GRANT`/`DENY`/`REVOKE` files under `schema/security/`, opt in via `azsqlcd.toml`:
+
+```toml
+[security]
+enabled = true
+mode = "separate_identity"  # default; or "shared_deploy_identity"
+```
+
+1. Add `security_identity` to `[identities]` and each `[env.<name>]` in `azsqlcd.toml`.
+2. Print and run the least-privilege security identity setup script:
+   `azsqlcd setup-sql --security --env <env> --target <target>`.
+3. In `separate_identity` mode, schema deploys stay least-privilege (`db_ddladmin` only) and never
+   run security statements. When `plan` detects security changes, it records `SECURITY_PENDING:` in
+   `plan.json`. Uncomment `# security: true` (and `# runs-on-security:` when splitting
+   managed-identity runners) in `.github/workflows/db.yml` to run `azsqlcd deploy --security` behind
+   the gated `<env>-security` GitHub environment.
+4. High-privilege roles and permissions (`db_owner`, `db_securityadmin`, `db_accessadmin`,
+   `CONTROL`, `ALTER ANY USER`, `TAKE OWNERSHIP`, and related grants) are unconditionally refused
+   by `lint`, `plan`, and `deploy`.
+5. Use `scripts/setup_repo.py --repo <owner>/<db-repo> --print-azure --with-security` (and `--bump`
+   when upgrading tags) to generate the federated credentials for the `<env>-security` environments.
+
+### Workflow dispatch for `align` and `drift --export`
+
+From tool version 1.0.0:
+
+- `onboard.yml` accepts `action=align` (read-only, plan identity) and uploads
+  `onboarding/<env>/align.sql` and `align.md`. `action=baseline` also uploads `report.json`.
+- `resolve.yml` uploads `report.json` alongside the triage log.
+- `drift.yml` accepts optional inputs `export_object` and `target` to run `drift --export` and
+  upload the live module file as an artefact.
+
+### Post-deploy clean-plan verification, canary rollout waves and optional SQL Projects check
+
+From tool version 1.0.0:
+
+- **Post-deploy clean-plan verification (`--verify-clean`)**: `stage.yml` passes `--verify-clean`
+  to `azsqlcd deploy`. Whenever a deploy executes one or more units, the engine recomputes a fresh
+  plan under the deploy lock immediately after closing the run and fails loud with exit 23
+  `POST_DEPLOY_NOT_CLEAN` (marking the run `unknown`) if the follow-up plan is not a clean `NOOP`.
+- **Canary and batched multi-target rollouts (`wave`)**: assign an optional positive integer
+  `wave = 1`, `wave = 2`, ... on each target under `[env.<name>.targets]` in `azsqlcd.toml`
+  (default `1`). Call `stage.yml` with `wave: '1'` for the canary target, run automated health
+  and Query Store checks in a validation job, then call `stage.yml` with `wave: '2'` for the
+  remaining targets. All plan, report, and evidence artefacts are scoped by `<env>-w<N>` so waves
+  within the same workflow run never collide.
+- **Optional independent offline `.sqlproj` build**: pass `sqlproj: <relative-path>.sqlproj` to
+  `verify.yml` on pull requests to run `dotnet build "<sqlproj>" -p:NetCoreBuild=true --nologo`
+  as an independent offline SQL Projects validation step alongside `azsqlcd verify` (zero database
+  access or extra permissions). `azsqlcd` remains the sole deployment engine.
+- **Tool-repository governance on public and single-maintainer repositories**:
+  `scripts/setup_repo.py --tool-repo` automatically detects public repositories (skipping the
+  private/internal-only `actions/permissions/access` endpoint) and private user-owned repositories
+  (`access_level = "user"`). For a single-maintainer repository where GitHub forbids approving your
+  own pull requests, pass `--solo-maintainer` alongside `--tool-repo` to keep pull requests, all
+  four CI checks, no force push, no branch deletion, and immutable `v*` tags active while setting
+  `required_approving_review_count = 0`; organisation copies must keep the default (`>= 1` review).
+
 ## 8. Operation
 
 - `docs/runbook.md`: exit codes, reason codes and recovery; one line for each finding code of
@@ -1164,9 +1322,8 @@ Workstation:
 
 Runner:
 
-- The workflows are written for Linux runners: 25 steps use `shell: bash`. A self-hosted Windows
+- The workflows are written for Linux runners: steps use `shell: bash`. A self-hosted Windows
   runner needs Git for Windows with `Git\bin` on PATH (bash, awk, sed, sort, paste, cmp, date, cp,
-  printf), `gh`, `az`, `uv`, and `jq`. Two differences are known and not fixed: Git Bash rewrites
-  an argument that starts with `/` to a Windows path (`action.yml`), and `jq` writes CRLF
-  (`stage.yml`, `onboard.yml`, `resolve.yml`). Use Linux runners until a Windows runner has
-  passed G5 of `docs/live-testing.md`.
+  printf), `gh`, `az`, `uv`, and `jq`. The workflows strip `\r` from `jq` output (`N4-11`), while
+  Git Bash path conversion for arguments starting with `/` remains a Windows caveat. Use Linux
+  runners until a Windows runner has passed G5 of `docs/live-testing.md`.

@@ -68,6 +68,7 @@ lock_timeout_ms = 30000
 applock_wait_s = 600
 job_timeout_minutes = 120
 gated = true
+require_approval = true           # fail closed if GitHub environment reviewers did not approve
 targets = [{ id = "example-preprod", server = "sql-example-preprod.database.windows.net", database = "example" }]
 
 [env.prod]
@@ -78,6 +79,8 @@ lock_timeout_ms = 10000           # short: a busy table stops the deploy with ex
 applock_wait_s = 600
 job_timeout_minutes = 120
 gated = true
+require_approval = true           # fail closed if GitHub environment reviewers did not approve
+prevent_self_review = true        # triggering actor cannot be the sole approver
 targets = [{ id = "example-prod", server = "sql-example-prod.database.windows.net", database = "example" }]
 
 # Objects that the tool never creates, alters, drops or refreshes. `export` writes this list.

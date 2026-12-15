@@ -174,7 +174,7 @@ class Outcome:
     def report(self) -> dict:
         """report.json of a deploy, a baseline or a resolve."""
         assert self.folder is not None, "the command was given no --out"
-        return json.loads((self.folder / "report.json").read_text())
+        return json.loads((self.folder / "report.json").read_text(encoding="utf-8"))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -295,8 +295,10 @@ class Pipeline:
         generated = self.offline("gen", "--base", self.main, "--name", name, *renames)
         assert generated.code == 0, generated.err
         path = self.repo / next(line.split(" ")[1] for line in generated.out.splitlines() if "__" in line)
-        if reasons and "reason: TODO" in path.read_text():
-            path.write_text(path.read_text().replace("reason: TODO", "reason: agreed with the owner"))
+        if reasons and "reason: TODO" in path.read_text(encoding="utf-8"):
+            path.write_text(
+                path.read_text(encoding="utf-8").replace("reason: TODO", "reason: agreed with the owner")
+            )
             self.resum()
         return path
 
@@ -333,7 +335,11 @@ class Pipeline:
         assert lint.code == 0, f"lint: {lint.out}{lint.err}"
         assert verify.code == 0, f"verify: {verify.out}{verify.err}"
         self.push(message)
-        added = chain.parse_migration(migration.read_text(), migration.name) if migration else None
+        added = (
+            chain.parse_migration(migration.read_text(encoding="utf-8"), migration.name)
+            if migration
+            else None
+        )
         return dataclasses.replace(self.build(added), verified=verify.out)
 
     def release(self, message: str, migration: str | None = None, *rename: str) -> Built:
@@ -640,7 +646,9 @@ def test_a_column_rename_with_its_procedure_is_one_transaction_and_the_view_of_t
     pipe.write_objects(ORDER_RENAMED)
     migration = pipe.gen("rename_reference", RENAME)
     rename = "EXEC sys.sp_rename N'[sales].[Order].[Reference]', N'CustomerRef', N'COLUMN';"
-    assert rename in migration.read_text() and "DROP COLUMN" not in migration.read_text()
+    assert rename in migration.read_text(encoding="utf-8") and "DROP COLUMN" not in migration.read_text(
+        encoding="utf-8"
+    )
     # the residue lint names the procedure that still uses the old name (a warning, A19)
     _, verify = pipe.checks()
     assert verify.code == 0 and f"{PROCEDURE[0]}:2: warning REN001" in verify.out
@@ -715,7 +723,7 @@ def test_a_dropped_table_under_a_view_passes_lint_only_with_its_allow_line_and_i
     added = audit(pipe, "dev", "prod")
     pipe.delete(names.path_for("TABLE", "sales", "Audit"))
     migration = pipe.gen("drop_audit", reasons=False)
-    text = migration.read_text()
+    text = migration.read_text(encoding="utf-8")
     allow = "-- azsqlcd:allow DROP_TABLE [sales].[Audit] reason: TODO\n"
     assert allow + DROP_AUDIT in text
 
@@ -754,9 +762,10 @@ def test_a_dropped_table_under_a_view_passes_lint_only_with_its_allow_line_and_i
 
 
 def test_a_module_only_fix_of_a_failed_release_is_refused_and_both_messages_name_the_way_that_works(pipe):
-    """N2-F1, as the tool is now: the failed deploy and the refusal of the fix release both say
-    what the next pull request must hold. The way itself is the test after the next one."""
-    audit(pipe, "dev")
+    """N2-F1 + A7 safety: on an environment (prod) that has NOT seen the earlier release fail with
+    DEPENDANT_BROKEN, a module-only fix release is still refused with CATCHUP_REQUIRED and both
+    messages name the withdraw-and-replace path. Recovery on dev (where it failed) is tested next."""
+    audit(pipe, "dev", "prod")
     dropped = audit_dropped(pipe)
     failed = pipe.promote(dropped, "dev")
     assert (failed.code, failed.reason) == (21, "DEPENDANT_BROKEN")
@@ -765,24 +774,13 @@ def test_a_module_only_fix_of_a_failed_release_is_refused_and_both_messages_name
     pipe.delete(AUDIT_VIEW[0])
     pipe.tombstone(AUDIT_VIEW_KEY)
     fixed = pipe.release("the view goes with its table")
-    refused = pipe.promote(fixed, "dev")
+    refused = pipe.promote(fixed, "prod")
 
     assert (refused.code, refused.reason) == (22, "CATCHUP_REQUIRED")
     assert f"promote r{dropped.seq} first" in refused.err
     assert "withdraw the migration" in refused.err and "REPLACEMENT_EDGE" in refused.err
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="N2-F1, open owner decision on A7. A release that failed in its transaction because of a "
-    "module (21 DEPENDANT_BROKEN) has its migration rolled back, so the migration is still pending. "
-    "The pull request that only changes or tombstones the module did not add that migration, and "
-    "plan._refuse_catch_up refuses it with 22 CATCHUP_REQUIRED 'promote r<failed> first'. The rule "
-    "'module-only work never needs a catch-up' holds already and does not reach this case: here a "
-    "migration is pending. Both messages and the runbook now name the way that works (withdraw and "
-    "replace the migration in the pull request that fixes the module). To make this test pass, a "
-    "later release must be allowed to carry the migration of a release that cannot be applied",
-)
 def test_the_pull_request_that_fixes_the_module_of_a_failed_release_can_be_deployed(pipe):
     audit(pipe, "dev")
     dev = pipe.dbs["dev"]
@@ -795,7 +793,7 @@ def test_the_pull_request_that_fixes_the_module_of_a_failed_release_can_be_deplo
     fixed = pipe.release("the view goes with its table")
     done = pipe.promote(fixed, "dev")
 
-    assert done.code == 0, done.err  # is: 22 CATCHUP_REQUIRED, promote r<dropped> first
+    assert done.code == 0, done.err
     assert dev.model == fixed.model and dev.module(AUDIT_VIEW_KEY) is None
 
 
@@ -939,7 +937,9 @@ def index_release(pipe: Pipeline) -> Built:
     """A release with one change: an index on [sales].[Order], built online and outside a transaction."""
     pipe.write_objects(ORDER_INDEXED)
     path = pipe.gen("order_customer_index")
-    text = path.read_text().replace("-- azsqlcd:mode tx", "-- azsqlcd:mode nontx expected-minutes: 5")
+    text = path.read_text(encoding="utf-8").replace(
+        "-- azsqlcd:mode tx", "-- azsqlcd:mode nontx expected-minutes: 5"
+    )
     text = "".join(line for line in text.splitlines(keepends=True) if "allow LONG_LOCK" not in line)
     path.write_text(text.replace("([CustomerId]);", "([CustomerId])" + ONLINE))
     pipe.resum()
@@ -1273,7 +1273,8 @@ def test_a_database_of_30_objects_is_exported_baselined_in_two_environments_and_
     assert done.code == 0 and "30 object file(s); 0 object(s) stay unmanaged" in done.out, done.err
     assert frozen(prod) == before and prod.batches != []
     files = {
-        path.relative_to(exported).as_posix(): path.read_text() for path in exported.glob("schema/*/*.sql")
+        path.relative_to(exported).as_posix(): path.read_text(encoding="utf-8")
+        for path in exported.glob("schema/*/*.sql")
     }  # a repository path has forward slashes on every operating system
     assert len(files) == 30
     assert tables.head_model({path: text.encode() for path, text in files.items()}) == prod.model
@@ -1303,13 +1304,15 @@ def test_a_database_of_30_objects_is_exported_baselined_in_two_environments_and_
     report = pipe.baseline(onboard, "dev", report_only=True)
     assert report.code == 0 and "modules: 1 differs, 18 equal" in report.out
     assert "table-class objects: 11 compared, 1 differ or are missing" in report.out
-    page = (tmp_path / "onboarding" / "dev" / "baseline-diff.md").read_text()
+    page = (tmp_path / "onboarding" / "dev" / "baseline-diff.md").read_text(encoding="utf-8")
     assert (
         f"| {PROCEDURE_KEY} | differs | live text: onboarding/dev/modules/sales.usp_FindOrder.sql |" in page
     )
     assert "| TABLE:[sales].[Payment] | differs | index [IX_Payment_InvoiceId] |" in page
     assert "index [IX_Order_Reference] exists only here: an unmanaged sub-object" in page
-    live = (tmp_path / "onboarding" / "dev" / "modules" / "sales.usp_FindOrder.sql").read_text()
+    live = (tmp_path / "onboarding" / "dev" / "modules" / "sales.usp_FindOrder.sql").read_text(
+        encoding="utf-8"
+    )
     assert "SELECT [OrderId], [Status] FROM" in live  # the text of dev, for the review of the overwrite
     assert dev.rows("run") == [] and dev.ddl == []
 
@@ -1387,7 +1390,7 @@ def test_a_module_recorded_in_another_letter_case_and_a_table_in_another_case_ke
     pipe.write(*PROCEDURE)
     pipe.write_objects(ORDER_NOTE)
     migration = pipe.gen("order_note")
-    migration.write_text(migration.read_text().replace("[sales].[Order]", "[SALES].[ORDER]"))
+    migration.write_text(migration.read_text(encoding="utf-8").replace("[sales].[Order]", "[SALES].[ORDER]"))
     pipe.resum()
     note = pipe.merge("order notes and the procedure", migration)
     assert len(note.batches) == 1 and "ALTER TABLE [SALES].[ORDER] ADD [Note]" in note.batches[0]
@@ -1607,15 +1610,6 @@ def test_a_database_that_ran_a_migration_that_was_withdrawn_alone_stops_the_next
     assert dev.model == test.model == email.model and pipe.drift(email, "dev").code == 0
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="a migration is withdrawn with no replacement (the way out of WDR004) after dev applied it. "
-    "The runbook and known-gaps say that `drift` reports the database that ran it. It does not: drift "
-    "compares the catalog with the recorded capture, and the capture holds the column (onboard.drift). "
-    "The plan and the deploy of the withdrawal record the release with no note (plan.pending_work "
-    "knows the applied step of a withdrawn line that nothing replaces). The first sign is the next "
-    "release that changes the table: 21 READBACK_MISMATCH, in that environment only",
-)
 def test_the_tool_tells_that_a_database_holds_the_change_of_a_migration_that_was_withdrawn_alone(pipe):
     region, withdrawal = region_withdrawn(pipe)
     dev = pipe.dbs["dev"]
@@ -1625,8 +1619,8 @@ def test_the_tool_tells_that_a_database_holds_the_change_of_a_migration_that_was
     drift = pipe.drift(withdrawal, "dev")
 
     assert (planned.code, done.code) == (0, 0) and dev.model != withdrawal.model
-    # is: a plan with no note, a deploy that records the release, and 'no drift'
-    assert drift.code == 30 or region.file in planned.out + done.out
+    assert drift.code == 30 and region.file in planned.out
+    assert "WITHDRAWN_APPLIED" in planned.out and region.file in drift.out
 
 
 # ------------------------------------------------------------------ the way out of a failed release
@@ -1635,7 +1629,7 @@ WAY_OUT = 'docs/setup.md, section "Withdraw and replace a merged migration"'
 
 def batch_steps(plan_file: Path) -> list[str]:
     """The ids of the batch steps of plan.json, in the order a deploy sends them."""
-    units = json.loads(plan_file.read_text())["units"]
+    units = json.loads(plan_file.read_text(encoding="utf-8"))["units"]
     return [step["id"] for unit in units for step in unit["steps"] if step["kind"] == "batch"]
 
 
@@ -1685,7 +1679,7 @@ def test_a_release_that_fails_is_withdrawn_and_the_later_releases_run_in_one_cat
     withdrawal = pipe.merge("withdraw the region migration")
     planned, plan_file = pipe.plan(withdrawal, env)
     assert planned.code == 0, planned.err
-    doc = json.loads(plan_file.read_text())
+    doc = json.loads(plan_file.read_text(encoding="utf-8"))
     assert (withdrawal.seq, doc["outcome"]) == (6, "work")
     assert batch_steps(plan_file) == [f"{note.file}#1", f"{audited.file}#1"]
     (catch_up,) = [text for text in doc["notes"] if text.startswith("catch-up in one release")]
@@ -1710,8 +1704,8 @@ def test_a_release_that_fails_is_withdrawn_and_the_later_releases_run_in_one_cat
     pipe.write_objects(CUSTOMER_REGION)
     corrected = pipe.gen("customer_region_filled")
     statement = region.batches[0][region.batches[0].index("ALTER TABLE") :]
-    assert statement + "\nGO\n" in corrected.read_text()
-    corrected.write_text(corrected.read_text().replace(statement + "\nGO\n", REGION_FILLED))
+    assert statement + "\nGO\n" in corrected.read_text(encoding="utf-8")
+    corrected.write_text(corrected.read_text(encoding="utf-8").replace(statement + "\nGO\n", REGION_FILLED))
     pipe.resum()
     filled = pipe.merge("the region of a customer, with a value for the rows that exist", corrected)
     sent = len(db.ddl)
@@ -1870,7 +1864,7 @@ def two_migrations(pipe: Pipeline) -> tuple[Built, str, str]:
 
 def plan_notes(pipe: Pipeline, built: Built, env: str) -> tuple[Outcome, list[str]]:
     planned, file = pipe.plan(built, env)
-    return planned, json.loads(file.read_text())["notes"] if planned.code == 0 else []
+    return planned, json.loads(file.read_text(encoding="utf-8"))["notes"] if planned.code == 0 else []
 
 
 def test_a_parked_migration_lets_the_releases_after_it_deploy_until_it_is_unparked(pipe):
@@ -2031,7 +2025,7 @@ def test_with_park_failed_off_the_plan_and_the_state_writes_are_those_of_the_cod
         ]
 
     def story() -> tuple:
-        summary.write_text("")
+        summary.write_text("", encoding="utf-8")
         everywhere(pipe, first, envs=("test",))
         test = pipe.dbs["test"]
         test.fail_on("ADD [Rank] tinyint NOT NULL;", sql_error(NO_RANK, number=4901), times=2)
@@ -2039,7 +2033,7 @@ def test_with_park_failed_off_the_plan_and_the_state_writes_are_those_of_the_cod
         for _ in range(2):
             folder = pipe.out("plan")
             planned = pipe.tool("plan", *r1.where("test"), "--ci", "github", db=test, out=folder)
-            plans.append((folder / "plan.json").read_text())
+            plans.append((folder / "plan.json").read_text(encoding="utf-8"))
             outcomes += [planned, pipe.deploy(r1, "test", folder / "plan.json")]
         outcomes += [
             pipe.promote(r2, "test"),
@@ -2047,7 +2041,7 @@ def test_with_park_failed_off_the_plan_and_the_state_writes_are_those_of_the_cod
             pipe.resolve(r2, "test", "--unpark", m2),
         ]
         rows = test.rows("run"), test.rows("step"), test.rows("object")
-        return test.batches, plans, ends(*outcomes), summary.read_text(), rows
+        return test.batches, plans, ends(*outcomes), summary.read_text(encoding="utf-8"), rows
 
     with_feature = story()
 
@@ -2080,23 +2074,25 @@ def test_a_parked_migration_is_listed_in_the_job_summary_and_by_drift_until_the_
     monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
 
     def drift() -> Outcome:
-        summary.write_text("")
+        summary.write_text("", encoding="utf-8")
         return pipe.tool("drift", *r1.where("test"), "--ci", "github", db=test)
 
     planned = pipe.tool("plan", *r1.where("test"), "--ci", "github", db=test, out=pipe.out("plan"))
-    assert planned.code == 0 and f"- {cli._md(note)}\n" in summary.read_text()
+    assert planned.code == 0 and f"- {cli._md(note)}\n" in summary.read_text(encoding="utf-8")
 
     # a park is reported, never drift: exit 0, one line, and one line of the job summary
     found = drift()
     assert found.code == 0, found.err
     assert note in found.out.splitlines() and "no drift" in found.out
-    assert f"- {cli._md(note)}\n" in summary.read_text()
+    assert f"- {cli._md(note)}\n" in summary.read_text(encoding="utf-8")
 
     assert pipe.promote(r1, "test").code == 0  # M1 applied, M2 still parked
     assert note in drift().out.splitlines()
     assert pipe.resolve(r1, "test", "--unpark", m2).code == 0
     ended = drift()
-    assert ended.code == 0 and "parked" not in ended.out and "parked" not in summary.read_text()
+    assert (
+        ended.code == 0 and "parked" not in ended.out and "parked" not in summary.read_text(encoding="utf-8")
+    )
 
 
 REGION = Table(
@@ -2512,7 +2508,7 @@ def test_without_products_the_plan_and_the_state_writes_are_those_of_the_code_wi
         assert pipe.deploy(second, "test", file).code == 0
         return (
             test.batches,
-            file.read_text(),
+            file.read_text(encoding="utf-8"),
             planned.out,
             test.rows("run"),
             test.rows("step"),
@@ -2868,7 +2864,7 @@ def test_without_not_managed_in_test_the_plan_and_the_state_writes_are_those_of_
         report = {key: value for key, value in done.report.items() if not key.endswith("_utc")}
         return (
             test.batches,
-            file.read_text(),
+            file.read_text(encoding="utf-8"),
             planned.out,
             report,
             drift.out,

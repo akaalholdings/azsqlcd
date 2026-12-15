@@ -1,0 +1,4 @@
+{
+  "class": "AlterExternalDataSource",
+  "source": {"class": "ExternalDataSource", "name": "EDS_Lake", "location": "https://stcontoso.blob.core.windows.net/data2", "source_type": null, "database_name": null, "credential": null, "shard_map_name": null, "pushdown": null}
+}

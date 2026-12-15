@@ -1,0 +1,1 @@
+{"class": "SwitchPartition", "source_schema": "sales", "source_table": "OrderStage", "target_schema": "sales", "target_table": "OrderArchive", "source_partition": 1, "target_partition": 2}

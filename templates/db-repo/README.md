@@ -37,4 +37,4 @@ The pipeline is `azsqlcd` (tool repository `akaalholdings/azsqlcd`). Owners: `.g
 - Fix a failed release with a new pull request; it starts at dev again. When a merged migration is the cause (also a view or procedure that its table change broke): withdraw and replace the migration (steps: `docs/setup.md` of the tool repository, "Withdraw and replace a merged migration").
 - Promote a release again: `gh workflow run db.yml --ref main -f release=r<n> -f from_stage=<stage>`.
   The stages before `from_stage` only prove that they hold the release.
-- Exit codes, reason codes and recovery: `docs/runbook.md` in the tool repository. A failed database command prints `log: <path>`; what to send: `docs/triage.md`. Add `.azsqlcd/` to `.gitignore`.
+- Exit codes, reason codes and recovery: `docs/runbook.md` in the tool repository. A failed database command prints `log: <path>`; what to send: `docs/triage.md`. `.azsqlcd/` is ignored in `.gitignore`.

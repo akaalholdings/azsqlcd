@@ -26,6 +26,9 @@ MANIFEST_NAME = "manifest.json"
 CONFIG_PATH = "azsqlcd.toml"
 _ROOTS = ("schema", "migrations", "onboarding")
 _TOP_NAMES = (CONFIG_PATH, *_ROOTS)
+_SCHEMA_ENTRIES = (*names.DIR_KINDS, "_tombstones.toml", "security")
+# OS file-explorer metadata files skipped when checking working trees (N4-14).
+OS_JUNK_FILES = frozenset({".ds_store", "thumbs.db", "desktop.ini"})
 # The ref that says what main is. A full name: git resolves the short name origin/main to
 # refs/tags/origin/main before refs/remotes/origin/main, and anyone who can push a tag can make one.
 MAIN_REF = "refs/remotes/origin/main"
@@ -175,6 +178,11 @@ def _in_scope(path: str) -> bool:
     return path == CONFIG_PATH or ("/" in path and path.split("/", 1)[0] in _ROOTS)
 
 
+def is_os_junk_file(path: str) -> bool:
+    """True for macOS/Windows Explorer metadata files (.DS_Store, Thumbs.db, desktop.ini) (N4-14)."""
+    return path.rpartition("/")[2].casefold() in OS_JUNK_FILES
+
+
 def root_case_problem(name: str) -> str | None:
     """Why a name at the root of a repository is refused: it is azsqlcd.toml, schema, migrations
     or onboarding in another letter case. None for every other name, and for the exact names.
@@ -193,6 +201,63 @@ def root_case_problem(name: str) -> str | None:
                 f"case reads it as {exact!r}, and a release does not hold it"
             )
     return None
+
+
+def schema_dir_case_problem(name: str) -> str | None:
+    """Why an entry directly under schema/ is refused: it is one of the layout directories
+    (tables, views, procedures, ...) or _tombstones.toml in another letter case (N4-03)."""
+    if name in _SCHEMA_ENTRIES:
+        return None
+    for exact in _SCHEMA_ENTRIES:
+        if name.casefold() == exact.casefold() or name.upper() == exact.upper():
+            return (
+                f"the name {name!r} under schema/ must be {exact!r}, in lower case: a file system "
+                f"without letter case reads it as {exact!r}, and a release does not hold it"
+            )
+    return None
+
+
+def working_tree_case_problems(root: StrPath) -> list[tuple[str, str]]:
+    """(relative path, problem) for every top-level or schema/ entry of a working tree whose
+    on-disk name matches a layout name in another letter case (N4-03).
+
+    Uses actual directory entries (Path.iterdir()), because on a case-insensitive filesystem
+    (macOS, Windows) Path(root, 'schema') silently opens 'Schema/'.
+    """
+    top = Path(root)
+    if not top.is_dir():
+        return []
+    found: list[tuple[str, str]] = []
+    schema_dirs: list[Path] = []
+    migrations_dirs: list[Path] = []
+    for entry in sorted(top.iterdir(), key=lambda p: p.name):
+        problem = root_case_problem(entry.name)
+        if problem is not None:
+            found.append((entry.name, problem))
+        if entry.is_dir() and not entry.is_symlink():
+            if entry.name.casefold() == "schema" or entry.name.upper() == "SCHEMA":
+                schema_dirs.append(entry)
+            elif entry.name.casefold() == "migrations" or entry.name.upper() == "MIGRATIONS":
+                migrations_dirs.append(entry)
+    for schema_dir in schema_dirs:
+        for child in sorted(schema_dir.iterdir(), key=lambda p: p.name):
+            problem = schema_dir_case_problem(child.name)
+            if problem is not None:
+                found.append((f"{schema_dir.name}/{child.name}", problem))
+    for migrations_dir in migrations_dirs:
+        for child in sorted(migrations_dir.iterdir(), key=lambda p: p.name):
+            if child.name != "migrations.sum" and (
+                child.name.casefold() == "migrations.sum" or child.name.upper() == "MIGRATIONS.SUM"
+            ):
+                found.append(
+                    (
+                        f"{migrations_dir.name}/{child.name}",
+                        f"the name {child.name!r} under migrations/ must be 'migrations.sum', "
+                        "in lower case: a file system without letter case reads it as "
+                        "'migrations.sum', and a release does not hold it",
+                    )
+                )
+    return found
 
 
 def _path_problem(path: str) -> str | None:

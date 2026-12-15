@@ -1,0 +1,1 @@
+{"class": "AlterConstraintState", "schema": "sales", "table": "Order", "name": "CK_Order_Amount", "check": true, "with_check": true}

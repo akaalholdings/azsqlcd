@@ -286,7 +286,17 @@ CHANGES = [
         "constraints[ck_order_status] (absent in other)",
     ),
     (index(unique=True), "indexes[ix_order_status].unique"),
-    (index(clustered=True), "indexes[ix_order_status].clustered"),
+    (
+        dataclasses.replace(
+            ORDER,
+            constraints=tuple(
+                dataclasses.replace(c, clustered=False) if isinstance(c, PrimaryKey) else c
+                for c in ORDER.constraints
+            ),
+            indexes=(dataclasses.replace(ORDER.indexes[0], clustered=True),),
+        ),
+        "indexes[ix_order_status].clustered",
+    ),
     (index(columns=ORDER.indexes[0].columns[::-1]), "indexes[ix_order_status].columns (order)"),
     (index(included=()), "indexes[ix_order_status].included (count)"),
     (index(included=("Twice",)), "indexes[ix_order_status].included[0]"),
@@ -1325,3 +1335,21 @@ def test_statistics_incremental_is_an_index_option_of_the_model():
     index = Index("IX", False, False, (KeyColumn("a"),), options=(("STATISTICS_INCREMENTAL", "OFF"),), on=PS)
     assert index != dataclasses.replace(index, options=(("STATISTICS_INCREMENTAL", "ON"),))
     assert index != dataclasses.replace(index, options=())
+
+
+def test_two_clustered_keys_or_indexes_on_one_table_or_table_type_are_rejected():
+    """N6-F2: SQL Server allows at most one clustered key or index per table or table type."""
+    cols = (Column("a", TypeRef("int"), False), Column("b", TypeRef("int"), False))
+    pk = PrimaryKey("PK_T", True, (KeyColumn("a"),))
+    uq = Unique("UQ_T", True, (KeyColumn("b"),))
+    cx = Index("CX_T", False, True, (KeyColumn("b"),))
+    cx2 = Index("CX_T2", False, True, (KeyColumn("a"),))
+
+    with pytest.raises(ValueError, match="more than one clustered"):
+        Table("s", "T", cols, (pk, uq))
+    with pytest.raises(ValueError, match="more than one clustered"):
+        Table("s", "T", cols, (pk,), (cx,))
+    with pytest.raises(ValueError, match="more than one clustered"):
+        Table("s", "T", cols, (), (cx, cx2))
+    with pytest.raises(ValueError, match="more than one clustered"):
+        TableType("s", "TT", cols, (PrimaryKey(None, True, (KeyColumn("a"),)),), (cx,))

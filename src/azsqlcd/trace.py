@@ -78,6 +78,8 @@ VERSIONS_FILE = "versions.txt"
 READER_COMMANDS = ("show-log", "support-bundle")
 
 _READER_LOG = re.compile(rf"-(?:{'|'.join(READER_COMMANDS)})(?:-[0-9]+)?[.]jsonl$")
+_AUTO_LOG_NAME = re.compile(r"^azsqlcd-\d{8}T\d{6}(?:\.\d{6})?Z-.+[.]jsonl$")
+_LOG_SORT_KEY = re.compile(r"^azsqlcd-(\d{8}T\d{6})(?:\.(\d{6}))?Z-(.+?)(?:-(\d+))?[.]jsonl$")
 _PACKAGE_DIR = Path(__file__).resolve().parent
 
 
@@ -149,7 +151,7 @@ class Trace:
         if self.path is not None:
             try:
                 self.path.parent.mkdir(parents=True, exist_ok=True)
-                self._file = open(self.path, "a", encoding="utf-8", newline="\n")  # noqa: SIM115
+                self.path, self._file = _open_log_file(self.path)
             except Exception as error:
                 self._error = error
 
@@ -218,17 +220,32 @@ def default_log_dir(
     return DEFAULT_LOG_DIR
 
 
+def _open_log_file(first: Path) -> tuple[Path, Any]:
+    """Open a triage log file. For an auto-named azsqlcd-*.jsonl file, create exclusively so two
+    calls with the same timestamp never share one file (-2, -3, ... on collision)."""
+    if not _AUTO_LOG_NAME.fullmatch(first.name):
+        return first, open(first, "a", encoding="utf-8", newline="\n")  # noqa: SIM115
+    path, number = first, 1
+    while number < 1000:
+        try:
+            return path, open(path, "x", encoding="utf-8", newline="\n")  # noqa: SIM115
+        except FileExistsError:
+            number += 1
+            path = first.with_name(f"{first.stem}-{number}{first.suffix}")
+    return first, open(first, "a", encoding="utf-8", newline="\n")  # noqa: SIM115
+
+
 def log_file_name(command: str, now: datetime) -> str:
-    """azsqlcd-<UTC yyyymmddThhmmssZ>-<command>.jsonl. A time with no zone is taken as UTC."""
+    """azsqlcd-<UTC yyyymmddThhmmss.ffffffZ>-<command>.jsonl. A time with no zone is taken as UTC."""
     utc = now.replace(tzinfo=UTC) if now.tzinfo is None else now.astimezone(UTC)
     safe = re.sub(r"[^a-z0-9-]", "-", command.lower())[:40] or "command"
-    return f"azsqlcd-{utc.strftime('%Y%m%dT%H%M%SZ')}-{safe}.jsonl"
+    return f"azsqlcd-{utc.strftime('%Y%m%dT%H%M%S.%fZ')}-{safe}.jsonl"
 
 
 def new_log_path(log_dir: str | os.PathLike[str], command: str, now: datetime) -> Path:
     """The path of the log of a new call: log_file_name in log_dir. When a file of that name is
-    there already (two calls of one command in one second), the name gets -2, -3, ... before
-    .jsonl, so one file holds one call."""
+    there already (two calls of one command with the same timestamp), the name gets -2, -3, ...
+    before .jsonl, so one file holds one call."""
     first = Path(log_dir, log_file_name(command, now))
     path, number = first, 1
     try:
@@ -240,19 +257,27 @@ def new_log_path(log_dir: str | os.PathLike[str], command: str, now: datetime) -
     return path
 
 
+def _log_sort_key(path: Path) -> tuple[int, str, str, int, str, Path]:
+    matched = _LOG_SORT_KEY.fullmatch(path.name)
+    if matched:
+        stamp, micros, _, seq = matched.groups()
+        return (path.stat().st_mtime_ns, stamp, micros or "000000", int(seq or "1"), path.name, path)
+    return (path.stat().st_mtime_ns, "", "", 0, path.name, path)
+
+
 def latest_log(log_dir: str | os.PathLike[str]) -> Path | None:
     """The log in log_dir that was written last, or None. The logs of the commands that read logs
     (show-log, support-bundle) do not count."""
-    found: list[tuple[int, str, Path]] = []
+    found: list[tuple[int, str, str, int, str, Path]] = []
     try:
         for path in Path(log_dir).glob("azsqlcd-*.jsonl"):
             if _READER_LOG.search(path.name):
                 continue
             if path.is_file() and not path.is_symlink():
-                found.append((path.stat().st_mtime_ns, path.name, path))
+                found.append(_log_sort_key(path))
     except OSError:
         return None
-    return max(found)[2] if found else None
+    return max(found)[-1] if found else None
 
 
 # ------------------------------------------------------------------ the first event of a call

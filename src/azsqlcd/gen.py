@@ -35,6 +35,7 @@ from azsqlcd.model import (
     CreateSynonym,
     CreateTable,
     CreateType,
+    DatabaseObject,
     DefaultConstraint,
     DropColumn,
     DropConstraint,
@@ -43,9 +44,9 @@ from azsqlcd.model import (
     Expression,
     Model,
     ModelObject,
+    MutableModel,
     Operation,
     Rename,
-    Schema,
     Table,
     TableType,
     fold,
@@ -389,7 +390,7 @@ def _missing_schemas(model: Model) -> list[tuple[str, Finding]]:
     """
     out: list[tuple[str, Finding]] = []
     for obj in model.values():
-        if isinstance(obj, Schema):
+        if isinstance(obj, DatabaseObject):
             continue
         wanted = [(obj.schema, "")]
         if isinstance(obj, Table) and obj.temporal is not None:
@@ -423,7 +424,7 @@ def validate_model(model: Model) -> list[Finding]:
         ops = [parse_statement(statement) for statement in emit.emit_create_script(model)]
     except ValueError as e:  # also ParseError: the model holds a value that has no SQL spelling
         return [Finding("MDL001", ERROR, "schema", 1, f"the model cannot be written as SQL: {e}")]
-    state = Model()
+    state: Model = MutableModel.from_model(Model())
     # the schema with no file first: its finding names the file to add, and the replay error of the
     # same object ("the schema does not exist") is then an echo
     found: dict[str, Finding] = dict(_missing_schemas(model))
@@ -720,18 +721,19 @@ def _replay(
     that only the model decides are checked (SET_NOT_NULL, LONG_LOCK of a clustered drop)."""
     findings: list[Finding] = []
     created: list[str] = []  # keys of the tables that the steps created so far
+    working: Model = MutableModel.from_model(state)
     for step in steps:
         if check_allows is not None:
-            findings += _not_null_findings(step, state, path)
-            findings += _clustered_drop_findings(step, state, path, check_allows, created)
+            findings += _not_null_findings(step, working, path)
+            findings += _clustered_drop_findings(step, working, path, check_allows, created)
         if isinstance(step.op, CreateTable):
             created.append(step.op.table.key)
         try:
-            state = replay.apply(state, step.op)
+            working = replay.apply(working, step.op)
         except replay.ReplayError as e:
             message = f"the model does not accept this statement: {e.object_key}: {e.message}"
             return None, [*findings, Finding(code, ERROR, path, step.line, message)]
-    return state, findings
+    return (working.freeze() if isinstance(working, MutableModel) else working), findings
 
 
 def _new_migrations(
@@ -743,27 +745,87 @@ def _new_migrations(
 
 
 def _replay_new(
-    new: Sequence[tuple[chain.ChainEntry, chain.Migration]], state: Model
+    new: Sequence[tuple[chain.ChainEntry, chain.Migration]],
+    state: Model,
+    head: Model | None = None,
 ) -> tuple[Model | None, list[Finding]]:
     """Replay the new migrations of a change, with the allow lines that only the model can check.
 
     (the model after them, findings). The model is None when a batch does not parse or a
     statement is blocked: then nothing can be said about the result. A replacement is read and
     not replayed here: it is proven against the migration that it replaces.
+
+    A '-- azsqlcd:ddl' batch with '-- azsqlcd:updates <object>' updates those named objects to
+    their head-model declarations during proof; deploy read-back still verifies the live catalog
+    against the head model inside the transaction.
     """
     findings: list[Finding] = []
     done: Model | None = state
     for entry, migration in new:
         path = f"migrations/{entry.file}"
-        steps, unparsed = _steps(path, migration)
-        findings += [*unparsed, *_stray_allows(path, migration, entry)]
+        has_ddl_updates = any(b.kind == "ddl" and b.updates for b in migration.batches)
+        if not has_ddl_updates:
+            steps, unparsed = _steps(path, migration)
+            findings += [*unparsed, *_stray_allows(path, migration, entry)]
+            if not _changes_model(entry):
+                continue
+            if unparsed or done is None:
+                done = None
+                continue
+            done, found = _replay(done, steps, path, "PRF001", check_allows=entry.mode)
+            findings += found
+            continue
+        findings += _stray_allows(path, migration, entry)
         if not _changes_model(entry):
             continue
-        if unparsed or done is None:
-            done = None
+        if done is None:
             continue
-        done, found = _replay(done, steps, path, "PRF001", check_allows=entry.mode)
-        findings += found
+        working: Model = MutableModel.from_model(done)
+        created: list[str] = []
+        failed = False
+        for batch in migration.batches:
+            if batch.kind == "model":
+                try:
+                    op = parse_statement(batch.text)
+                except ParseError as e:
+                    findings.append(Finding(e.code, ERROR, path, batch.first_line - 1 + e.line, e.message))
+                    failed = True
+                    continue
+                first = lex.significant(lex.tokenize(batch.text))[0]
+                step = _Step(batch, batch.first_line - 1 + first.line, op)
+                if not failed:
+                    findings += _not_null_findings(step, working, path)
+                    findings += _clustered_drop_findings(step, working, path, entry.mode, created)
+                    if isinstance(op, CreateTable):
+                        created.append(op.table.key)
+                    try:
+                        working = replay.apply(working, op)
+                    except replay.ReplayError as e:
+                        msg = f"the model does not accept this statement: {e.object_key}: {e.message}"
+                        findings.append(Finding("PRF001", ERROR, path, step.line, msg))
+                        failed = True
+            elif batch.kind == "ddl" and batch.updates and not failed:
+                for key in batch.updates:
+                    target_obj = head.get(key) if head is not None else None
+                    if target_obj is not None:
+                        if key in working:
+                            working = working.replace(target_obj)
+                        else:
+                            working = working.add(target_obj)
+                    elif key in working:
+                        working = working.remove(key)
+                    else:
+                        findings.append(
+                            Finding(
+                                "PRF001",
+                                ERROR,
+                                path,
+                                batch.first_line,
+                                f"-- azsqlcd:updates {key} names an object that is neither in the base "
+                                "model nor in the head model",
+                            )
+                        )
+        done = None if failed else (working.freeze() if isinstance(working, MutableModel) else working)
     return done, findings
 
 
@@ -1105,7 +1167,7 @@ def _draft(
     functions = {m.key: m for m in _module_files(head_files, ("FUNCTION",))}
     refusals: list[diff.GenRefusal] = []
     batches: list[str] = []
-    state = start
+    state: Model = MutableModel.from_model(start)
     created: set[str] = set()  # '[schema].[table]' of each CREATE TABLE so far, as lint.py reads it
     deployed: set[str] = set()
     blocked: set[str] = set()  # keys of the tables that a schema-bound module can block
@@ -1473,15 +1535,34 @@ def resum(root: release.StrPath, base_ref: str) -> ResumResult:
 
 
 def write_resum(root: release.StrPath, result: ResumResult) -> list[str]:
-    """Apply resum(): rename the migration files and write migrations/migrations.sum. Returns the
-    paths written."""
+    """Apply resum(): stage temporary files, atomically replace targets, then remove obsolete old
+    names (N4-13: a lock or write failure never leaves the repository without its old migrations).
+    Returns the paths written."""
     folder = Path(root, "migrations")
     folder.mkdir(parents=True, exist_ok=True)
-    for renumbered in result.renames:  # every old name first: a new name can be an old name
-        (folder / renumbered.old).unlink()
+    pid = os.getpid()
+    staged: list[tuple[Path, Path]] = []
+    sum_target = Path(root, chain.SUM_PATH)
+    sum_tmp = folder / f".azsqlcd-resum-{pid}-sum.tmp"
+    try:
+        for idx, renumbered in enumerate(result.renames):
+            tmp = folder / f".azsqlcd-resum-{pid}-{idx}.tmp"
+            tmp.write_bytes(renumbered.text.encode("utf-8"))
+            staged.append((tmp, folder / renumbered.new))
+        sum_tmp.write_bytes(result.sum_text.encode("utf-8"))
+        for tmp, target in staged:
+            os.replace(tmp, target)
+        os.replace(sum_tmp, sum_target)
+    except BaseException:
+        for tmp, _ in staged:
+            if tmp.exists():
+                tmp.unlink(missing_ok=True)
+        sum_tmp.unlink(missing_ok=True)
+        raise
+    new_names = {renumbered.new for renumbered in result.renames}
     for renumbered in result.renames:
-        (folder / renumbered.new).write_bytes(renumbered.text.encode("utf-8"))
-    Path(root, chain.SUM_PATH).write_bytes(result.sum_text.encode("utf-8"))
+        if renumbered.old not in new_names:
+            (folder / renumbered.old).unlink(missing_ok=True)
     return [*(f"migrations/{renumbered.new}" for renumbered in result.renames), chain.SUM_PATH]
 
 
@@ -1794,7 +1875,7 @@ def _prove(
                 out.append(Finding("WDR004", ERROR, chain.SUM_PATH, line, message))
     done: Model | None = None
     if start is not None:
-        done, found = _replay_new(new, start)
+        done, found = _replay_new(new, start, head=head)
         out += found
     if done is not None:
         out += _rename_findings(new, head)
@@ -1978,3 +2059,56 @@ def verify(root: release.StrPath, base_sha: str) -> list[Finding]:
         except ToolError as e:
             out.append(_error_finding(e))
     return done()
+
+
+@dataclass(frozen=True)
+class FormatResult:
+    """Outcome of `azsqlcd fmt` over table-class files under schema/."""
+
+    checked: int
+    changed: tuple[str, ...]  # relative forward-slash paths that differed from canonical NF000 form
+
+
+def format_repo(root: release.StrPath, *, check: bool = False) -> FormatResult:
+    """Format every table-class object file under schema/ to canonical NF000 form.
+
+    When check is True, writes nothing and returns the paths that would change.
+    Raises ToolError REFUSED MODEL_INVALID if any table-class file cannot be parsed.
+    """
+    base = Path(root)
+    files = read_working_tree(base)
+    checked = 0
+    changed: list[str] = []
+    updates: list[tuple[Path, str]] = []
+    for path in sorted(files):
+        if _kind(path) not in names.TABLE_CLASS_KINDS:
+            continue
+        checked += 1
+        try:
+            raw_text = files[path].decode("utf-8").removeprefix(lex.BOM)
+        except UnicodeDecodeError as e:
+            raise refused(
+                "MODEL_INVALID", f"{path}: not valid UTF-8 at byte {e.start}", path=path, line=1
+            ) from None
+        try:
+            (obj,) = parse_object_file(raw_text, path)
+        except ParseError as e:
+            raise refused(
+                "MODEL_INVALID", f"{path} line {e.line}: {e.code}: {e.message}", path=path, line=e.line
+            ) from None
+        canonical = emit.emit_object_file(obj)
+        normalised = raw_text.replace("\r\n", "\n").replace("\r", "\n")
+        if normalised != canonical or files[path].startswith(b"\xef\xbb\xbf") or b"\r" in files[path]:
+            changed.append(path)
+            updates.append((base / path, canonical))
+    if not check:
+        pid = os.getpid()
+        for idx, (target_path, canonical) in enumerate(updates):
+            tmp = target_path.parent / f".azsqlcd-fmt-{pid}-{idx}.tmp"
+            try:
+                tmp.write_bytes(canonical.encode("utf-8"))
+                os.replace(tmp, target_path)
+            except BaseException:
+                tmp.unlink(missing_ok=True)
+                raise
+    return FormatResult(checked=checked, changed=tuple(changed))

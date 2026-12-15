@@ -1,5 +1,5 @@
--- expect: UNSUPPORTED
--- says: ON PARTITIONS
+-- expect: SYNTAX
+-- says: cannot combine uniform DATA_COMPRESSION with ON PARTITIONS
 -- line: 10
 -- path: schema/tables/sales.OrderLine.sql
 CREATE TABLE [sales].[OrderLine] (
@@ -7,4 +7,4 @@ CREATE TABLE [sales].[OrderLine] (
     [OrderDate] date NOT NULL
 )
 ON [PS_OrderYear]([OrderDate])
-WITH (DATA_COMPRESSION = PAGE ON PARTITIONS (1 TO 3));
+WITH (DATA_COMPRESSION = ROW, DATA_COMPRESSION = PAGE ON PARTITIONS (1 TO 3));

@@ -35,9 +35,9 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Protocol
 
-from azsqlcd import catalog, chain, lex, lint, modules, names, plan, release, set_aside, state
+from azsqlcd import catalog, chain, lex, lint, modules, names, plan, release, security, set_aside, state
 from azsqlcd.catalog import Difference
-from azsqlcd.config import Config, out_of_scope, resolve_target
+from azsqlcd.config import SECURITY_MODE_SHARED, Config, Environment, out_of_scope, resolve_target
 from azsqlcd.errors import Exit, ToolError, failed, locked, refused, retry_safe, unknown
 from azsqlcd.model import fold
 from azsqlcd.modules import ModuleFile
@@ -524,10 +524,10 @@ def _unlock(run: _Run) -> None:
         run.db.execute(_RELEASE_LOCK)
 
 
-def _read_state(run: _Run, *, check_environment: bool = True) -> State:
+def _read_state(run: _Run, *, check_environment: bool = True, session: Session | None = None) -> State:
     """The recorded state, read under the lock, of a database that is bound to this project."""
     job = run.job
-    recorded = state.read_state(run.db)
+    recorded = state.read_state(run.db if session is None else session)
     meta = recorded.meta
     if meta.project != job.config.project.name or (check_environment and meta.environment != job.env):
         raise refused(
@@ -540,12 +540,15 @@ def _read_state(run: _Run, *, check_environment: bool = True) -> State:
     return recorded
 
 
-def _reconcile(run: _Run, recorded: State) -> None:
-    """A4: this session holds the lock, so every run row with the status running is a dead run."""
+def _reconcile(run: _Run, recorded: State) -> bool:
+    """A4: this session holds the lock, so every run row with the status running is a dead run.
+    Returns True when at least one dead run was reconciled in the database."""
     unresolved: list[state.StepRow] = []
+    reconciled = False
     for dead in recorded.open_runs:
         if dead.status != "running":
             continue
+        reconciled = True
         started = [
             step
             for step in recorded.steps
@@ -569,6 +572,7 @@ def _reconcile(run: _Run, recorded: State) -> None:
                 for step in unresolved
             ],
         )
+    return reconciled
 
 
 def _insert_run(run: _Run, **fields: Any) -> None:
@@ -598,7 +602,7 @@ def _insert_run(run: _Run, **fields: Any) -> None:
     run.started_utc = str(started)
 
 
-def _close_run(run: _Run) -> None:
+def _close_run(run: _Run, *, unlock: bool = True) -> None:
     """Set the run row to ok, and prove that the write is committed. Then exit 0 is true."""
     run.step = "close"
     run.db.execute(state.set_run_status(run.id, "ok"))
@@ -616,7 +620,8 @@ def _close_run(run: _Run) -> None:
         )
     run.ended = True
     run.step = None
-    _unlock(run)
+    if unlock:
+        _unlock(run)
 
 
 # ------------------------------------------------------------------ transaction and guard
@@ -899,18 +904,25 @@ def _refresh_sql(key: str) -> str:
     return f"EXEC sys.sp_refreshsqlmodule @name = {state.literal(names.qualified(schema, name))};"
 
 
-def _refuse_indexed_view(run: _Run, key: str) -> None:
+def _refuse_indexed_view(run: _Run, key: str, declared_indexes: Collection[str] = ()) -> None:
     """Before an ALTER of a view (a module step of a view that exists, an unbind): ALTER VIEW drops
-    every index of the view, and nothing that the tool reads back would show the loss. The plan
-    refuses an indexed view that the release alters; this is the same rule for an index that a
-    batch of this unit of work created after the plan."""
-    if names.parse_object_key(key)[0] == "VIEW" and catalog.has_index(run.db, key):
-        raise failed(
-            "INDEXED_VIEW",
-            f"{key} has an index, and the next step alters the view. ALTER VIEW drops every index of a "
-            "view, so the step was not sent",
-            object=key,
-        )
+    every index of the view. When the view file declares all live indexes (declared_indexes), the
+    runner recreates them in the same transaction; any undeclared live index is refused."""
+    if names.parse_object_key(key)[0] != "VIEW":
+        return
+    if declared_indexes:
+        live_ix = catalog.view_indexes(run.db, [key]).get(key, [])
+        declared = {fold(name) for name in declared_indexes}
+        if all(fold(ix["name"]) in declared for ix in live_ix):
+            return
+    elif not catalog.has_index(run.db, key):
+        return
+    raise failed(
+        "INDEXED_VIEW",
+        f"{key} has an index, and the next step alters the view. ALTER VIEW drops every index of a "
+        "view, so the step was not sent",
+        object=key,
+    )
 
 
 def _unbind(run: _Run, step: Step, sent: _Sent) -> None:
@@ -982,14 +994,15 @@ def _refresh(run: _Run, step: Step) -> None:
 def _send_steps(run: _Run, unit: Unit, sent: _Sent) -> None:
     """Design (d): the steps of the unit in the order of the plan, the guard after each one."""
     job = run.job
-    texts = plan.step_texts(job.bundle, unit)
+    env_vars = job.config.env[job.env].vars_map if job.env in job.config.env else {}
+    by_step = plan.step_batches(job.bundle, unit, env_vars=env_vars, env_name=job.env)
     for step in unit.steps:
         if step.kind == "readback":
             continue
         run.step = step.id
         if step.kind == "batch":
             sent.options_asserted = False  # a batch can hold a SET statement
-            _send(run, step.id, texts[step.id])
+            _send(run, step.id, by_step[step.id][0])
             sent.migrations[_have(step.migration)] = step.sha256
         elif step.kind == "deploy_module":
             # CREATE OR ALTER stores the module with the ANSI_NULLS and QUOTED_IDENTIFIER of the
@@ -998,9 +1011,13 @@ def _send_steps(run: _Run, unit: Unit, sent: _Sent) -> None:
                 _recheck_session_options(run)
                 sent.options_asserted = True
             path = _have(step.path)
-            _refuse_indexed_view(run, _have(step.object_key))
-            _send(run, step.id, texts[step.id])
-            sent.modules[_have(step.object_key)] = modules.read_module(path, job.bundle.files[path])
+            module = modules.read_module(path, job.bundle.files[path])
+            _refuse_indexed_view(run, _have(step.object_key), module.view_index_names)
+            parts = by_step[step.id]
+            _send(run, step.id, parts[0])
+            for idx, extra in enumerate(parts[1:], start=1):
+                _send(run, f"{step.id}:extra:{idx}", extra)
+            sent.modules[_have(step.object_key)] = module
         elif step.kind == "unbind":
             _unbind(run, step, sent)
         elif step.kind == "drop_module":
@@ -1074,7 +1091,7 @@ def _sweep_dependants(run: _Run, sent: _Sent) -> None:
     computed = _have(run.plan)
     before = {fold(key): set(found) for key, found in computed.dependant_findings.items()}
     planned = {fold(key) for key in computed.dependants}
-    sent_now = {fold(key) for key in sent.modules}
+    sent_now = {fold(key) for key in (*run.modules_deployed, *sent.modules)}
     tables = [touched.key for touched in computed.touched if touched.key.startswith("TABLE:")]
     made: list[str] = []
     if tables and sent.modules:
@@ -1089,7 +1106,7 @@ def _sweep_dependants(run: _Run, sent: _Sent) -> None:
         _, schema, name = names.parse_object_key(key)
         if schema is not None and fold(schema) == "dbo":
             gone.add(fold(f"UNRESOLVED {names.quote(name)}"))
-    dropped = {fold(key) for key in sent.dropped}
+    dropped = {fold(key) for key in (*run.modules_dropped, *sent.dropped)}
     removed: set[tuple[str, str]] | None = None
     for key in (*computed.dependants, *made):
         if fold(key) in dropped:
@@ -1178,6 +1195,11 @@ def _snapshot(run: _Run, hooks: TableHooks | None) -> _Snapshot:
     recorded = _have(run.recorded)
     managed = _watched(run)
     live = catalog.capture_modules(run.db, [key for key in managed if _is_module(key)])
+    managed_indexed = [key for key, row in managed.items() if key in live and "view_indexes" in row.capture]
+    if managed_indexed:
+        live_vix = catalog.view_indexes(run.db, managed_indexed)
+        for key in managed_indexed:
+            live[key] = {**live[key], "view_indexes": live_vix.get(key, [])}
     other = sorted(key for key in managed if not _is_module(key))
     drift = hooks.table_drift(run.db, recorded, other) if hooks is not None and other else {}
     return live, drift
@@ -1233,7 +1255,7 @@ def _module_problems(module: ModuleFile, capture: dict[str, Any] | None) -> list
     # the engine does not keep the verb as it was sent: CREATE OR ALTER is stored as CREATE
     definition = capture.get("definition")
     if MODULE_TEXT_READBACK and isinstance(definition, str):
-        if modules.checksum(definition.encode("utf-8")) != modules.stored_checksum(module.text):
+        if modules.checksum(definition.encode("utf-8")) != modules.stored_checksum(module.definition_text):
             problems.append("definition")
     return problems
 
@@ -1245,11 +1267,21 @@ def _read_back(
     module_keys = [key for key in step.keys if _is_module(key)]
     table_keys = [key for key in step.keys if not _is_module(key)]
     live = catalog.capture_modules(run.db, module_keys)
+    indexed_views_sent = [
+        key for key in module_keys if key in sent.modules and bool(sent.modules[key].view_indexes)
+    ]
+    live_view_ix = catalog.view_indexes(run.db, indexed_views_sent) if indexed_views_sent else {}
     problems: list[dict[str, Any]] = []
     for key in module_keys:
         if key not in sent.modules:
             raise RuntimeError(f"the plan reads back {key}, and this unit of work did not send it")
-        found = _module_problems(sent.modules[key], live.get(key))
+        mod = sent.modules[key]
+        found = _module_problems(mod, live.get(key))
+        if mod.view_indexes:
+            live_names = {fold(ix["name"]) for ix in live_view_ix.get(key, [])}
+            declared_names = {fold(name) for name in mod.view_index_names}
+            if live_names != declared_names:
+                found.append("view_indexes")
         if found:
             problems.append({"object": key, "properties": found})
     if problems:
@@ -1260,7 +1292,12 @@ def _read_back(
             f"({', '.join(first['properties'])}; {len(problems)} object(s) in all)",
             objects=problems,
         )
-    captures: Captures = {key: live[key] for key in module_keys}
+    captures: Captures = {}
+    for key in module_keys:
+        cap = dict(live[key])
+        if sent.modules[key].view_indexes:
+            cap["view_indexes"] = live_view_ix.get(key, [])
+        captures[key] = cap
     if table_keys:
         if hooks is None:
             raise RuntimeError("the plan reads back table-class objects, and this run has no table model")
@@ -1287,12 +1324,19 @@ def _object_writes(recorded: State, captures: Captures, sources: dict[str, str],
 
 
 def _finish(
-    run: _Run, unit: Unit, hooks: TableHooks | None, sent: _Sent, before: _Snapshot | None, nontx: bool
+    run: _Run,
+    unit: Unit,
+    hooks: TableHooks | None,
+    sent: _Sent,
+    before: _Snapshot | None,
+    nontx: bool,
+    *,
+    sweep_dependants: bool = True,
 ) -> None:
     """Design (e) 8 d to f after the batches: dependants, read-back, object rows, step rows, guard."""
     run_id = run.id
     run.step = "dependants"
-    if any(step.kind not in ("unscope", "not_managed") for step in unit.steps):
+    if sweep_dependants and any(step.kind not in ("unscope", "not_managed") for step in unit.steps):
         _sweep_dependants(run, sent)
     captures: Captures = {}
     readback = next((step for step in unit.steps if step.kind == "readback"), None)
@@ -1346,7 +1390,7 @@ def _applied(run: _Run, sent: _Sent) -> None:
     run.modules_dropped += sent.dropped
 
 
-def _tx_unit(run: _Run, unit: Unit, hooks: TableHooks | None) -> None:
+def _tx_unit(run: _Run, unit: Unit, hooks: TableHooks | None, *, sweep_dependants: bool = True) -> None:
     """One transaction: batches, modules, drops, refresh, read-back, state rows, COMMIT (A8, A9)."""
     sent = _Sent()
     try:
@@ -1354,7 +1398,7 @@ def _tx_unit(run: _Run, unit: Unit, hooks: TableHooks | None) -> None:
         before = _snapshot_for(run, unit, hooks)
         sent.columns = _columns_before(run)
         _send_steps(run, unit, sent)
-        _finish(run, unit, hooks, sent, before, nontx=False)
+        _finish(run, unit, hooks, sent, before, nontx=False, sweep_dependants=sweep_dependants)
         _commit(run)
     except Exception as error:
         raise _tx_failure(run, error) from error
@@ -1367,7 +1411,9 @@ def _nontx_unit(run: _Run, unit: Unit, hooks: TableHooks | None) -> None:
     if step.kind != "batch" or any(other.kind != "readback" for other in unit.steps[1:]):
         raise RuntimeError("a nontx unit of work is one batch")
     migration = _have(step.migration)
-    text = plan.step_texts(run.job.bundle, unit)[step.id]
+    job = run.job
+    env_vars = job.config.env[job.env].vars_map if job.env in job.config.env else {}
+    text = plan.step_texts(job.bundle, unit, env_vars=env_vars, env_name=job.env)[step.id]
     before = _snapshot_for(run, unit, hooks)
     run.step = step.id
     # a step row exists when resolve marked the migration not applied; a new row would be a duplicate
@@ -1397,7 +1443,87 @@ def _nontx_unit(run: _Run, unit: Unit, hooks: TableHooks | None) -> None:
     _applied(run, sent)
 
 
+def _load_security_spec(bundle: Bundle, config: Config, env: str) -> security.SecuritySpec:
+    env_vars = config.env[env].vars_map if env in config.env else {}
+    spec, findings = security.read_security_files(bundle.files, env_vars=env_vars, env_name=env)
+    errors = [f for f in findings if f.severity == security.ERROR]
+    if errors:
+        first = errors[0]
+        raise refused(
+            first.code,
+            f"{first.path} line {first.line}: {first.message}",
+            path=first.path,
+            line=first.line,
+        )
+    return spec
+
+
+def _security_unit(run: _Run, bundle: Bundle, config: Config, env: str) -> list[str]:
+    """Apply declarative security batches inside one transaction with post-apply read-back."""
+    spec = _load_security_spec(bundle, config, env)
+    live = security.read_live_security(run.db)
+    batches = security.plan_security_batches(spec, live)
+    if not batches:
+        return []
+    step_ids: list[str] = []
+    try:
+        _begin(run)
+        for idx, batch in enumerate(batches, start=1):
+            step_id = f"security:{idx}:{batch.kind}:{batch.target}"
+            run.step = step_id
+            _send(run, step_id, batch.sql)
+            _guard(run)
+            step_ids.append(step_id)
+        remaining = security.plan_security_batches(spec, security.read_live_security(run.db))
+        if remaining:
+            raise failed(
+                "READBACK_MISMATCH",
+                f"security read-back still has {len(remaining)} pending action(s) "
+                f"(first: {remaining[0].kind} {remaining[0].target})",
+                objects=[f"{b.kind}:{b.target}" for b in remaining],
+            )
+        run.db.execute(
+            state.insert_step(
+                run_id=run.id,
+                kind="resolve",
+                status="ok",
+                note=f"security r{bundle.manifest.release_seq}: {len(batches)} batch(es)",
+            )
+        )
+        _guard(run)
+        _commit(run)
+    except Exception as error:
+        raise _tx_failure(run, error) from error
+    run.steps_applied += step_ids
+    return step_ids
+
+
 # ------------------------------------------------------------------ deploy
+def _enforce_approval(environment: Environment, audit: Audit) -> None:
+    """Fail closed when [env.<name>] requires human approval or independent review (P0-3)."""
+    if not environment.require_approval:
+        return
+    approvers = [a.strip() for a in (audit.approved_by or "").split(",") if a.strip()]
+    if not approvers:
+        raise refused(
+            "APPROVAL_REQUIRED",
+            f"[env.{environment.name}] has require_approval = true, but no approver was recorded "
+            "(--approved-by is empty). Configure required reviewers on the GitHub environment "
+            "(private repositories require GitHub Enterprise for environment protection rules)",
+            environment=environment.name,
+        )
+    if environment.prevent_self_review and audit.triggering_actor:
+        actor = audit.triggering_actor.strip().casefold()
+        if actor and not any(a.casefold() != actor for a in approvers):
+            raise refused(
+                "SELF_APPROVAL_REFUSED",
+                f"[env.{environment.name}] has prevent_self_review = true, and the only recorded "
+                f"approver ({audit.approved_by}) is the triggering actor ({audit.triggering_actor}). "
+                "An independent reviewer must approve this deployment",
+                environment=environment.name,
+            )
+
+
 def deploy(
     bundle: Bundle,
     config: Config,
@@ -1413,6 +1539,7 @@ def deploy(
     tool_digest: str,
     repo_url: str | None = None,
     table_hooks: TableHooks | None = None,
+    verify_clean_plan: bool = False,
     now: Callable[[], float] = time.time,
 ) -> Report:
     """Apply one release to one target (design (e), deploy algorithm). Returns the Report of exit 0.
@@ -1463,16 +1590,19 @@ def deploy(
                 "--inline-plan is for environments without reviewers",
                 environment=env,
             )
+        _enforce_approval(environment, audit)
         _open(run)
         _lock(run, environment.applock_wait_s)
-        run.recorded = _read_state(run)
-        _reconcile(run, run.recorded)
+        plan_session = plan.ReadCache(run.db)
+        run.recorded = _read_state(run, session=plan_session)
+        if _reconcile(run, run.recorded):
+            plan_session.clear()
         computed = run.plan = plan.compute_plan(
             bundle,
             config,
             env,
             target_id,
-            run.db,
+            plan_session,
             tool_version=tool_version,
             tool_digest=tool_digest,
             repo_url=repo_url,
@@ -1523,15 +1653,241 @@ def deploy(
             plan_sha256=computed.plan_sha256,
             previous_git_sha=computed.recorded_git_sha,
         )
-        for unit in computed.units:  # none for the outcome record (A6): the run row is the record
+        object_unit_indexes = [
+            idx
+            for idx, unit in enumerate(computed.units)
+            if unit.kind != "security"
+            and any(step.kind not in ("unscope", "not_managed") for step in unit.steps)
+        ]
+        last_object_unit = object_unit_indexes[-1] if object_unit_indexes else -1
+        # none for the outcome record (A6): the run row is the record
+        for idx, unit in enumerate(computed.units):
             if unit.kind == "nontx":
                 _nontx_unit(run, unit, table_hooks)
+            elif unit.kind == "security":
+                if config.security.mode != SECURITY_MODE_SHARED:
+                    raise refused(
+                        "SECURITY_MODE_MISMATCH",
+                        "security unit cannot run in normal deploy when [security] mode is not "
+                        "'shared_deploy_identity'; use azsqlcd deploy --security",
+                    )
+                _security_unit(run, bundle, config, env)
             else:
-                _tx_unit(run, unit, table_hooks)
-        _close_run(run)
+                _tx_unit(run, unit, table_hooks, sweep_dependants=(idx == last_object_unit))
+        # Execution completeness invariant: never record success if a planned step did not run.
+        planned_modules = {
+            fold(step.object_key)
+            for unit in computed.units
+            for step in unit.steps
+            if step.kind == "deploy_module" and step.object_key is not None
+        }
+        planned_drops = {
+            fold(step.object_key)
+            for unit in computed.units
+            for step in unit.steps
+            if step.kind == "drop_module" and step.object_key is not None
+        }
+        planned_batches = {step.id for unit in computed.units for step in unit.steps if step.kind == "batch"}
+        deployed_set = {fold(k) for k in run.modules_deployed}
+        dropped_set = {fold(k) for k in run.modules_dropped}
+        applied_set = set(run.steps_applied)
+        missing_exec = (
+            sorted(planned_modules - deployed_set)
+            + sorted(planned_drops - dropped_set)
+            + sorted(planned_batches - applied_set)
+        )
+        if missing_exec:
+            raise unknown(
+                "TOOL_DEFECT_AFTER_DISPATCH",
+                f"deploy completeness check failed: {len(missing_exec)} planned item(s) were not executed "
+                f"(first: {missing_exec[0]}). Run azsqlcd plan and inspect database state",
+                objects=missing_exec,
+            )
+        if verify_clean_plan and computed.units:
+            _close_run(run, unlock=False)
+            run.step = "verify_clean"
+            try:
+                post_plan = plan.compute_plan(
+                    bundle,
+                    config,
+                    env,
+                    target_id,
+                    run.db,
+                    tool_version=tool_version,
+                    tool_digest=tool_digest,
+                    repo_url=repo_url,
+                    table_hooks=table_hooks,
+                    lock_held=True,
+                )
+            except ToolError as err:
+                run.ended = False
+                raise unknown(
+                    "POST_DEPLOY_NOT_CLEAN",
+                    f"post-deploy clean-plan verification failed after run {run.run_id} committed: "
+                    f"fresh plan raised {err.reason_code}: {err.message}. "
+                    "Inspect the database before promoting",
+                    run_id=run.run_id,
+                    post_error=err.reason_code,
+                ) from err
+            if post_plan.outcome != plan.NOOP or post_plan.pending:
+                run.ended = False
+                raise unknown(
+                    "POST_DEPLOY_NOT_CLEAN",
+                    f"post-deploy clean-plan verification failed: after run {run.run_id} committed, "
+                    f"a fresh plan still reports outcome={post_plan.outcome} "
+                    f"(pending={post_plan.pending}, units={len(post_plan.units)}). "
+                    "Inspect the database before promoting",
+                    run_id=run.run_id,
+                    post_outcome=post_plan.outcome,
+                    post_pending=post_plan.pending,
+                    post_units=len(post_plan.units),
+                )
+            run.step = None
+            _unlock(run)
+        else:
+            _close_run(run)
         run.message = (
             f"release r{seq} is recorded as run {run.run_id}: {len(run.steps_applied)} plan step(s) applied, "
             f"{len(run.modules_deployed)} module(s) deployed, {len(run.modules_dropped)} dropped"
+        )
+
+    return _command(run, body)
+
+
+def deploy_security(
+    bundle: Bundle,
+    config: Config,
+    env: str,
+    target_id: str,
+    *,
+    expect_plan: Plan | None = None,
+    inline_plan: bool = False,
+    session_factory: SessionFactory,
+    token_provider: Credential,
+    audit: Audit,
+    tool_version: str,
+    tool_digest: str,
+    now: Callable[[], float] = time.time,
+) -> Report:
+    """Apply declarative security files under schema/security/ with the security identity.
+
+    Uses command 'resolve' in azsqlcd.run so STATE_VERSION=1 constraints are respected and
+    recorded_release_seq is never advanced ahead of schema/migration deploys. Enforces:
+      - release monotonicity (refuses SECURITY_STALE_RELEASE when release_seq < recorded_release_seq);
+      - schema ordering (refuses SECURITY_SCHEMA_PENDING when release_seq > recorded_release_seq
+        and the release still has pending migrations, module changes or drops);
+      - approved security plan hash under the deploy lock on gated environments (SECURITY_PLAN_REQUIRED,
+        STALE_PLAN);
+      - fail-closed approval checks when require_approval = true (APPROVAL_REQUIRED, SELF_APPROVAL_REFUSED).
+    """
+    job = _Job(
+        "resolve",
+        bundle,
+        config,
+        env,
+        target_id,
+        session_factory,
+        token_provider,
+        audit,
+        tool_version,
+        tool_digest,
+        now,
+    )
+    run = _Run(job)
+
+    def body() -> None:
+        if not config.security.enabled:
+            raise refused(
+                "SECURITY_DISABLED",
+                "[security] enabled is false in azsqlcd.toml; enable [security] before running "
+                "deploy --security",
+            )
+        environment, _ = resolve_target(config, env, target_id)
+        if inline_plan and environment.gated:
+            raise refused(
+                "INLINE_PLAN_GATED",
+                f"[env.{env}] is gated: deploy --security needs the approved plan (--expect-plan-file). "
+                "--inline-plan is for environments without reviewers",
+                environment=env,
+            )
+        if environment.gated and expect_plan is None:
+            raise refused(
+                "SECURITY_PLAN_REQUIRED",
+                f"[env.{env}] is gated: deploy --security requires --expect-plan-file pointing to the "
+                "approved plan.json so the security plan hash is verified under the deploy lock",
+                environment=env,
+            )
+        _enforce_approval(environment, audit)
+        spec = _load_security_spec(bundle, config, env)
+        _open(run)
+        _lock(run, environment.applock_wait_s)
+        recorded = _read_state(run)
+        run.recorded = recorded
+        if (recorded.meta.project, recorded.meta.environment) != (config.project.name, env):
+            raise refused(
+                "FENCE_META_MISMATCH",
+                f"this database is bound to project {recorded.meta.project!r}, environment "
+                f"{recorded.meta.environment!r}; this deploy is for {config.project.name!r}, {env!r}",
+                project=recorded.meta.project,
+                environment=recorded.meta.environment,
+            )
+        seq = bundle.manifest.release_seq
+        manifest_digest = release.digest(bundle.manifest)
+        if seq < recorded.recorded_release_seq:
+            raise refused(
+                "SECURITY_STALE_RELEASE",
+                f"this database already records release r{recorded.recorded_release_seq}; security from "
+                f"older release r{seq} cannot be applied",
+                release_seq=seq,
+                recorded_release_seq=recorded.recorded_release_seq,
+            )
+        if seq > recorded.recorded_release_seq:
+            scoped = plan.scoped_state(recorded, config.scope)
+            aside = set_aside.read(run.db, config, scoped)
+            work, _, _, _, _ = plan.environment_work(bundle, config, env, scoped, aside, None)
+            if work.pending or work.module_changes or work.drops:
+                raise refused(
+                    "SECURITY_SCHEMA_PENDING",
+                    f"release r{seq} still has pending schema work on this database (recorded "
+                    f"r{recorded.recorded_release_seq}); run schema deploy before deploy --security",
+                    release_seq=seq,
+                    recorded_release_seq=recorded.recorded_release_seq,
+                )
+        batches = security.plan_security_batches(spec, security.read_live_security(run.db))
+        sec_plan_sha = security.security_plan_sha256(batches) if batches else None
+        if expect_plan is not None:
+            if (
+                expect_plan.manifest_digest != manifest_digest
+                or expect_plan.environment != env
+                or expect_plan.target_id != target_id
+                or expect_plan.security_plan_sha256 != sec_plan_sha
+            ):
+                raise refused(
+                    "STALE_PLAN",
+                    f"the security plan computed under the lock has hash {sec_plan_sha}; the approved "
+                    f"plan has {expect_plan.security_plan_sha256} (release r{expect_plan.release_seq}). "
+                    "The database or security files changed after the plan job. Nothing was executed; "
+                    "start again from the plan job",
+                    expected=expect_plan.security_plan_sha256,
+                    computed=sec_plan_sha,
+                )
+        if not batches or sec_plan_sha is None:
+            run.message = f"security for r{seq} already matches declared files; nothing was sent"
+            _unlock(run)
+            return
+        _insert_run(
+            run,
+            release_seq=recorded.recorded_release_seq,
+            git_sha=recorded.recorded_git_sha or bundle.manifest.commit,
+            manifest_sha256=manifest_digest,
+            plan_sha256=sec_plan_sha,
+            previous_git_sha=recorded.recorded_git_sha,
+            note=f"security deploy r{seq}",
+        )
+        applied = _security_unit(run, bundle, config, env)
+        _close_run(run)
+        run.message = (
+            f"security for r{seq} applied in run {run.run_id}: {len(applied)} batch(es) executed and verified"
         )
 
     return _command(run, body)
@@ -1769,7 +2125,9 @@ def mark_applied(
 
     For a nontx step with the status started or unknown: the step becomes ok. When its batch is
     the one statement of an index or key build, the catalog must show the index and no open
-    resumable build of it (RESOLVE_NOT_APPLICABLE otherwise). For the next
+    resumable build of it (RESOLVE_NOT_APPLICABLE otherwise). With table_hooks (table_model = true),
+    the tables touched by the migration are also read back against the model after it and their
+    captures are updated unless force_no_readback is True (A16). For the next
     pending transactional migration of the bundle: a step row is written. Then table_hooks reads
     the tables of the migration back against the model after it and their captures are recorded;
     without table_hooks, or to skip the read-back, force_no_readback is required (READBACK_REQUIRED).
@@ -1814,8 +2172,34 @@ def mark_applied(
                         index_rows=present,
                         resumable_rows=resumable,
                     )
+            nontx_captures: Captures = {}
+            if table_hooks is not None and not force_no_readback:
+                data = bundle.files.get(f"migrations/{migration}")
+                if data is None:
+                    raise refused(
+                        "READBACK_NOT_COMPUTABLE",
+                        f"this release does not hold migrations/{migration}, so the tool cannot read back "
+                        "its table captures. Use the release that holds the migration, or check the "
+                        "database by hand and give --force-no-readback",
+                        migration=migration,
+                    )
+                try:
+                    text = data.decode("utf-8")
+                except UnicodeDecodeError:
+                    raise refused(
+                        "MIGRATION_INVALID",
+                        f"migrations/{migration} is not UTF-8",
+                        path=f"migrations/{migration}",
+                    ) from None
+                parsed = chain.parse_migration(text, migration)
+                only = plan.Work(outcome=plan.WORK, applied=(), pending=(parsed,))
+                keys = sorted(table_hooks.touched_table_objects(only))
+                if keys:
+                    nontx_captures = table_hooks.read_back(session, bundle, keys, migration)
+            suffix = ", no read-back" if force_no_readback else ""
             return lambda run_id: [
-                state.set_step_status(migration, "ok", note=f"marked applied by run {run_id}")
+                *_object_writes(recorded, nontx_captures, {}, run_id),
+                state.set_step_status(migration, "ok", note=f"marked applied by run {run_id}{suffix}"),
             ]
         # a migration that later ones ran past while it was parked is no hole; one still parked is not
         # pending: --unpark it first
@@ -1933,11 +2317,13 @@ def mark_not_applied(
     audit: Audit,
     tool_version: str,
     tool_digest: str,
+    force_no_readback: bool = False,
     now: Callable[[], float] = time.time,
 ) -> Report:
     """resolve --mark-not-applied: a nontx step with the status started or unknown becomes not_applied.
 
-    Only when the catalog proves it: the index that the migration builds is absent, and
+    Unless force_no_readback is True (with mandatory reason after manual DBA inspection), the
+    catalog must prove absence: the index that the migration builds is absent, and
     sys.index_resumable_operations holds no row for it (NOT_PROVEN_ABSENT otherwise, also for a
     batch whose target the tool cannot read, and for every batch that is not the one statement
     of an index build: a raw or data batch, or a batch with a second statement). The next deploy
@@ -1962,30 +2348,35 @@ def mark_not_applied(
             raise _not_applicable(
                 f"{migration} is not a nontx step with the status started or unknown", migration=migration
             )
-        target = _built_sub_object(bundle, migration)
-        if target is None:
-            raise refused(
-                "NOT_PROVEN_ABSENT",
-                f"the tool cannot read which index {migration} builds (this release must hold the "
-                "file, and its batch must be CREATE INDEX or ADD CONSTRAINT ... PRIMARY KEY | UNIQUE), "
-                "so it cannot prove that nothing of it remains",
-                migration=migration,
-            )
-        schema, table, name = target
-        present, resumable = _sub_object_rows(session, target)
-        if (present, resumable) != (0, 0):
-            sub_object = f"{names.qualified(schema, table)}.{names.quote(name)}"
-            raise refused(
-                "NOT_PROVEN_ABSENT",
-                f"{sub_object} exists, or sys.index_resumable_operations holds a build of it "
-                f"(index rows {present}, resumable rows {resumable}). Finish or abort the build by hand; "
-                "when the index exists use --mark-applied",
-                object=sub_object,
-                index_rows=present,
-                resumable_rows=resumable,
-            )
+        if not force_no_readback:
+            target = _built_sub_object(bundle, migration)
+            if target is None:
+                raise refused(
+                    "NOT_PROVEN_ABSENT",
+                    f"the tool cannot read which index {migration} builds (this release must hold the "
+                    "file, and its batch must be CREATE INDEX or ADD CONSTRAINT ... PRIMARY KEY | UNIQUE), "
+                    "so it cannot prove that nothing of it remains. Inspect the database by hand, then "
+                    "give --force-no-readback if nothing of it remains",
+                    migration=migration,
+                )
+            schema, table, name = target
+            present, resumable = _sub_object_rows(session, target)
+            if (present, resumable) != (0, 0):
+                sub_object = f"{names.qualified(schema, table)}.{names.quote(name)}"
+                raise refused(
+                    "NOT_PROVEN_ABSENT",
+                    f"{sub_object} exists, or sys.index_resumable_operations holds a build of it "
+                    f"(index rows {present}, resumable rows {resumable}). Finish or abort the build by hand; "
+                    "when the index exists use --mark-applied",
+                    object=sub_object,
+                    index_rows=present,
+                    resumable_rows=resumable,
+                )
+        suffix = ", no read-back" if force_no_readback else ""
         return lambda run_id: [
-            state.set_step_status(migration, "not_applied", note=f"marked not applied by run {run_id}")
+            state.set_step_status(
+                migration, "not_applied", note=f"marked not applied by run {run_id}{suffix}"
+            )
         ]
 
     return _resolve(job, "mark-not-applied", migration, confirm_database, reason, prepare)

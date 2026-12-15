@@ -728,13 +728,12 @@ def test_a_hand_written_drop_of_the_clustered_index_needs_long_lock_and_one_of_a
     assert "drops no clustered index or key" in the(found, "PRF003").message
 
 
-def test_a_partition_function_or_scheme_in_a_model_batch_is_refused_by_lint_and_by_the_parser(tmp_path: Path):
+def test_an_unmodelled_partition_move_in_a_model_batch_is_refused_by_lint_and_by_the_parser(tmp_path: Path):
     repo = start(tmp_path)
-    scheme = "CREATE PARTITION SCHEME [PS_OrderYear] AS PARTITION [PF_OrderYear] ALL TO ([PRIMARY]);\nGO\n"
-    R.put(repo, one("0001__x.sql", scheme))
+    move = "ALTER TABLE [sales].[OrderLine] DROP CONSTRAINT [PK] WITH (MOVE TO [PRIMARY]);\nGO\n"
+    R.put(repo, one("0001__x.sql", move))
     assert errors(check(repo)) == [
-        ("MODEL_STATEMENT", "migrations/0001__x.sql", 3),
-        ("UNSUPPORTED", "migrations/0001__x.sql", 3),
+        ("SYNTAX", "migrations/0001__x.sql", 3),
     ]
 
 

@@ -1,0 +1,5 @@
+{
+  "class": "SplitPartitionFunction",
+  "name": "PF_OrderYear",
+  "boundary": {"class": "Expression", "tokens": ["'2027-01-01'"]}
+}

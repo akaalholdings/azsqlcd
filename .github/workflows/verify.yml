@@ -11,6 +11,12 @@ on:
         description: JSON. Use a hosted runner. Never a runner that can reach a database.
         type: string
         default: '"ubuntu-latest"'
+      sqlproj:
+        description: >-
+          Optional relative path to a Microsoft SQL Database Project (.sqlproj) for independent
+          offline DacFx compiler validation (`dotnet build`). Empty = skipped.
+        type: string
+        default: ''
 
 permissions: {}
 
@@ -24,7 +30,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: akaalholdings/azsqlcd@v0.3.0
+      - uses: akaalholdings/azsqlcd@v1.0.0
         with:
           args: |
             verify
@@ -32,3 +38,25 @@ jobs:
             ${{ github.event.pull_request.base.sha }}
             --ci
             github
+      - id: sqlproj
+        name: Validate with Microsoft SQL Projects (.sqlproj)
+        if: ${{ inputs.sqlproj != '' }}
+        shell: bash
+        env:
+          SQLPROJ: ${{ inputs.sqlproj }}
+        run: |
+          set -euo pipefail
+          case "$SQLPROJ" in
+            /*|*..*|*\\*)
+              echo "::error::input sqlproj must be a safe relative path without '..' or backslashes"
+              exit 1 ;;
+            *.sqlproj) ;;
+            *)
+              echo "::error::input sqlproj must end with .sqlproj"
+              exit 1 ;;
+          esac
+          if [ ! -f "$SQLPROJ" ]; then
+            echo "::error::sqlproj file not found: $SQLPROJ"
+            exit 1
+          fi
+          dotnet build "$SQLPROJ" -p:NetCoreBuild=true --nologo

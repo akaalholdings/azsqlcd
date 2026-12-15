@@ -29,13 +29,24 @@ from azsqlcd.lex import split_batches
 from azsqlcd.model import (
     AddColumn,
     AddConstraint,
+    AddExtendedProperty,
     AlterColumn,
     AlterColumnProperty,
+    AlterConstraintState,
+    AlterExternalDataSource,
+    AlterIndexState,
+    AlterPartitionSchemeNextUsed,
     AlterSequence,
+    AlterTriggerState,
     Check,
     Column,
     Constraint,
+    CreateExternalDataSource,
+    CreateExternalFileFormat,
+    CreateExternalTable,
     CreateIndex,
+    CreatePartitionFunction,
+    CreatePartitionScheme,
     CreateSchema,
     CreateSequence,
     CreateSynonym,
@@ -44,7 +55,13 @@ from azsqlcd.model import (
     DefaultConstraint,
     DropColumn,
     DropConstraint,
+    DropExtendedProperty,
+    DropExternalDataSource,
+    DropExternalFileFormat,
+    DropExternalTable,
     DropIndex,
+    DropPartitionFunction,
+    DropPartitionScheme,
     DropSchema,
     DropSequence,
     DropSynonym,
@@ -53,14 +70,19 @@ from azsqlcd.model import (
     Expression,
     ForeignKey,
     Index,
+    MergePartitionFunction,
     Model,
     Operation,
     PrimaryKey,
     RebuildTable,
     Rename,
+    SetChangeTracking,
     SetSystemVersioning,
+    SplitPartitionFunction,
+    SwitchPartition,
     Table,
     Unique,
+    UpdateExtendedProperty,
     fold,
 )
 from azsqlcd.parse import ParseError, parse_statement
@@ -142,19 +164,34 @@ def test_every_refusal_code_has_a_fixture():
     assert recorded == set(REFUSALS)
 
 
+# Runtime / operational DDL statements hand-written in migrations rather than generated from a diff.
+NON_DIFF_OPERATIONS = frozenset(
+    {
+        SwitchPartition,
+        AlterPartitionSchemeNextUsed,
+        AlterConstraintState,
+        AlterTriggerState,
+        AlterIndexState,
+    }
+)
+
+
 def test_every_operation_class_is_generated_by_some_fixture():
     generated = {type(op) for case in ACCEPTED for op in diff(*models(case))}
-    assert generated == set(typing.get_args(Operation))
+    assert generated == set(typing.get_args(Operation)) - NON_DIFF_OPERATIONS
 
 
 # The order of design (b), generation step 2, written once more and independently of diff.py:
 # renames; drop FKs; drop CHECK/DEFAULT, indexes, PK/UNIQUE; drop columns; drop tables; create
-# schemas, types, sequences; create tables; add columns; alter columns; add PK/UNIQUE; create
-# indexes; add CHECK/DEFAULT; add FKs; synonyms; drop sequences, types. DROP SCHEMA is last.
+# schemas, partition/external prerequisites, types, sequences; create tables; add columns; alter
+# columns; add PK/UNIQUE; create indexes; add CHECK/DEFAULT; add FKs / external tables; synonyms;
+# drop sequences, types, partition/external prerequisites. DROP SCHEMA is last.
 def design_step(op: Operation, before: Model) -> int:
     match op:
-        case Rename():
+        case Rename() | DropExtendedProperty():
             return 1
+        case SetChangeTracking():
+            return 1 if not op.enabled else 10
         case DropConstraint():
             table = before[f"TABLE:[{op.schema}].[{op.table}]"]
             assert isinstance(table, Table)
@@ -164,15 +201,35 @@ def design_step(op: Operation, before: Model) -> int:
             return 3
         case DropColumn():
             return 4
-        case DropTable() | SetSystemVersioning():
+        case DropTable() | DropExternalTable() | SetSystemVersioning():
             return 5  # versioning goes off directly before the DROP TABLE of a temporal table
-        case CreateSchema() | CreateType() | CreateSequence() | AlterSequence():
+        case (
+            CreateSchema()
+            | CreatePartitionFunction()
+            | CreatePartitionScheme()
+            | SplitPartitionFunction()
+            | MergePartitionFunction()
+            | AlterPartitionSchemeNextUsed()
+            | CreateExternalDataSource()
+            | AlterExternalDataSource()
+            | CreateExternalFileFormat()
+            | CreateType()
+            | CreateSequence()
+            | AlterSequence()
+        ):
             return 6
         case CreateTable():
             return 7
         case AddColumn():
             return 8
-        case AlterColumnProperty() | RebuildTable():
+        case (
+            AlterColumnProperty()
+            | RebuildTable()
+            | SwitchPartition()
+            | AlterConstraintState()
+            | AlterTriggerState()
+            | AlterIndexState()
+        ):
             return 9  # DROP of a property before the ALTER of the column, ADD after it; then REBUILD
         case AlterColumn() | masking.MaskColumn() | masking.UnmaskColumn():
             return 9  # ADD MASKED and DROP MASKED are ALTER COLUMN statements, around the ALTER of the column
@@ -183,9 +240,18 @@ def design_step(op: Operation, before: Model) -> int:
             return 12 if isinstance(constraint, Check | DefaultConstraint) else 13
         case CreateIndex():
             return 11
-        case DropSynonym() | CreateSynonym():
+        case CreateExternalTable():
+            return 13
+        case DropSynonym() | CreateSynonym() | UpdateExtendedProperty() | AddExtendedProperty():
             return 14
-        case DropSequence() | DropType():
+        case (
+            DropSequence()
+            | DropType()
+            | DropPartitionScheme()
+            | DropPartitionFunction()
+            | DropExternalFileFormat()
+            | DropExternalDataSource()
+        ):
             return 15
         case DropSchema():
             return 16
@@ -451,7 +517,7 @@ def test_a_refusal_names_an_object_of_the_pair_and_carries_the_hand_write_hint(c
 
 def test_every_refusal_of_one_comparison_is_collected():
     codes = [code for code, _ in refusals_of(*models("refuse_collects_every_refusal"))]
-    assert len(codes) == 11
+    assert len(codes) == 15
     assert set(codes) == set(REFUSALS) - {"RENAME_INVALID", "ORDER_BLOCKED"}
 
 

@@ -46,7 +46,7 @@ from typing import TYPE_CHECKING, Any
 from azsqlcd import catalog, catalog_tables, chain, diff, emit, names, not_managed, state
 from azsqlcd.catalog import Difference
 from azsqlcd.catalog_tables import SystemNamed, Unsupported, project_options
-from azsqlcd.config import Config, Scope, in_scope
+from azsqlcd.config import Config, Scope, in_scope, resolve_env_vars
 from azsqlcd.errors import ToolError, failed, refused
 from azsqlcd.lex import BOM, LexError, significant, tokenize
 from azsqlcd.model import (
@@ -57,23 +57,30 @@ from azsqlcd.model import (
     Check,
     Column,
     Constraint,
+    CreateExternalDataSource,
+    CreateExternalFileFormat,
+    CreateExternalTable,
     CreateIndex,
+    CreatePartitionFunction,
+    CreatePartitionScheme,
     CreateSchema,
     CreateSequence,
     CreateSynonym,
     CreateTable,
     CreateType,
+    DatabaseObject,
     DropColumn,
     DropConstraint,
     DropTable,
+    ExternalTable,
     ForeignKey,
     Model,
     ModelObject,
     Operation,
     Partition,
+    PartitionScheme,
     PrimaryKey,
     Rename,
-    Schema,
     Sequence,
     Table,
     TableType,
@@ -98,7 +105,12 @@ type Captures = dict[str, dict[str, Any] | None]  # as runner.Captures: None = t
 
 
 # ------------------------------------------------------------------ the release
-def head_model(files: Mapping[str, bytes]) -> Model:
+def head_model(
+    files: Mapping[str, bytes],
+    *,
+    env_vars: Mapping[str, str] | None = None,
+    env_name: str = "",
+) -> Model:
     """The model of the table-class object files of a release. ToolError REFUSED MODEL_INVALID."""
     objects: list[ModelObject] = []
     for path in sorted(files):
@@ -109,7 +121,10 @@ def head_model(files: Mapping[str, bytes]) -> Model:
         if kind not in names.TABLE_CLASS_KINDS:
             continue
         try:
-            objects += parse_object_file(files[path].decode("utf-8").removeprefix(BOM), path)
+            text = files[path].decode("utf-8").removeprefix(BOM)
+            if env_vars is not None:
+                text = resolve_env_vars(text, env_vars, env_name=env_name, where=path)
+            objects += parse_object_file(text, path)
         except UnicodeDecodeError:
             raise refused("MODEL_INVALID", f"{path} is not valid UTF-8", path=path) from None
         except ParseError as e:
@@ -123,19 +138,37 @@ def head_model(files: Mapping[str, bytes]) -> Model:
         ) from None
 
 
-def _operation(migration: chain.Migration, batch: chain.MigrationBatch) -> Operation:
+def _operation(
+    migration: chain.Migration,
+    batch: chain.MigrationBatch,
+    *,
+    env_vars: Mapping[str, str] | None = None,
+    env_name: str = "",
+) -> Operation:
     """The operation of one model batch. ToolError REFUSED MIGRATION_INVALID."""
+    text = batch.text
+    if env_vars is not None:
+        text = resolve_env_vars(text, env_vars, env_name=env_name, where=f"migrations/{migration.file}")
     try:
-        return parse_statement(batch.text)
+        return parse_statement(text)
     except ParseError as e:
         line = batch.first_line + e.line - 1
         message = f"{migration.file} line {line}: {e.code}: {e.message}"
         raise refused("MIGRATION_INVALID", message, file=migration.file, line=line) from None
 
 
-def _operations(migration: chain.Migration) -> list[Operation]:
+def _operations(
+    migration: chain.Migration,
+    *,
+    env_vars: Mapping[str, str] | None = None,
+    env_name: str = "",
+) -> list[Operation]:
     """The operations of the model batches of a migration. Data and raw batches are not modelled."""
-    return [_operation(migration, batch) for batch in migration.batches if batch.kind == "model"]
+    return [
+        _operation(migration, batch, env_vars=env_vars, env_name=env_name)
+        for batch in migration.batches
+        if batch.kind == "model"
+    ]
 
 
 def _schemes_named(op: Operation) -> list[str]:
@@ -422,12 +455,14 @@ class Hooks:
     model is the head model: the table-class files of the bundle.
     """
 
-    def __init__(self, bundle: Bundle, config: Config) -> None:
+    def __init__(self, bundle: Bundle, config: Config, *, env: str | None = None) -> None:
         if not config.project.table_model:
             raise ValueError("table hooks are for a project with table_model = true")
         self._bundle = bundle
         self._scope = config.scope
-        self.model = head_model(bundle.files)
+        self._env = env
+        self._env_vars = config.env[env].vars_map if env is not None and env in config.env else None
+        self.model = head_model(bundle.files, env_vars=self._env_vars, env_name=env or "")
         # A36: the dependant reads of one plan, kept while the session and the Work are the same
         # objects. compute_plan builds a new Work for each plan, so a new plan reads again
         self._reads_of: tuple[Session, Work] | None = None
@@ -438,6 +473,9 @@ class Hooks:
             if self._scope is not None and self._scope.not_managed
             else frozenset()
         )
+
+    def _ops(self, migration: chain.Migration) -> list[Operation]:
+        return _operations(migration, env_vars=self._env_vars, env_name=self._env or "")
 
     def manages(self, key: str, scope: Scope | None) -> bool:
         """The scope manages the object of this key of the model. With [env.<name>] not_managed, a
@@ -480,12 +518,22 @@ class Hooks:
 
     def touched_table_objects(self, work: Work) -> Collection[str]:
         """Keys of the table-class objects that the pending migrations create, alter or drop."""
-        return self._touched(op for migration in work.pending for op in _operations(migration))
+        keys = list(self._touched(op for migration in work.pending for op in self._ops(migration)))
+        seen = {fold(k) for k in keys}
+        for migration in work.pending:
+            for batch in migration.batches:
+                if batch.kind == "ddl":
+                    for key in batch.updates:
+                        resolved = self.model[key].key if key in self.model else key
+                        if fold(resolved) not in seen:
+                            seen.add(fold(resolved))
+                            keys.append(resolved)
+        return keys
 
     def _targets(self, work: Work) -> list[_Target]:
         found: dict[tuple[str, str], _Target] = {}
         for migration in work.pending:
-            for op in _operations(migration):
+            for op in self._ops(migration):
                 match op:
                     case DropTable():
                         target = _Target(_table_key(op.schema, op.name), None)
@@ -514,10 +562,24 @@ class Hooks:
         managed = {fold(key) for key in _managed(state)}
         created: set[str] = set()
         for migration in (*work.pending, *work.set_aside):
-            for op in _operations(migration):
+            for batch in migration.batches:
+                if batch.kind == "ddl":
+                    for key in batch.updates:
+                        created.add(fold(key))
+            for op in self._ops(migration):
                 match op:
                     case CreateSchema():
                         created.add(fold(op.schema.key))
+                    case CreatePartitionFunction():
+                        created.add(fold(op.function.key))
+                    case CreatePartitionScheme():
+                        created.add(fold(op.scheme.key))
+                    case CreateExternalDataSource():
+                        created.add(fold(op.source.key))
+                    case CreateExternalFileFormat():
+                        created.add(fold(op.file_format.key))
+                    case CreateExternalTable():
+                        created.add(fold(op.table.key))
                     case CreateType():
                         created.add(fold(op.type.key))
                     case CreateSequence():
@@ -562,7 +624,7 @@ class Hooks:
                 if entry.withdrawn or done.file in applied:
                     continue
                 data = files[f"migrations/{entry.file}"]
-                for op in _operations(chain.parse_migration(data.decode("utf-8"), entry.file)):
+                for op in self._ops(chain.parse_migration(data.decode("utf-8"), entry.file)):
                     match op:
                         case DropConstraint():
                             found.add((fold(op.schema), fold(op.name)))
@@ -573,6 +635,30 @@ class Hooks:
         except (KeyError, ToolError, ValueError):
             return None
         return found
+
+    def _needs_extended(self, keys: Collection[str], recorded: State | None = None) -> bool:
+        for key in keys:
+            obj = self.model.get(key)
+            if obj is not None:
+                if isinstance(obj, Table) and obj.change_tracking is not None:
+                    return True
+                if getattr(obj, "extended_properties", ()):
+                    return True
+                if obj.kind in (
+                    "PARTITION_FUNCTION",
+                    "PARTITION_SCHEME",
+                    "EXTERNAL_DATA_SOURCE",
+                    "EXTERNAL_FILE_FORMAT",
+                    "EXTERNAL_TABLE",
+                ):
+                    return True
+            if recorded is not None:
+                row = next((r for k, r in recorded.objects.items() if fold(k) == fold(key)), None)
+                if row is not None and (
+                    "change_tracking" in row.capture or "extended_properties" in row.capture
+                ):
+                    return True
+        return False
 
     def table_drift(
         self, session: Session, state: State, keys: Collection[str]
@@ -592,7 +678,7 @@ class Hooks:
         """
         if not keys:
             return {}
-        found = catalog_tables.read_model(session, keys)
+        found = catalog_tables.read_model(session, keys, include_extended=self._needs_extended(keys, state))
         live = {fold(key): capture for key, capture in found.captures.items()}
         outside = {fold(item.object_key) for item in found.unsupported}
         engine_named: dict[str, list[SystemNamed]] = defaultdict(list)
@@ -649,7 +735,11 @@ class Hooks:
                 if batch.kind != "model":
                     created |= {fold(name) for name in _schemes_created(batch.text)}
                     continue
-                for scheme in _schemes_named(_operation(migration, batch)):
+                op = _operation(migration, batch, env_vars=self._env_vars, env_name=self._env or "")
+                if isinstance(op, CreatePartitionScheme):
+                    created.add(fold(op.scheme.name))
+                    continue
+                for scheme in _schemes_named(op):
                     if fold(scheme) not in created:
                         named.setdefault(fold(scheme), scheme)
         if not named:
@@ -834,7 +924,7 @@ class Hooks:
         types: set[tuple[str, str]] = set()
         schemas: set[str] = set()
         for migration in work.pending:
-            for op in _operations(migration):
+            for op in self._ops(migration):
                 match op:
                     case CreateIndex():
                         indexes.add((op.schema, op.table, op.index.name))
@@ -851,6 +941,8 @@ class Hooks:
                         used = [c.name for c in table.constraints]
                         used += [c.default.name for c in table.columns if c.default is not None]
                         objects |= {(table.schema, name) for name in (table.name, *used) if name}
+                    case CreateExternalTable():
+                        objects.add((op.table.schema, op.table.name))
                     case CreateSequence():
                         objects.add((op.sequence.schema, op.sequence.name))
                     case CreateSynonym():
@@ -868,7 +960,8 @@ class Hooks:
         for key, row in _managed(state).items():
             kind, schema, name = names.parse_object_key(key)
             if schema is None:
-                recorded.add(fold(f"SCHEMA {names.quote(name)}"))
+                if kind == "SCHEMA":
+                    recorded.add(fold(f"SCHEMA {names.quote(name)}"))
                 continue
             recorded.add(fold(f"{'TYPE' if kind == 'TYPE' else 'OBJECT'} {names.qualified(schema, name)}"))
             if kind == "TABLE":
@@ -900,7 +993,7 @@ class Hooks:
             if data is None:
                 raise not_computable(f"the release does not hold the file of {file}", later=file)
             try:
-                touched = self._touched(_operations(chain.parse_migration(data.decode("utf-8"), file)))
+                touched = self._touched(self._ops(chain.parse_migration(data.decode("utf-8"), file)))
             except ToolError as e:
                 raise not_computable(f"{file} cannot be read: {e.message}", later=file) from None
             again = sorted(key for key in touched if fold(key) in asked)
@@ -928,7 +1021,7 @@ class Hooks:
             raise ValueError("read_back was given another release than the one of these hooks")
         if through is not None:
             self._refuse_later_changes(keys, through)
-        found = catalog_tables.read_model(session, keys)
+        found = catalog_tables.read_model(session, keys, include_extended=self._needs_extended(keys))
         live_captures = {fold(key): capture for key, capture in found.captures.items()}
         outside = {fold(item.object_key): item for item in found.unsupported}
         engine_named: dict[str, list[str]] = defaultdict(list)
@@ -1025,13 +1118,20 @@ class TableExport:
 
 def _needs(obj: ModelObject) -> list[str]:
     """Keys of the objects without which the file of obj does not fit into a model."""
-    if isinstance(obj, Schema):
+    if isinstance(obj, PartitionScheme):
+        return [names.object_key("PARTITION_FUNCTION", None, obj.function)]
+    if isinstance(obj, DatabaseObject):
         return []
     found = [] if fold(obj.schema) == "dbo" else [names.object_key("SCHEMA", None, obj.schema)]
     types = [obj.type] if isinstance(obj, Sequence) else []
     if isinstance(obj, Table | TableType):
         types = [c.type for c in obj.columns if c.type is not None]
         found += [_table_key(c.ref_schema, c.ref_table) for c in obj.constraints if isinstance(c, ForeignKey)]
+    elif isinstance(obj, ExternalTable):
+        types = [c.type for c in obj.columns if c.type is not None]
+        found.append(names.object_key("EXTERNAL_DATA_SOURCE", None, obj.data_source))
+        if obj.file_format is not None:
+            found.append(names.object_key("EXTERNAL_FILE_FORMAT", None, obj.file_format))
     if isinstance(obj, Table) and obj.temporal is not None and fold(obj.temporal.history_schema) != "dbo":
         # the history table itself is no object of the model; CREATE TABLE needs its schema
         found.append(names.object_key("SCHEMA", None, obj.temporal.history_schema))
@@ -1041,7 +1141,7 @@ def _needs(obj: ModelObject) -> list[str]:
 def _file(obj: ModelObject) -> tuple[str, str] | Unsupported:
     """(path, text) of the object file, or why the object stays unmanaged (Part 2 (c) 2)."""
     try:
-        path = names.path_for(obj.kind, None if isinstance(obj, Schema) else obj.schema, obj.name)
+        path = names.path_for(obj.kind, None if isinstance(obj, DatabaseObject) else obj.schema, obj.name)
     except ValueError:
         return Unsupported(obj.key, catalog_tables.UNSUPPORTED, "its name cannot be a file name")
     try:
@@ -1159,14 +1259,16 @@ def export_tables(
     """
     # the names of a schema are one namespace: a fixed constraint name must be free in all of it
     taken = {(found.schema, found.name) for found in catalog.list_user_objects(session, scope)}
-    found = catalog_tables.read_model(session, taken=taken, scope=scope)
+    found = catalog_tables.read_model(session, taken=taken, scope=scope, include_extended=True)
     by_config = {fold(key) for key in config.unmanaged_objects}
 
     def elsewhere(key: str) -> bool:
         """A need in a schema that is managed already, outside the schema of this export."""
+        owner = names.optional_schema_of(key)
         return (
             schema is not None
-            and fold(names.schema_of(key)) != fold(schema)
+            and owner is not None
+            and fold(owner) != fold(schema)
             and in_scope(config.scope, key)
             and fold(key) not in by_config
         )
@@ -1239,7 +1341,11 @@ def merge_snapshot(old: Mapping[str, Any], new: Mapping[str, Any], schema: str) 
         )
 
     try:
-        kept = {key for key in (*captures, *order) if fold(names.schema_of(key)) != fold(schema)}
+        kept = {
+            key
+            for key in (*captures, *order)
+            if (owner := names.optional_schema_of(key)) is None or fold(owner) != fold(schema)
+        }
     except ValueError:
         raise refused(
             "SNAPSHOT_INVALID", "the snapshot of the repository holds a key that is no object key"
@@ -1323,7 +1429,7 @@ def compare_with_snapshot(
         raise refused("SNAPSHOT_INVALID", f"the snapshot is not a table snapshot of format {SNAPSHOT_FORMAT}")
     reference = {fold(key): capture for key, capture in reference.items()}
     order = {fold(key): columns for key, columns in order.items()}
-    found = catalog_tables.read_model(session, scope=scope)
+    found = catalog_tables.read_model(session, scope=scope, include_extended=True)
     outside = {fold(item.object_key) for item in found.unsupported}
     engine_named: dict[str, list[SystemNamed]] = defaultdict(list)
     for item in found.system_named:

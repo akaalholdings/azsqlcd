@@ -56,7 +56,19 @@ def parse_fixture(text: str) -> Any:
 # when it is not the default, as the canonical form does: the golden of an object that does not use
 # the feature stays what it was.
 LATER_FIELDS = frozenset(
-    {"not_for_replication", "rowguidcol", "sparse", "compression", "columnstore", "on", "all_partitions"}
+    {
+        "not_for_replication",
+        "rowguidcol",
+        "sparse",
+        "compression",
+        "columnstore",
+        "on",
+        "all_partitions",
+        "partition_compressions",
+        "partition_number",
+        "change_tracking",
+        "extended_properties",
+    }
 )
 
 
@@ -521,9 +533,9 @@ def test_on_primary_says_nothing_on_a_table_that_is_not_partitioned_and_an_index
             "TEXTIMAGE_ON",
         ),
         (
-            " ON [PS_OrderYear]([OrderDate]) WITH (DATA_COMPRESSION = PAGE ON PARTITIONS (1))",
-            "UNSUPPORTED",
-            "ON PARTITIONS",
+            " ON [PS_OrderYear]([OrderDate]) WITH (DATA_COMPRESSION = PAGE ON PARTITIONS (0))",
+            "SYNTAX",
+            "partition number must be at least 1",
         ),
     ],
 )

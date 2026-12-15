@@ -246,20 +246,24 @@ def test_a_job_that_can_get_a_token_names_an_environment(path: Path):
 def test_token_jobs_use_only_the_plan_or_the_deploy_environment(name: str):
     for job_id, job in jobs(WORKFLOWS / name).items():
         if "environment" in job:
-            assert job["environment"] in ("${{ inputs.environment }}", "${{ inputs.environment }}-plan"), (
-                job_id
-            )
+            assert job["environment"] in (
+                "${{ inputs.environment }}",
+                "${{ inputs.environment }}-plan",
+                "${{ inputs.environment }}-security",
+            ), job_id
             assert permissions(job).get("id-token") == "write", job_id
 
 
 def test_jobs_without_a_database_identity_run_on_the_light_runner():
-    # a job of a plan environment: runs-on; of the deploy environment: runs-on-deploy, else runs-on
+    # plan: runs-on; deploy: runs-on-deploy || runs-on; security: runs-on-security || deploy || runs-on
     for name in ("stage.yml", "drift.yml", "resolve.yml", "onboard.yml"):
         for job_id, job in jobs(WORKFLOWS / name).items():
             if "environment" not in job:
                 runner = "inputs.runs-on-light"
             elif job["environment"].endswith("-plan"):
                 runner = "inputs.runs-on"
+            elif job["environment"].endswith("-security"):
+                runner = "inputs.runs-on-security || inputs.runs-on-deploy || inputs.runs-on"
             else:
                 runner = "inputs.runs-on-deploy || inputs.runs-on"
             assert job["runs-on"] == f"${{{{ fromJSON({runner}) }}}}", f"{name}: {job_id}"
@@ -287,8 +291,9 @@ def test_stage_jobs_hold_least_privilege():
         "plan": {"contents": "read", "id-token": "write"},
         "gate": {},
         "deploy": {"contents": "read", "id-token": "write", "actions": "read"},
+        "security": {"contents": "read", "id-token": "write", "actions": "read"},
         "record": {"contents": "write"},
-        "incident": {"issues": "write"},
+        "incident": {"issues": "write", "actions": "read"},
     }
 
 
@@ -409,7 +414,7 @@ COMMANDS = {
     # command -> flags that take a value, flags that take none (docs/design.md, "Command line")
     "verify": ({"--base", "--ci"}, set()),
     "build": ({"--commit", "--out", "--ci"}, set()),
-    "targets": ({"--bundle", "--digest", "--env", "--ci"}, set()),
+    "targets": ({"--bundle", "--digest", "--env", "--wave", "--ci"}, set()),
     "plan": ({"--bundle", "--digest", "--env", "--target", "--out", "--ci"}, set()),
     "deploy": (
         {
@@ -425,12 +430,13 @@ COMMANDS = {
             "--triggering-actor",
             "--ci-run-url",
         },
-        {"--inline-plan"},
+        {"--inline-plan", "--security", "--verify-clean"},
     ),
-    "drift": ({"--bundle", "--digest", "--env", "--target", "--ci"}, set()),
+    "drift": ({"--bundle", "--digest", "--env", "--target", "--export", "--out", "--ci"}, set()),
     "export": ({"--root", "--env", "--target", "--out", "--schema", "--ci"}, set()),
+    "align": ({"--root", "--env", "--target", "--out", "--schema", "--ci"}, set()),
     "baseline": (
-        {"--bundle", "--digest", "--env", "--target", "--confirm-database", "--schema", "--ci"},
+        {"--bundle", "--digest", "--env", "--target", "--confirm-database", "--out", "--schema", "--ci"},
         {"--report-only"},
     ),
     "resolve": (
@@ -441,6 +447,7 @@ COMMANDS = {
             "--target",
             "--confirm-database",
             "--reason",
+            "--out",
             "--ci",
             "--${{ inputs.action }}",
         },
@@ -481,12 +488,17 @@ def test_every_tool_call_writes_ci_outputs_and_database_commands_install_the_dri
 
 
 def test_gated_deploy_uses_the_approved_plan_and_ungated_deploy_plans_under_the_lock():
-    (deploy,) = [lines for _, lines in tool_calls() if lines[0] == "deploy"]
+    (deploy,) = [lines for where, lines in tool_calls() if where == ".github/workflows/stage.yml: deploy"]
     assert "${{ inputs.gated && '--expect-plan-file' || '--inline-plan' }}" in deploy
-    plan_file = "format('plan/plan-{0}-{1}/plan.json', inputs.environment, matrix.target.id)"
+    assert "--verify-clean" in deploy
+    plan_file = "format('plan/plan-{0}-{1}/plan.json', needs.targets.outputs.scope, matrix.target.id)"
     assert f"${{{{ inputs.gated && {plan_file} || '' }}}}" in deploy
     for flag in ("--approved-by", "--approved-utc", "--triggering-actor", "--ci-run-url"):
         assert any(flag in line for line in deploy), flag
+    (security,) = [lines for where, lines in tool_calls() if where == ".github/workflows/stage.yml: security"]
+    assert "--security" in security
+    assert "${{ inputs.gated && '--expect-plan-file' || '--inline-plan' }}" in security
+    assert f"${{{{ inputs.gated && {plan_file} || '' }}}}" in security
 
 
 def result_uploads(steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -505,9 +517,22 @@ def test_an_artefact_holds_one_directory_of_its_name_and_a_download_by_pattern_m
     # environments have one target. So the directory is a part of the artefact and each download
     # by pattern merges: one layout for one target and for several.
     stage = jobs(WORKFLOWS / "stage.yml")
-    for job_id, kind in (("plan", "plan"), ("deploy", "report")):
+    expected_artefacts = (
+        ("plan", "plan", "plan-${{ needs.targets.outputs.scope }}-${{ matrix.target.id }}"),
+        (
+            "deploy",
+            "report",
+            "report-${{ needs.targets.outputs.scope }}-${{ matrix.target.id }}-a${{ github.run_attempt }}",
+        ),
+        (
+            "security",
+            "report",
+            "report-${{ needs.targets.outputs.scope }}-${{ matrix.target.id }}"
+            "-security-a${{ github.run_attempt }}",
+        ),
+    )
+    for job_id, kind, name in expected_artefacts:
         steps = stage[job_id]["steps"]
-        name = f"{kind}-${{{{ inputs.environment }}}}-${{{{ matrix.target.id }}}}"
         (upload,) = result_uploads(steps)
         assert upload["with"]["name"] == name and upload["with"]["path"] == kind
         (tool,) = [s for s in steps if s.get("id") == job_id]
@@ -525,9 +550,12 @@ def test_an_artefact_holds_one_directory_of_its_name_and_a_download_by_pattern_m
     assert len(by_pattern) == 5
     assert all(values.get("merge-multiple") is True and "name" not in values for values in by_pattern)
     # a download by name is one artefact: its content goes into `path`, so the plan of the deploy
-    # job is plan/<artefact name>/plan.json
-    (approved,) = [values for values in downloads if values.get("path") == "plan"]
-    assert approved["name"] == "plan-${{ inputs.environment }}-${{ matrix.target.id }}"
+    # and security jobs is plan/<artefact name>/plan.json
+    approved = [values for values in downloads if values.get("path") == "plan"]
+    assert len(approved) == 2
+    assert all(
+        a["name"] == "plan-${{ needs.targets.outputs.scope }}-${{ matrix.target.id }}" for a in approved
+    )
     assert all("name" in values for values in downloads if "pattern" not in values)
 
 
@@ -541,6 +569,8 @@ def test_action_outputs_are_the_keys_that_the_tool_writes():
         "digest",
         "plan_sha256",
         "pending",
+        "plan_outcome",
+        "exact_release_applied",
         "exit_code",
         "reason_code",
     }
@@ -576,17 +606,28 @@ def test_template_config_is_accepted_by_the_tool_and_holds_every_key():
         "prod_deploy",
     }
     assert tuple(raw["env"]) == STAGES
+    base_env_keys = {
+        "plan_identity",
+        "deploy_identity",
+        "drift",
+        "lock_timeout_ms",
+        "applock_wait_s",
+        "job_timeout_minutes",
+        "gated",
+        "targets",
+    }
+    expected_extra = {
+        "dev": set(),
+        "sandbox": set(),
+        "test": set(),
+        "preprod": {"require_approval"},
+        "prod": {"require_approval", "prevent_self_review"},
+    }
     for name, env in raw["env"].items():
-        assert set(env) == {
-            "plan_identity",
-            "deploy_identity",
-            "drift",
-            "lock_timeout_ms",
-            "applock_wait_s",
-            "job_timeout_minutes",
-            "gated",
-            "targets",
-        }, name
+        assert set(env) == base_env_keys | expected_extra[name], name
+    assert raw["env"]["preprod"]["require_approval"] is True
+    assert raw["env"]["prod"]["require_approval"] is True
+    assert raw["env"]["prod"]["prevent_self_review"] is True
     assert set(raw["unmanaged"]) == {"objects"} and set(raw["ack"]) == {"unmanaged_dependants"}
     config = load_config(template_text("azsqlcd.toml"))
     assert set(STAGES) < set(ENVIRONMENTS)
@@ -673,7 +714,7 @@ def test_template_dispatch_forms_offer_only_the_closed_action_lists():
     onboard = triggers(load(TEMPLATE / ".github" / "workflows" / "onboard.yml"))["workflow_dispatch"][
         "inputs"
     ]
-    assert onboard["action"]["options"] == ["export", "baseline-report", "baseline"]
+    assert onboard["action"]["options"] == ["export", "align", "baseline-report", "baseline"]
     for name, options in (
         ("resolve.yml", resolve["action"]["options"]),
         ("onboard.yml", onboard["action"]["options"]),
@@ -920,11 +961,23 @@ def test_action_returns_a_tool_exit_code_unchanged(tmp_path: Path, code: int):
 
 
 @needs_bash
-@pytest.mark.parametrize("code", [1, 2, 127, 137])
+@pytest.mark.parametrize("code", [1, 2, 127])
 def test_action_says_the_tool_did_not_start_for_any_other_exit_code(tmp_path: Path, code: int):
     done = run_action(tmp_path, "deploy\n", FAKE_RUN_EXIT=str(code))
     assert done.returncode == code
     assert "tool did not start" in done.stdout
+
+
+@needs_bash
+@pytest.mark.parametrize(("code", "signal_num"), [(130, 2), (137, 9), (143, 15)])
+def test_action_reports_signal_kill_distinctly_from_startup_failure(
+    tmp_path: Path, code: int, signal_num: int
+):
+    """WP2-4: exits >= 128 mean the process was killed by a signal mid-run, not that it did not start."""
+    done = run_action(tmp_path, "deploy\n", FAKE_RUN_EXIT=str(code))
+    assert done.returncode == code
+    assert f"killed by signal {signal_num}" in done.stdout
+    assert "tool did not start" not in done.stdout
 
 
 @needs_bash
@@ -1099,7 +1152,7 @@ def run_gate(tmp_path: Path, check_only: str = "false") -> subprocess.CompletedP
 )
 def test_gate_asks_for_a_deploy_only_when_a_target_has_pending_work(tmp_path: Path, pending, expected: str):
     plan_results(tmp_path, **pending)
-    assert outputs_of(run_gate(tmp_path), tmp_path) == {"pending": expected}
+    assert outputs_of(run_gate(tmp_path), tmp_path) == {"pending": expected, "security_pending": "false"}
 
 
 @needs_bash
@@ -1120,7 +1173,10 @@ def test_stage_before_from_stage_fails_when_it_does_not_hold_the_release(tmp_pat
 @needs_bash
 def test_stage_before_from_stage_passes_when_nothing_is_pending(tmp_path: Path):
     plan_results(tmp_path, a="false")
-    assert outputs_of(run_gate(tmp_path, check_only="true"), tmp_path) == {"pending": "false"}
+    assert outputs_of(run_gate(tmp_path, check_only="true"), tmp_path) == {
+        "pending": "false",
+        "security_pending": "false",
+    }
 
 
 def test_deploy_runs_only_after_the_gate_or_with_an_inline_plan_and_never_in_check_only():
@@ -1133,7 +1189,7 @@ def test_deploy_runs_only_after_the_gate_or_with_an_inline_plan_and_never_in_che
     )
     stage = jobs(WORKFLOWS / "stage.yml")
     assert stage["plan"]["if"] == "${{ inputs.gated || inputs.check-only }}"
-    assert stage["gate"]["needs"] == "plan" and "if" not in stage["gate"]
+    assert stage["gate"]["needs"] == ["targets", "plan"] and "if" not in stage["gate"]
     assert deploy["environment"] == "${{ inputs.environment }}"
     assert stage["plan"]["environment"] == "${{ inputs.environment }}-plan"
 
@@ -1252,13 +1308,14 @@ def test_resolve_refuses_an_unknown_action_and_an_input_that_could_add_an_argume
     "action, confirm, ok",
     [
         ("export", "", True),
+        ("align", "", True),
         ("baseline-report", "sales", True),
         ("baseline", "sales", True),
         ("baseline", "", False),
         ("init", "sales", False),
     ],
 )
-def test_onboard_accepts_only_its_three_actions_and_baseline_needs_the_database_name(
+def test_onboard_accepts_only_its_four_actions_and_baseline_needs_the_database_name(
     tmp_path: Path, action: str, confirm: str, ok: bool
 ):
     script = step_script(WORKFLOWS / "onboard.yml", "targets", "inputs")
@@ -1300,7 +1357,7 @@ def test_onboard_passes_one_schema_to_the_export_and_to_both_baselines():
         for where, lines in tool_calls()
         if where.startswith(".github/workflows/onboard.yml") and lines[0] != "targets"
     ]
-    assert sorted(lines[0] for lines in calls) == ["baseline", "baseline", "export"]
+    assert sorted(lines[0] for lines in calls) == ["align", "baseline", "baseline", "export"]
     for lines in calls:
         at = lines.index("${{ inputs.schema && '--schema' || '' }}")
         assert lines[at + 1] == "${{ inputs.schema }}"
@@ -1314,7 +1371,7 @@ def test_onboard_passes_one_schema_to_the_export_and_to_both_baselines():
         )
         # the pinned tag (0.3.0) has the input schema: the caller passes it, and no line of the
         # caller still says that it needs a later tag (see the test of the pinned inputs)
-        text = (caller / ".github" / "workflows" / "onboard.yml").read_text()
+        text = (caller / ".github" / "workflows" / "onboard.yml").read_text(encoding="utf-8")
         assert called["schema"] == "${{ inputs.schema }}"
         assert "# schema:" not in text and "tag after" not in text
 
@@ -1322,7 +1379,10 @@ def test_onboard_passes_one_schema_to_the_export_and_to_both_baselines():
 def test_onboard_reads_with_the_plan_identity_and_writes_only_behind_the_deploy_environment():
     onboard = jobs(WORKFLOWS / "onboard.yml")
     assert onboard["read"]["environment"] == "${{ inputs.environment }}-plan"
-    assert onboard["read"]["if"] == "${{ inputs.action == 'export' || inputs.action == 'baseline-report' }}"
+    assert (
+        onboard["read"]["if"] == "${{ inputs.action == 'export' || inputs.action == 'align' "
+        "|| inputs.action == 'baseline-report' }}"
+    )
     assert "plan_client_id" in json.dumps(onboard["read"]) and "deploy_client_id" not in json.dumps(
         onboard["read"]
     )
@@ -1371,20 +1431,23 @@ def outcome_env(**change: str) -> dict[str, str]:
 
 
 @needs_bash
-@pytest.mark.parametrize("job_id", ["plan", "deploy"])
+@pytest.mark.parametrize("job_id", ["plan", "deploy", "security"])
 def test_outcome_file_holds_only_checked_values(tmp_path: Path, job_id: str):
     script = step_script(WORKFLOWS / "stage.yml", job_id, "outcome")
     hostile = outcome_env(
         REASON_CODE="X\nexit_code=0", EXIT_CODE="0; rm -rf /", OUTCOME="success\noutcome=success"
     )
     assert run_step(script, tmp_path, hostile).returncode == 0
-    assert (tmp_path / "report" / "outcome.txt").read_text().splitlines() == [
+    assert (tmp_path / "report" / "outcome.txt").read_text(encoding="utf-8").splitlines() == [
         "job=deploy",
         "target=sales-prod",
         "outcome=none",
         "exit_code=none",
         "reason_code=none",
         "pending=none",
+        "attempt=2",
+        "plan_outcome=none",
+        "exact_release_applied=none",
     ]
     assert run_step(script, tmp_path, outcome_env(TARGET="a/../b")).returncode != 0
 
@@ -1445,10 +1508,11 @@ def test_incident_job_runs_only_for_a_failure_in_a_gated_stage():
     assert incident["if"] == (
         "${{ always() && inputs.gated && !inputs.check-only && contains(needs.*.result, 'failure') }}"
     )
-    assert incident["needs"] == ["targets", "plan", "gate", "deploy"]
+    assert incident["needs"] == ["targets", "plan", "gate", "deploy", "security"]
 
 
 @needs_bash
+@needs_jq
 def test_record_attaches_plan_and_report_under_names_that_cannot_collide(tmp_path: Path):
     for artefact, files in (
         ("plan-prod-sales-prod", ["plan.json"]),
@@ -1456,14 +1520,39 @@ def test_record_attaches_plan_and_report_under_names_that_cannot_collide(tmp_pat
     ):
         (tmp_path / "out" / artefact).mkdir(parents=True)
         for name in files:
-            (tmp_path / "out" / artefact / name).write_text("{}")
+            (tmp_path / "out" / artefact / name).write_text("{}", encoding="utf-8")
     script = step_script(WORKFLOWS / "stage.yml", "record", "attach")
-    done = run_step(script, tmp_path, {"RELEASE": "r57"}, {"gh": FAKE_GH})
+    # Default mode is artifact (immutable-release safe): writes assets/ and makes no gh release upload.
+    done = run_step(script, tmp_path, {"RELEASE": "r57", "ENVIRONMENT": "prod"}, {"gh": FAKE_GH})
     assert done.returncode == 0, done.stderr
-    assert log(tmp_path).strip() == (
+    assert log(tmp_path) == ""
+    assert sorted(p.name for p in (tmp_path / "assets").iterdir()) == [
+        "evidence-manifest-900-2.json",
+        "plan-prod-sales-prod-900-2.json",
+        "report-prod-sales-prod-900-2.json",
+    ]
+
+    # Legacy mode=release uploads only missing assets to the GitHub release without --clobber.
+    rel_dir = tmp_path / "rel"
+    for artefact, files in (
+        ("plan-prod-sales-prod", ["plan.json"]),
+        ("report-prod-sales-prod", ["report.json", "outcome.txt"]),
+    ):
+        (rel_dir / "out" / artefact).mkdir(parents=True)
+        for name in files:
+            (rel_dir / "out" / artefact / name).write_text("{}", encoding="utf-8")
+    done_rel = run_step(
+        script,
+        rel_dir,
+        {"RELEASE": "r57", "ENVIRONMENT": "prod", "EVIDENCE_MODE": "release"},
+        {"gh": FAKE_GH},
+    )
+    assert done_rel.returncode == 0, done_rel.stderr
+    uploads = [line for line in log(rel_dir).splitlines() if line.startswith("gh release upload ")]
+    assert uploads == [
         "gh release upload r57 -R akaalholdings/db-sales "
         "assets/plan-prod-sales-prod-900-2.json assets/report-prod-sales-prod-900-2.json"
-    )
+    ]
 
 
 @needs_bash
@@ -1625,21 +1714,29 @@ def test_a_plan_environment_signs_in_with_the_plan_identity_and_a_deploy_environ
     assert {where for where, _, _ in seen} == {
         "stage.yml: plan",
         "stage.yml: deploy",
+        "stage.yml: security",
         "drift.yml: drift",
         "resolve.yml: resolve",
         "onboard.yml: read",
         "onboard.yml: baseline",
     }
     for where, job, step in seen:
-        identity = "plan_client_id" if job["environment"].endswith("-plan") else "deploy_client_id"
+        if job["environment"].endswith("-plan"):
+            identity = "plan_client_id"
+        elif job["environment"].endswith("-security"):
+            identity = "security_client_id"
+        else:
+            identity = "deploy_client_id"
         client = step["with"]["client-id"]
         assert re.fullmatch(r"\$\{\{ [A-Za-z.()]+\." + identity + r" \}\}", client), f"{where}: {client}"
         assert "tenant_id }}" in step["with"]["tenant-id"], where
     stage = jobs(WORKFLOWS / "stage.yml")
     (plan_login,) = [s for s in stage["plan"]["steps"] if s.get("uses", "").startswith("azure/login@")]
     (deploy_login,) = [s for s in stage["deploy"]["steps"] if s.get("uses", "").startswith("azure/login@")]
+    (sec_login,) = [s for s in stage["security"]["steps"] if s.get("uses", "").startswith("azure/login@")]
     assert plan_login["with"]["client-id"] == "${{ matrix.target.plan_client_id }}"
     assert deploy_login["with"]["client-id"] == "${{ matrix.target.deploy_client_id }}"
+    assert sec_login["with"]["client-id"] == "${{ matrix.target.security_client_id }}"
 
 
 def test_every_call_that_reads_a_release_checks_it_against_the_digest_of_the_release_job():
@@ -1722,6 +1819,7 @@ def test_a_build_checks_out_the_full_history():
 LOG_DIR = "azsqlcd-logs"
 LOG_TARGET = {"drift": "${{ matrix.target.id }}", "plan": "${{ matrix.target.id }}"} | {
     "deploy": "${{ matrix.target.id }}",
+    "security": "${{ matrix.target.id }}",
     "read": "${{ inputs.target }}",
     "baseline": "${{ inputs.target }}",
     "resolve": "${{ inputs.target }}",
@@ -1760,7 +1858,10 @@ def test_every_job_that_runs_a_database_command_uploads_its_triage_log_also_when
         at, upload = uploads[0]
         assert at > last_tool, where
         assert "always()" in str(upload.get("if")), where
-        name = f"azsqlcd-logs-${{{{ inputs.environment }}}}-{LOG_TARGET[job_id]}-{job_id}"
+        name = (
+            f"azsqlcd-logs-${{{{ inputs.environment }}}}-{LOG_TARGET[job_id]}-{job_id}"
+            "-a${{ github.run_attempt }}"
+        )
         assert upload["with"]["name"] == name, where
         # a job that failed before the tool started has no log: that must not hide the first failure
         assert upload["with"].get("if-no-files-found") == "ignore", where
@@ -1779,17 +1880,25 @@ def test_the_log_artefact_is_not_read_by_the_jobs_that_collect_plans_and_reports
 SIGN_IN = {
     "stage.yml: plan": "plan_client_id",
     "stage.yml: deploy": "deploy_client_id",
+    "stage.yml: security": "security_client_id",
     "drift.yml: drift": "plan_client_id",
     "onboard.yml: read": "plan_client_id",
     "onboard.yml: baseline": "deploy_client_id",
     "resolve.yml: resolve": "deploy_client_id",
 }
 ROW = re.compile(r"(?:matrix\.target|fromJSON\(needs\.targets\.outputs\.target\))\.([a-z_]+)")
-PLAN_ID, DEPLOY_ID = "00000000-0000-0000-0000-00000000000a", "00000000-0000-0000-0000-00000000000b"
+PLAN_ID = "00000000-0000-0000-0000-00000000000a"
+DEPLOY_ID = "00000000-0000-0000-0000-00000000000b"
+SECURITY_ID = "00000000-0000-0000-0000-00000000000c"
 
 
 def matrix_row(auth: str | None) -> dict[str, Any]:
-    row: dict[str, Any] = {"id": "sales-a", "plan_client_id": PLAN_ID, "deploy_client_id": DEPLOY_ID}
+    row: dict[str, Any] = {
+        "id": "sales-a",
+        "plan_client_id": PLAN_ID,
+        "deploy_client_id": DEPLOY_ID,
+        "security_client_id": SECURITY_ID,
+    }
     return row | {"tenant_id": "t", "gated": True} | ({} if auth is None else {"auth": auth})
 
 
@@ -1817,8 +1926,13 @@ def sign_in_jobs() -> list[tuple[str, dict[str, Any], dict[str, Any]]]:
 def test_every_database_job_has_one_sign_in_and_the_table_of_this_file_names_its_identity():
     assert {where for where, _, _ in sign_in_jobs()} == set(SIGN_IN)
     for where, job, login in sign_in_jobs():
-        plan_environment = job["environment"].endswith("-plan")
-        assert SIGN_IN[where] == ("plan_client_id" if plan_environment else "deploy_client_id"), where
+        if job["environment"].endswith("-plan"):
+            expected = "plan_client_id"
+        elif job["environment"].endswith("-security"):
+            expected = "security_client_id"
+        else:
+            expected = "deploy_client_id"
+        assert SIGN_IN[where] == expected, where
         assert ROW.findall(login["with"]["client-id"]) == [SIGN_IN[where]], where
 
 
@@ -1848,10 +1962,9 @@ def test_with_a_managed_identity_no_azure_login_runs_and_the_tool_gets_the_ident
 
 def test_no_job_of_a_plan_environment_can_name_the_deploy_identity_in_either_way_to_sign_in():
     for where, job, _ in sign_in_jobs():
-        if SIGN_IN[where] == "plan_client_id":
-            assert "deploy_client_id" not in json.dumps(job), where
-        else:
-            assert "plan_client_id" not in json.dumps(job), where
+        dumped = json.dumps(job)
+        for other in {"plan_client_id", "deploy_client_id", "security_client_id"} - {SIGN_IN[where]}:
+            assert other not in dumped, f"{where} names {other}"
 
 
 # With a managed identity the identity is bound to the runner machine. A caller can give the jobs of
@@ -1969,32 +2082,40 @@ def test_the_split_of_the_runners_says_that_the_pinned_tag_must_have_runs_on_dep
         tag
         for folder in CALLERS
         for path in (folder / ".github" / "workflows").glob("*.yml")
-        for tag in re.findall(r"azsqlcd/\.github/workflows/\w+\.yml@v([\d.]+)", path.read_text("utf-8"))
+        for tag in re.findall(
+            r"azsqlcd/\.github/workflows/\w+\.yml@v([\d.]+)", path.read_text(encoding="utf-8")
+        )
     }
-    assert pinned == {"0.3.0"}, pinned
+    assert pinned == {"1.0.0"}, pinned
     split = setup_section("#### Managed identity")
     split = split[split.index("To split the runners:") :]
     assert "is in tool version 0.3.0 and later" in split
     assert "must name that tag or a later one (section 9)" in split
 
 
-# The inputs of each reusable workflow at the tag that the callers pin (git show v0.3.0:...), and the
+# The inputs of each reusable workflow at the tag that the callers pin (git show v1.0.0:...), and the
 # actions that resolve.yml of that tag accepts. GitHub refuses a run that passes an unknown input.
-PINNED_TAG = "0.3.0"
+PINNED_TAG = "1.0.0"
 PINNED_INPUTS = {
     "release.yml": {"release", "runs-on"},
     "stage.yml": {
         "check-only",
         "digest",
         "environment",
+        "evidence-mode",
         "gated",
+        "prevent-self-review",
         "release",
+        "require-approval",
         "runs-on",
         "runs-on-deploy",
         "runs-on-light",
+        "runs-on-security",
+        "security",
+        "wave",
     },
-    "verify.yml": {"runs-on"},
-    "drift.yml": {"environment", "runs-on", "runs-on-light"},
+    "verify.yml": {"runs-on", "sqlproj"},
+    "drift.yml": {"environment", "export_object", "runs-on", "runs-on-light", "target"},
     "onboard.yml": {
         "action",
         "confirm_database",
@@ -2041,7 +2162,9 @@ def test_the_pinned_inputs_are_those_of_this_tree_while_it_is_the_pinned_version
         pytest.skip(f"this tree is {VERSION}; the pinned inputs are those of the tag v{PINNED_TAG}")
     for name, pinned in PINNED_INPUTS.items():
         assert set(load(WORKFLOWS / name)[True]["workflow_call"]["inputs"]) == pinned, name
-    accepted = re.search(r"^\s*([a-z|-]+)\) ;;$", (WORKFLOWS / "resolve.yml").read_text(), flags=re.MULTILINE)
+    accepted = re.search(
+        r"^\s*([a-z|-]+)\) ;;$", (WORKFLOWS / "resolve.yml").read_text(encoding="utf-8"), flags=re.MULTILINE
+    )
     assert accepted is not None and set(accepted.group(1).split("|")) == PINNED_RESOLVE_ACTIONS
 
 
@@ -2176,3 +2299,287 @@ def test_a_variable_of_the_job_reaches_the_tool_through_the_composite_action(tmp
 
     assert done.returncode == 22, done.stdout + done.stderr
     assert told in done.stdout
+
+
+# ----------------------------------------------------------------------------- Phase 3.1 v1.0.0 additions
+
+
+@needs_bash
+@needs_jq
+def test_audit_uses_latest_approval_timestamp_when_present_and_rejects_hostile_timestamp(tmp_path: Path):
+    approvals = [
+        {
+            "state": "approved",
+            "approved_at": "2026-10-28T09:00:00Z",
+            "user": {"login": "dba-one"},
+            "environments": [{"name": "prod"}],
+        },
+        {
+            "state": "approved",
+            "updated_at": "2026-10-28T09:15:30Z",
+            "user": {"login": "dba-two"},
+            "environments": [{"name": "prod"}],
+        },
+        {
+            "state": "approved",
+            "created_at": "2026-10-28T11:00:00Z",
+            "user": {"login": "other-env"},
+            "environments": [{"name": "preprod"}],
+        },
+    ]
+    found = outputs_of(run_audit(tmp_path, "prod", approvals), tmp_path)
+    assert found["approved_by"] == "dba-one,dba-two"
+    assert found["approved_utc"] == "2026-10-28T09:15:30Z"
+
+    # Hostile timestamp is ignored and replaced by a safe UTC timestamp.
+    hostile = [
+        {
+            "state": "approved",
+            "approved_at": "not-a-timestamp --inline-plan",
+            "user": {"login": "dba-one"},
+            "environments": [{"name": "prod"}],
+        }
+    ]
+    safe_dir = tmp_path / "hostile"
+    safe_dir.mkdir()
+    found_hostile = outputs_of(run_audit(safe_dir, "prod", hostile), safe_dir)
+    assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", found_hostile["approved_utc"])
+
+
+@needs_bash
+@needs_jq
+def test_incident_suppresses_issue_when_approval_was_rejected_by_reviewer(tmp_path: Path):
+    (tmp_path / "issues.json").write_text("[]", encoding="utf-8")
+    (tmp_path / "api.json").write_text(
+        json.dumps([{"state": "rejected", "user": {"login": "dba-one"}, "environments": [{"name": "prod"}]}]),
+        encoding="utf-8",
+    )
+    script = step_script(WORKFLOWS / "stage.yml", "incident", "issue")
+    env = {
+        "ENVIRONMENT": "prod",
+        "RELEASE": "r57",
+        "PRE_DEPLOY_FAILED": "false",
+        "FAKE_ISSUES": str(tmp_path / "issues.json"),
+        "FAKE_API": str(tmp_path / "api.json"),
+    }
+    done = run_step(script, tmp_path, env, {"gh": FAKE_GH})
+    assert done.returncode == 0, done.stderr
+    assert "rejected by a reviewer" in done.stdout
+    assert "gh issue create" not in log(tmp_path) and "gh issue comment" not in log(tmp_path)
+
+    # When a pre-deploy job (targets/plan/gate) failed before approval, an issue is still raised.
+    pre_dir = tmp_path / "pre_fail"
+    pre_dir.mkdir()
+    (pre_dir / "issues.json").write_text("[]", encoding="utf-8")
+    (pre_dir / "api.json").write_text(
+        json.dumps([{"state": "rejected", "user": {"login": "dba-one"}, "environments": [{"name": "prod"}]}]),
+        encoding="utf-8",
+    )
+    done_pre = run_step(
+        script,
+        pre_dir,
+        {
+            "ENVIRONMENT": "prod",
+            "RELEASE": "r57",
+            "PRE_DEPLOY_FAILED": "true",
+            "FAKE_ISSUES": str(pre_dir / "issues.json"),
+            "FAKE_API": str(pre_dir / "api.json"),
+        },
+        {"gh": FAKE_GH},
+    )
+    assert done_pre.returncode == 0, done_pre.stderr
+    assert "gh issue create" in log(pre_dir)
+
+
+@needs_bash
+@needs_jq
+def test_record_and_incident_ignore_stale_artefacts_from_earlier_attempts(tmp_path: Path):
+    """P1-5 + WP2-2: record keeps each target's latest attempt under its own attempt number across retries,
+    while incident only alerts on failures from the current attempt."""
+    # Plan ran on attempt 1; sales-uk succeeded on attempt 1;
+    # sales-eu failed on attempt 1 and succeeded on attempt 2.
+    (tmp_path / "out" / "plan-prod-sales-uk").mkdir(parents=True)
+    (tmp_path / "out" / "plan-prod-sales-uk" / "plan.json").write_text(
+        '{"target":"sales-uk"}', encoding="utf-8"
+    )
+    (tmp_path / "out" / "plan-prod-sales-uk" / "outcome.txt").write_text(
+        "job=plan\ntarget=sales-uk\noutcome=success\nexit_code=0\nreason_code=OK\npending=true\nattempt=1\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "out" / "report-prod-sales-uk-a1").mkdir(parents=True)
+    (tmp_path / "out" / "report-prod-sales-uk-a1" / "report.json").write_text(
+        '{"target":"sales-uk","attempt":1}', encoding="utf-8"
+    )
+    (tmp_path / "out" / "report-prod-sales-uk-a1" / "outcome.txt").write_text(
+        "job=deploy\ntarget=sales-uk\noutcome=success\nexit_code=0\nreason_code=OK\npending=none\nattempt=1\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "out" / "report-prod-sales-eu-a1").mkdir(parents=True)
+    (tmp_path / "out" / "report-prod-sales-eu-a1" / "report.json").write_text(
+        '{"target":"sales-eu","attempt":1}', encoding="utf-8"
+    )
+    (tmp_path / "out" / "report-prod-sales-eu-a1" / "outcome.txt").write_text(
+        "job=deploy\ntarget=sales-eu\noutcome=failure\nexit_code=24\nreason_code=LOCK_TIMEOUT\npending=none\nattempt=1\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "out" / "report-prod-sales-eu-a2").mkdir(parents=True)
+    (tmp_path / "out" / "report-prod-sales-eu-a2" / "report.json").write_text(
+        '{"target":"sales-eu","attempt":2}', encoding="utf-8"
+    )
+    (tmp_path / "out" / "report-prod-sales-eu-a2" / "outcome.txt").write_text(
+        "job=deploy\ntarget=sales-eu\noutcome=success\nexit_code=0\nreason_code=OK\npending=none\nattempt=2\n",
+        encoding="utf-8",
+    )
+    script = step_script(WORKFLOWS / "stage.yml", "record", "attach")
+    done = run_step(
+        script,
+        tmp_path,
+        {"RELEASE": "r57", "ENVIRONMENT": "prod", "GITHUB_RUN_ATTEMPT": "2", "EVIDENCE_MODE": "artifact"},
+        {"gh": FAKE_GH},
+    )
+    assert done.returncode == 0, done.stderr
+    assert sorted(p.name for p in (tmp_path / "assets").iterdir()) == [
+        "evidence-manifest-900-2.json",
+        "plan-prod-sales-uk-900-1.json",
+        "report-prod-sales-eu-900-2.json",
+        "report-prod-sales-uk-900-1.json",
+    ]
+    assert json.loads((tmp_path / "assets" / "report-prod-sales-eu-900-2.json").read_text())["attempt"] == 2
+    assert json.loads((tmp_path / "assets" / "report-prod-sales-uk-900-1.json").read_text())["attempt"] == 1
+
+    # In incident on attempt 2: a failed plan outcome from attempt 1 is ignored.
+    inc_dir = tmp_path / "inc"
+    (inc_dir / "out" / "plan-prod-sales-prod").mkdir(parents=True)
+    (inc_dir / "out" / "plan-prod-sales-prod" / "outcome.txt").write_text(
+        "job=plan\ntarget=sales-prod\noutcome=failure\nexit_code=22\nreason_code=DRIFT\npending=none\nattempt=1\n",
+        encoding="utf-8",
+    )
+    (inc_dir / "issues.json").write_text("[]", encoding="utf-8")
+    inc_script = step_script(WORKFLOWS / "stage.yml", "incident", "issue")
+    done_inc = run_step(
+        inc_script,
+        inc_dir,
+        {
+            "ENVIRONMENT": "prod",
+            "RELEASE": "r57",
+            "GITHUB_RUN_ATTEMPT": "2",
+            "FAKE_ISSUES": str(inc_dir / "issues.json"),
+        },
+        {"gh": FAKE_GH},
+    )
+    assert done_inc.returncode == 0, done_inc.stderr
+    assert "--title azsqlcd incident: prod / no tool report" in log(inc_dir)
+    assert "sales-prod" not in log(inc_dir)
+
+
+@needs_bash
+@needs_jq
+def test_gate_detects_security_pending_from_plan_json_and_fails_check_only(tmp_path: Path):
+    plan_results(tmp_path, a="false")
+    (tmp_path / "plans" / "plan-prod-a" / "plan.json").write_text(
+        json.dumps({"notes": ["SECURITY_PENDING: 2 security action(s) pending"]}),
+        encoding="utf-8",
+    )
+    script = step_script(WORKFLOWS / "stage.yml", "gate", "gate")
+    done = run_step(script, tmp_path, {"ENVIRONMENT": "prod", "CHECK_ONLY": "false", "SECURITY": "true"})
+    assert outputs_of(done, tmp_path) == {"pending": "false", "security_pending": "true"}
+
+    # check-only with security=true fails when security work is still pending.
+    done_chk = run_step(script, tmp_path, {"ENVIRONMENT": "prod", "CHECK_ONLY": "true", "SECURITY": "true"})
+    assert done_chk.returncode != 0 and "before from_stage" in done_chk.stdout
+
+
+@needs_bash
+@needs_jq
+def test_stage_targets_validates_security_input_against_matrix(tmp_path: Path):
+    script = step_script(WORKFLOWS / "stage.yml", "targets", "agree")
+    # Legacy matrix without security fields fails when security=true.
+    assert (
+        run_step(
+            script, tmp_path, {"MATRIX": json.dumps(MATRIX), "GATED": "true", "SECURITY": "true"}
+        ).returncode
+        != 0
+    )
+    # Matrix with separate_identity security config passes.
+    sec_matrix = [
+        {
+            **row,
+            "security_enabled": True,
+            "security_mode": "separate_identity",
+            "security_client_id": SECURITY_ID,
+        }
+        for row in MATRIX
+    ]
+    done = run_step(script, tmp_path, {"MATRIX": json.dumps(sec_matrix), "GATED": "true", "SECURITY": "true"})
+    assert done.returncode == 0, done.stderr
+
+
+def test_security_runner_falls_back_through_deploy_and_plan_runners():
+    sec_runner = '{"group":"azsql-prod-security"}'
+    assert runner_of(
+        "stage.yml",
+        "security",
+        {"runs-on": PLAN_RUNNER, "runs-on-deploy": DEPLOY_RUNNER, "runs-on-security": sec_runner},
+    ) == json.loads(sec_runner)
+    assert runner_of(
+        "stage.yml", "security", {"runs-on": PLAN_RUNNER, "runs-on-deploy": DEPLOY_RUNNER}
+    ) == json.loads(DEPLOY_RUNNER)
+    assert runner_of("stage.yml", "security", {"runs-on": PLAN_RUNNER}) == json.loads(PLAN_RUNNER)
+
+
+@needs_bash
+@needs_jq
+def test_drift_export_dispatch_validates_inputs_and_filters_target(tmp_path: Path):
+    inputs_script = step_script(WORKFLOWS / "drift.yml", "targets", "inputs")
+    assert run_step(inputs_script, tmp_path, {"EXPORT_OBJECT": "", "TARGET": ""}).returncode == 0
+    assert (
+        run_step(
+            inputs_script, tmp_path, {"EXPORT_OBJECT": "PROCEDURE:[sales].[usp_x]", "TARGET": ""}
+        ).returncode
+        != 0
+    )
+    assert (
+        run_step(
+            inputs_script, tmp_path, {"EXPORT_OBJECT": "PROCEDURE:[sales].[usp_x]", "TARGET": "sales-a"}
+        ).returncode
+        == 0
+    )
+    assert (
+        run_step(
+            inputs_script,
+            tmp_path,
+            {"EXPORT_OBJECT": "PROCEDURE:[sales].[usp_x]\n--bad", "TARGET": "sales-a"},
+        ).returncode
+        != 0
+    )
+
+    filter_script = step_script(WORKFLOWS / "drift.yml", "targets", "filter")
+    all_out = outputs_of(
+        run_step(filter_script, tmp_path, {"MATRIX": json.dumps(MATRIX), "TARGET": ""}), tmp_path
+    )
+    assert json.loads(all_out["matrix"]) == MATRIX
+
+    one_dir = tmp_path / "one"
+    one_dir.mkdir()
+    one_out = outputs_of(
+        run_step(filter_script, one_dir, {"MATRIX": json.dumps(MATRIX), "TARGET": "sales-b"}), one_dir
+    )
+    assert json.loads(one_out["matrix"]) == [MATRIX[1]]
+
+    bad_dir = tmp_path / "bad"
+    bad_dir.mkdir()
+    assert (
+        run_step(filter_script, bad_dir, {"MATRIX": json.dumps(MATRIX), "TARGET": "missing"}).returncode != 0
+    )
+
+
+def test_onboard_baseline_and_resolve_upload_report_artefacts():
+    onboard_baseline = jobs(WORKFLOWS / "onboard.yml")["baseline"]["steps"]
+    (base_upload,) = result_uploads(onboard_baseline)
+    assert "baseline-report" in base_upload["with"]["path"]
+    assert "-a${{ github.run_attempt }}" in base_upload["with"]["name"]
+
+    resolve_steps = jobs(WORKFLOWS / "resolve.yml")["resolve"]["steps"]
+    (res_upload,) = result_uploads(resolve_steps)
+    assert res_upload["with"]["path"] == "resolve-report"
+    assert "-a${{ github.run_attempt }}" in res_upload["with"]["name"]

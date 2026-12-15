@@ -1,0 +1,5 @@
+{
+  "class": "MergePartitionFunction",
+  "name": "PF_OrderYear",
+  "boundary": {"class": "Expression", "tokens": ["'2025-01-01'"]}
+}

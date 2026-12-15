@@ -15,7 +15,7 @@ import re
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 
-from azsqlcd import chain, config, lex, modules, names
+from azsqlcd import chain, config, lex, modules, names, release, security
 from azsqlcd.errors import ToolError, refused
 from azsqlcd.lex import Tok
 
@@ -41,6 +41,7 @@ ALLOW_CODES = frozenset(
         "DYNAMIC_SQL",
         "EXEC_PROC",
         "RAW",
+        "UNMODELLED_DDL",
         "OLD_MODULE",
         "REPLACEMENT_EDGE",
     }
@@ -71,6 +72,7 @@ CODES: dict[str, str] = {
     "DYNAMIC_SQL": ERROR,
     "EXEC_PROC": ERROR,
     "RAW": ERROR,
+    "UNMODELLED_DDL": ERROR,
     # allow lines
     "ALLOW_UNUSED": ERROR,
     "ALLOW_REASON": ERROR,
@@ -80,8 +82,11 @@ CODES: dict[str, str] = {
     "THREE_PART_NAME": ERROR,
     "SECURITY_STATEMENT": ERROR,
     "DATA000": ERROR,
+    "DDL000": ERROR,
+    "DDL_DML_FORBIDDEN": ERROR,
     "DATA_DDL": ERROR,
     "DATA_FORBIDDEN": ERROR,
+    "SCHEMA_CREATE_FORBIDDEN": ERROR,
     "MODEL_STATEMENT": ERROR,
     "STATEMENT_UNREADABLE": ERROR,
     "DROP_INDEX": WARNING,
@@ -94,6 +99,7 @@ CODES: dict[str, str] = {
     # files of one revision
     "SECRET_LITERAL": ERROR,
     "UNKNOWN_PATH": ERROR,
+    "TREE_INVALID": ERROR,
     "FILE_INVALID": ERROR,
     "MODULE_INVALID": ERROR,
     "MIGRATION_INVALID": ERROR,
@@ -110,6 +116,14 @@ CODES: dict[str, str] = {
     "MODULE_DUPLICATE": ERROR,
     "OUT_OF_SCOPE": ERROR,  # an object file for an object that [scope] of azsqlcd.toml does not manage
     "PRODUCT_OVERLAP": ERROR,  # an object file that the patterns of two [products.<name>] match
+    "ENV_VAR_MISSING": ERROR,  # ${AZSQLCD_VAR_<NAME>} referenced in SQL but missing from an [env.<e>.vars]
+    "ENV_VAR_INVALID": ERROR,  # malformed ${...} placeholder or control characters in [env.<e>.vars]
+    "ENV_VAR_MISMATCH": WARNING,  # [env.prod.vars] value holds a lower-environment name token
+    "SEC000": ERROR,  # schema/security/ files exist while [security] enabled = false
+    "SEC001": ERROR,  # invalid declarative security file syntax or layout
+    "SEC002": ERROR,  # duplicate or conflicting declarative security declarations
+    "SECURITY_PASSWORD_FORBIDDEN": ERROR,  # SQL password / WITHOUT LOGIN / FOR LOGIN in schema/security/
+    "SECURITY_ESCALATION_FORBIDDEN": ERROR,  # forbidden high-privilege role or permission in schema/security/
     "DIR001": ERROR,
     "DIR002": WARNING,
     "TMB002": ERROR,
@@ -130,6 +144,10 @@ _CONFIG_PATH = "azsqlcd.toml"
 _DATA_OFF = (
     "data batches are switched off; this version manages structural changes; set data_batches = true "
     "in azsqlcd.toml to use them"
+)
+_DDL_OFF = (
+    "unmodelled DDL batches ('-- azsqlcd:ddl') are switched off; set allow_unmodelled_ddl = true "
+    "under [project] in azsqlcd.toml to use them"
 )
 _IDENT = ("word", "bident", "qident")
 _EXEC = ("EXEC", "EXECUTE")
@@ -229,10 +247,19 @@ _MODEL_NO_GROUP = frozenset(
         "DROP TYPE",
         "DROP SCHEMA",
         "DROP SYNONYM",
+        "DROP PARTITION FUNCTION",
+        "DROP PARTITION SCHEME",
+        "DROP EXTERNAL DATA SOURCE",
+        "DROP EXTERNAL FILE FORMAT",
+        "DROP EXTERNAL TABLE",
+        "ALTER PARTITION SCHEME",
         "CREATE SCHEMA",
         "CREATE SYNONYM",
         "ALTER SEQUENCE",
+        "ENABLE TRIGGER",
+        "DISABLE TRIGGER",
         "EXEC sp_rename",
+        "EXEC sp_extendedproperty",
     }
 )
 # ALTER TABLE ... SET (SYSTEM_VERSIONING = ...) is read whole (system_versioning): the closed rule
@@ -331,8 +358,8 @@ class BatchFacts:
     findings: tuple[Finding, ...]  # errors and warnings that no allow line removes
     creates_tables: tuple[str, ...]  # '[schema].[name]' of each table that the batch creates
     # tables whose allow LONG_LOCK the batch may carry and lint cannot ask for: DROP INDEX and DROP
-    # CONSTRAINT of a clustered index or key write every row again, and only the model knows which
-    # item is clustered (the proof asks for the line, gen writes it)
+    # CONSTRAINT of a clustered index or key write every row again (the proof decides which item is
+    # clustered), and a type-changing ALTER COLUMN rewrites the table under a long lock
     may_lock: tuple[str, ...] = ()
 
 
@@ -582,7 +609,7 @@ class _Classifier:
             # STATISTICS holds is an object too.
             is_object = (
                 self.word(i - 1) in _OBJECT_WORDS
-                or (self.word(i - 1) == "ON" and self.word(i - 3) == "INDEX")
+                or (self.word(i - 1) == "ON" and self.word(i - 3) in ("INDEX", "STATISTICS"))
                 or i in dropped
             )
             named = len(parts) - (self.op(end, "(") and not is_object)
@@ -736,6 +763,47 @@ class _Classifier:
             elif w in ("UPDATE", "DELETE") and self.starts_statement(i) and not self.has_where(i):
                 self.no_where(i)
 
+    def ddl(self, *, data_batches: bool = False) -> None:
+        """Controlled non-data DDL escape hatch ('-- azsqlcd:ddl').
+
+        Always requires an explicit allow UNMODELLED_DDL line on the batch. Forbids DML
+        (INSERT, UPDATE, DELETE, MERGE, TRUNCATE, SELECT INTO non-temp table) whenever
+        [project] data_batches is false.
+        """
+        self.item("UNMODELLED_DDL", BATCH_OBJECT, 0)
+        if data_batches:
+            return
+        for i in range(len(self.sig)):
+            w = self.word(i)
+            if w in ("INSERT", "MERGE", "TRUNCATE"):
+                self.report(
+                    "DDL_DML_FORBIDDEN",
+                    i,
+                    f"{w} is DML and is not allowed in a '-- azsqlcd:ddl' batch when data_batches = false",
+                )
+            elif w in ("UPDATE", "DELETE") and self.starts_statement(i):
+                self.report(
+                    "DDL_DML_FORBIDDEN",
+                    i,
+                    f"{w} is DML and is not allowed in a '-- azsqlcd:ddl' batch when data_batches = false",
+                )
+            elif w == "INTO":
+                for j in range(i - 1, -1, -1):
+                    if self.depth[j] < self.depth[i]:
+                        break
+                    if self.depth[j] == self.depth[i] and self.word(j) in _INTO_OWNERS:
+                        if self.word(j) == "OUTPUT" and not self.output_clause(j):
+                            continue
+                        target, _ = _dotted(self.sig, i + 1)
+                        if self.word(j) == "SELECT" and target and not target[-1].startswith("#"):
+                            self.report(
+                                "DDL_DML_FORBIDDEN",
+                                i,
+                                f"SELECT ... INTO {_show(target)} is DML and is not allowed in a "
+                                "'-- azsqlcd:ddl' batch when data_batches = false",
+                            )
+                        break
+
     def execute(self, i: int) -> None:
         j = i + 1
         if self.word(j) == "AS":
@@ -868,17 +936,65 @@ class _Classifier:
                     creates = (_show(table),)
                 elif w1 == "TABLE":
                     self.unreadable(0)
+            elif j == 1 and w1 == "PARTITION" and self.word(2) in ("FUNCTION", "SCHEME"):
+                statement = f"CREATE PARTITION {self.word(2)}"
+            elif j == 1 and w1 == "EXTERNAL":
+                w2, w3 = self.word(2), self.word(3)
+                if (w2, w3) == ("DATA", "SOURCE"):
+                    statement = "CREATE EXTERNAL DATA SOURCE"
+                elif (w2, w3) == ("FILE", "FORMAT"):
+                    statement = "CREATE EXTERNAL FILE FORMAT"
+                elif w2 == "TABLE":
+                    statement = "CREATE EXTERNAL TABLE"
+        elif w0 == "ALTER" and w1 == "INDEX":
+            statement = "ALTER INDEX"
+            action = self.alter_index(mode, created)
         elif w0 == "ALTER" and w1 == "SEQUENCE":
             statement = "ALTER SEQUENCE"
+        elif w0 == "ALTER" and w1 == "PARTITION":
+            w2 = self.word(2)
+            if w2 == "FUNCTION":
+                statement = "ALTER PARTITION FUNCTION"
+                name, after = _dotted(self.sig, 3)
+                if name and any(self.word(k) in ("SPLIT", "MERGE") for k in range(after, len(self.sig))):
+                    self.long_lock(name, mode, created)
+            elif w2 == "SCHEME":
+                statement = "ALTER PARTITION SCHEME"
+        elif w0 == "ALTER" and w1 == "EXTERNAL" and self.word(2) == "DATA" and self.word(3) == "SOURCE":
+            statement = "ALTER EXTERNAL DATA SOURCE"
         elif w0 == "ALTER" and w1 == "TABLE":
             statement = "ALTER TABLE"
             action = self.alter_table(mode, created)
+        elif w0 in ("ENABLE", "DISABLE") and w1 == "TRIGGER":
+            statement = f"{w0} TRIGGER"
+            # ENABLE | DISABLE TRIGGER [name] | ALL ON [schema].[table]
+            j = 3 if self.word(2) == "ALL" else _dotted(self.sig, 2)[1]
+            if self.word(j) != "ON" or not _dotted(self.sig, j + 1)[0]:
+                self.outside = True
+                self.report("MODEL_STATEMENT", 0, f"{w0} TRIGGER ...: {_MODEL_HINT}")
+        elif w0 == "DROP" and w1 == "PARTITION" and self.word(2) in ("FUNCTION", "SCHEME"):
+            statement = f"DROP PARTITION {self.word(2)}"
+        elif w0 == "DROP" and w1 == "EXTERNAL":
+            w2, w3 = self.word(2), self.word(3)
+            if (w2, w3) == ("DATA", "SOURCE"):
+                statement = "DROP EXTERNAL DATA SOURCE"
+            elif (w2, w3) == ("FILE", "FORMAT"):
+                statement = "DROP EXTERNAL FILE FORMAT"
+            elif w2 == "TABLE":
+                statement = "DROP EXTERNAL TABLE"
+                idx = 5 if self.word(3) == "IF" and self.word(4) == "EXISTS" else 3
+                name, _ = _dotted(self.sig, idx)
+                if name:
+                    self.item("DROP_TABLE", _show(name), idx)
+                else:
+                    self.unreadable(idx)
         elif w0 == "DROP" and w1 in ("TABLE", "SEQUENCE", "TYPE", "SCHEMA", "INDEX", "SYNONYM"):
             statement = f"DROP {w1}"
             self.drop(w1, mode, created)
         elif w0 in _EXEC:
             procedure, j = _dotted(self.sig, 1)
-            if tuple(p.casefold() for p in procedure) in (("sp_rename",), ("sys", "sp_rename")):
+            folded_proc = tuple(p.casefold() for p in procedure)
+            if folded_proc in (("sp_rename",), ("sys", "sp_rename")):
                 statement = "EXEC sp_rename"
 
                 # the old name: the first argument, a literal (the closed grammar has no other form)
@@ -887,6 +1003,15 @@ class _Classifier:
                     self.item("RENAME", _show(old), 0)
                 else:
                     self.unreadable(0)
+            elif folded_proc in (
+                ("sp_addextendedproperty",),
+                ("sys", "sp_addextendedproperty"),
+                ("sp_updateextendedproperty",),
+                ("sys", "sp_updateextendedproperty"),
+                ("sp_dropextendedproperty",),
+                ("sys", "sp_dropextendedproperty"),
+            ):
+                statement = "EXEC sp_extendedproperty"
         if not statement:
             self.report("MODEL_STATEMENT", 0, f"{self.sig[0].text} ...: {_MODEL_HINT}")
             return "", ()
@@ -901,22 +1026,75 @@ class _Classifier:
             self.item("LONG_LOCK", _show(table), 0)
 
     def maybe_long_lock(self, table: tuple[str, ...], mode: str, created: Collection[str]) -> None:
-        """A drop of an index or a key: LONG_LOCK when it is the clustered one, which the proof decides."""
+        """A statement that may carry allow LONG_LOCK without lint requiring it: DROP INDEX / DROP
+        CONSTRAINT (clustered drop, decided by the proof) and type-changing ALTER COLUMN."""
         if table and mode == "tx" and not any(_same(_show(table), other) for other in created):
             self.may_lock.append(_show(table))
 
+    def alter_index(self, mode: str, created: Collection[str]) -> int:
+        """ALTER INDEX [name]|ALL ON [s].[t] DISABLE | REBUILD [PARTITION = ALL|<n>] [WITH (...)]."""
+        j = 3 if self.word(2) == "ALL" else _dotted(self.sig, 2)[1]
+        if self.word(j) != "ON":
+            self.outside = True
+            self.report("MODEL_STATEMENT", j, f"ALTER INDEX ...: {_MODEL_HINT}")
+            return -1
+        table, k = _dotted(self.sig, j + 1)
+        if not table:
+            self.unreadable(0)
+            return -1
+        act = self.word(k)
+        if act == "DISABLE":
+            self.ends_at(k)
+            return k
+        if act == "REBUILD":
+            self.long_lock(table, mode, created)
+            m = k + 1
+            if (
+                self.word(m) == "PARTITION"
+                and self.op(m + 1, "=")
+                and (self.word(m + 2) == "ALL" or self.kind(m + 2) == "number")
+            ):
+                m += 3
+            self.rebuild_words = range(k, m)
+            if self.word(m) == "WITH":
+                end = self.close(m + 1)
+                if end is None:
+                    self.outside = True
+                    self.report("MODEL_STATEMENT", k, f"ALTER INDEX ... REBUILD: {_MODEL_HINT}")
+                    return k
+                self.ends_at(end)
+            else:
+                self.ends_at(m - 1)
+            return k
+        self.outside = True
+        self.report(
+            "MODEL_STATEMENT", k, f"ALTER INDEX ... {self.sig[min(k, len(self.sig) - 1)].text}: {_MODEL_HINT}"
+        )
+        return -1
+
     def alter_table(self, mode: str, created: Collection[str]) -> int:
-        """ALTER TABLE: ADD, ALTER COLUMN, DROP, REBUILD or SET. Returns the index of that action word."""
+        """ALTER TABLE: ADD, ALTER COLUMN, DROP, REBUILD, CHECK/NOCHECK, ENABLE/DISABLE or SET."""
         table, j = _dotted(self.sig, 2)
         if not table:
             self.unreadable(0)
             return -1
-        nocheck = False
+        with_check: bool | None = None
         if self.word(j) == "WITH" and self.word(j + 1) in ("CHECK", "NOCHECK"):
-            nocheck = self.word(j + 1) == "NOCHECK"
+            with_check = self.word(j + 1) == "CHECK"
             j += 2
+        nocheck = with_check is False
         action = self.word(j)
-        if action == "ADD":
+        if action in ("CHECK", "NOCHECK") and self.word(j + 1) == "CONSTRAINT":
+            if with_check is True and action == "NOCHECK":
+                self.outside = True
+                self.report("MODEL_STATEMENT", j, "WITH CHECK cannot be combined with NOCHECK CONSTRAINT")
+            elif with_check is True and action == "CHECK":
+                self.long_lock(table, mode, created)
+            if self.word(j + 2) != "ALL" and self.kind(j + 2) not in _IDENT:
+                self.unreadable(j + 2)
+            else:
+                self.ends_at(j + 2)
+        elif action == "ADD":
             # the engine reads every row for a key; for CHECK and FOREIGN KEY unless WITH NOCHECK
             locking = (
                 ("PRIMARY", "UNIQUE") if nocheck else ("PRIMARY", "UNIQUE", "CHECK", "FOREIGN", "REFERENCES")
@@ -934,10 +1112,36 @@ class _Classifier:
                 self.property(table, j, mode, created)
             else:
                 self.item("ALTER_COLUMN_LOSSY", _show((*table, self.sig[j + 2].value)), 0)
+                self.maybe_long_lock(table, mode, created)
         elif action == "DROP":
             self.drop_list(table, j + 1, mode, created)
         elif action == "REBUILD":
             self.rebuild(table, j, mode, created)
+        elif action == "SWITCH":
+            self.long_lock(table, mode, created)
+        elif action in ("ENABLE", "DISABLE") and self.word(j + 1) == "CHANGE_TRACKING":
+            if action == "ENABLE" and self.word(j + 2) == "WITH":
+                end = self.close(j + 3)
+                ok = (
+                    end == j + 7
+                    and self.word(j + 4) == "TRACK_COLUMNS_UPDATED"
+                    and self.op(j + 5, "=")
+                    and self.word(j + 6) in ("ON", "OFF")
+                )
+                if not ok or end is None:
+                    self.outside = True
+                    self.report(
+                        "MODEL_STATEMENT", j, f"ALTER TABLE ... ENABLE CHANGE_TRACKING: {_MODEL_HINT}"
+                    )
+                else:
+                    self.ends_at(end)
+            else:
+                self.ends_at(j + 1)
+        elif action in ("ENABLE", "DISABLE") and self.word(j + 1) == "TRIGGER":
+            if self.word(j + 2) != "ALL" and self.kind(j + 2) not in _IDENT:
+                self.unreadable(j + 2)
+            else:
+                self.ends_at(j + 2)
         elif action == "SET":
             self.system_versioning(table, j)
         else:
@@ -1069,7 +1273,11 @@ class _Classifier:
         tx migration. PARTITION = ALL is the form for a partitioned table; one partition
         (PARTITION = <n>) is an operation on the data and is outside the list."""
         k = j + 1  # index of WITH
-        if self.word(k) == "PARTITION" and self.op(k + 1, "=") and self.word(k + 2) == "ALL":
+        if (
+            self.word(k) == "PARTITION"
+            and self.op(k + 1, "=")
+            and (self.word(k + 2) == "ALL" or self.kind(k + 2) == "number")
+        ):
             k += 3
         end = self.close(k + 1) if self.word(k) == "WITH" else None
         if end is None or not self.rebuild_options(k + 2, end):
@@ -1220,9 +1428,19 @@ class _Classifier:
                 self.depth[j] == 0
                 and j not in keywords
                 and (
-                    w in _MODEL_STRAY
+                    (
+                        w in _MODEL_STRAY
+                        and not (
+                            w == "MERGE"
+                            and statement == "ALTER PARTITION FUNCTION"
+                            and self.word(j + 1) == "RANGE"
+                        )
+                    )
+                    or (w in ("ENABLE", "DISABLE") and self.word(j + 1) == "TRIGGER")
                     or (w in ("UPDATE", "DELETE") and not self.fk_action(j))  # ON DELETE CASCADE
-                    or (w == "SET" and not self.fk_action(j - 1))  # ON DELETE SET NULL
+                    or (
+                        w == "SET" and not self.fk_action(j - 1) and statement != "ALTER EXTERNAL DATA SOURCE"
+                    )  # ON DELETE SET NULL
                     or (w == "IF" and self.word(j + 1) != "EXISTS")  # DROP COLUMN IF EXISTS
                 )
             )
@@ -1254,8 +1472,43 @@ class _Classifier:
         '(' has a place after a word or a name only (a type, a column list, an option list); in a
         DROP only after WITH; in a statement of _MODEL_NO_GROUP nowhere.
         """
-        rename = statement == "EXEC sp_rename"
+        rename = statement in ("EXEC sp_rename", "EXEC sp_extendedproperty")
         act = self.word(action) if action >= 0 else ""
+        words = _MODEL_WORDS
+        name_after = _MODEL_NAME_AFTER
+        reserved = _MODEL_RESERVED
+        if "PARTITION" in statement:
+            words = words | frozenset(
+                "PARTITION FUNCTION SCHEME RANGE LEFT RIGHT ALL TO SPLIT MERGE NEXT USED".split()
+            )
+            name_after = name_after | frozenset("PARTITION FUNCTION SCHEME TO USED".split())
+            reserved = reserved | frozenset("PARTITION FUNCTION SCHEME RANGE ALL TO USED".split())
+        elif "EXTERNAL" in statement:
+            words = words | frozenset(
+                "EXTERNAL DATA SOURCE FILE FORMAT LOCATION DATABASE_NAME CREDENTIAL "
+                "SHARD_MAP_NAME PUSHDOWN".split()
+            )
+            name_after = name_after | frozenset("SOURCE FORMAT CREDENTIAL".split())
+            reserved = reserved | frozenset("EXTERNAL DATA SOURCE FILE FORMAT".split())
+        elif statement in ("ENABLE TRIGGER", "DISABLE TRIGGER"):
+            words = words | frozenset("TRIGGER ALL".split())
+            name_after = name_after | frozenset("TRIGGER".split())
+            reserved = reserved | frozenset("TRIGGER ALL".split())
+        elif statement == "ALTER INDEX":
+            words = words | frozenset("DISABLE REBUILD ALL".split())
+            reserved = reserved | frozenset("DISABLE REBUILD ALL".split())
+        elif statement == "ALTER TABLE":
+            if act == "SWITCH":
+                words = words | frozenset("SWITCH PARTITION TO".split())
+                name_after = name_after | frozenset("TO".split())
+                reserved = reserved | frozenset("SWITCH PARTITION TO".split())
+            elif act in ("ENABLE", "DISABLE"):
+                words = words | frozenset("ENABLE DISABLE CHANGE_TRACKING TRIGGER ALL".split())
+                name_after = name_after | frozenset("TRIGGER".split())
+                reserved = reserved | frozenset("CHANGE_TRACKING TRIGGER ALL".split())
+            elif act in ("CHECK", "NOCHECK"):
+                words = words | frozenset("ALL".split())
+                reserved = reserved | frozenset("ALL".split())
         with_only = statement == "DROP INDEX" or act == "DROP"
         # the names that are columns with a type after them: ADD c int, ALTER COLUMN c int
         typed = {"ADD": ("ADD", ","), "ALTER": ("COLUMN",)}.get(act, ())
@@ -1294,8 +1547,8 @@ class _Classifier:
                 w = self.word(j)  # '' for a quoted identifier: never a keyword
                 if state == "dot":
                     state = ""
-                elif w in (_MODEL_RESERVED if state == "name" else _MODEL_WORDS):
-                    state, opener = ("name" if w in _MODEL_NAME_AFTER else ""), w
+                elif w in (reserved if state == "name" else words):
+                    state, opener = ("name" if w in name_after else ""), w
                     if w == "DEFAULT" and self.word(j - 1) == "SET":
                         state = ""  # ON DELETE SET DEFAULT is the whole action: no expression follows
                 elif state == "name":
@@ -1309,7 +1562,12 @@ class _Classifier:
 
 
 def classify_batch(
-    batch: chain.MigrationBatch, mode: str, created_tables: Collection[str] = (), *, path: str = ""
+    batch: chain.MigrationBatch,
+    mode: str,
+    created_tables: Collection[str] = (),
+    *,
+    path: str = "",
+    data_batches: bool = False,
 ) -> BatchFacts:
     """Classify one migration batch with the lexer only.
 
@@ -1319,7 +1577,7 @@ def classify_batch(
     """
     if mode not in ("tx", "nontx"):
         raise ValueError(f"unknown migration mode {mode!r}")
-    if batch.kind not in ("model", "data", "raw"):
+    if batch.kind not in ("model", "data", "raw", "ddl"):
         raise ValueError(f"unknown batch kind {batch.kind!r}")
     c = _Classifier(batch, path)
     c.parentheses()  # first: no other rule takes the token of this finding
@@ -1335,6 +1593,8 @@ def classify_batch(
         c.phrases(_SECURITY, "SECURITY_STATEMENT", why)
         if batch.kind == "data":
             c.data()
+        elif batch.kind == "ddl":
+            c.ddl(data_batches=data_batches)
         else:
             statement, creates = c.model(mode, created_tables)
     if mode == "nontx":
@@ -1480,6 +1740,8 @@ def _parse(files: Mapping[str, bytes]) -> _Parsed:
     migrations: dict[str, chain.Migration] = {}
     mods: list[modules.ModuleFile] = []
     for path in sorted(files):
+        if release.is_os_junk_file(path):
+            continue
         if _is_migration(path):
             migration = read(path, _read_migration, path, files[path])
             if migration is not None:
@@ -1572,13 +1834,66 @@ def secret_findings(path: str, data: bytes) -> list[Finding]:
     return [_finding("SECRET_LITERAL", path, line, message) for line in lines]
 
 
+def working_tree_findings(root: release.StrPath) -> list[Finding]:
+    """N4-03: case-mismatched layout names on disk (e.g. Schema/, Migrations/, schema/Tables/)."""
+    return _sorted(
+        [
+            _finding("TREE_INVALID", path, 1, problem)
+            for path, problem in release.working_tree_case_problems(root)
+        ]
+    )
+
+
+def create_schema_line(batch: chain.MigrationBatch) -> int | None:
+    """The 1-based file line of CREATE SCHEMA in a migration batch, or None."""
+    sig = lex.significant(lex.tokens(batch.text))
+    for i in range(len(sig) - 1):
+        if _word(sig[i]) == "CREATE" and _word(sig[i + 1]) == "SCHEMA":
+            return batch.first_line - 1 + sig[i].line
+    return None
+
+
 def _path_findings(files: Mapping[str, bytes], table_file_check: TableFileCheck | None) -> list[Finding]:
-    """Unknown paths under schema/ and migrations/; the table-class files."""
+    """Unknown paths under schema/ and migrations/; case-mismatched layout names; table-class files."""
     out: list[Finding] = []
     for path in sorted(files):
-        root = path.split("/", 1)[0]
+        if release.is_os_junk_file(path):
+            continue
+        parts = path.split("/")
+        root = parts[0]
+        case = release.root_case_problem(root)
+        if case is not None:
+            out.append(_finding("TREE_INVALID", path, 1, case))
+            continue
+        if root == "schema" and len(parts) >= 2:
+            sub_case = release.schema_dir_case_problem(parts[1])
+            if sub_case is not None:
+                out.append(_finding("TREE_INVALID", path, 1, sub_case))
+                continue
+        if (
+            root == "migrations"
+            and len(parts) == 2
+            and parts[1] != "migrations.sum"
+            and (parts[1].casefold() == "migrations.sum" or parts[1].upper() == "MIGRATIONS.SUM")
+        ):
+            out.append(
+                _finding(
+                    "TREE_INVALID",
+                    path,
+                    1,
+                    f"the name {parts[1]!r} under migrations/ must be 'migrations.sum', in lower case: "
+                    "a file system without letter case reads it as 'migrations.sum', and a release does "
+                    "not hold it",
+                )
+            )
+            continue
         kind = _kind(path)
-        known = path in (chain.SUM_PATH, chain.TOMBSTONES_PATH) or _is_migration(path) or kind is not None
+        known = (
+            path in (chain.SUM_PATH, chain.TOMBSTONES_PATH)
+            or _is_migration(path)
+            or kind is not None
+            or security.is_security_path(path)
+        )
         if root in ("schema", "migrations") and not known:
             out.append(
                 _finding(
@@ -1657,21 +1972,28 @@ def _chain_findings(files: Mapping[str, bytes], parsed: _Parsed) -> list[Finding
     return out
 
 
-def _data_line(batch: chain.MigrationBatch) -> int:
-    """The file line of the '-- azsqlcd:data' line of a data batch: the first line of the batch."""
-    line = next((d.line for d in lex.directives(batch.text) if d.name == "data"), 1)
+def _directive_line(batch: chain.MigrationBatch, name: str) -> int:
+    """The file line of the '-- azsqlcd:<name>' line of a batch."""
+    line = next((d.line for d in lex.directives(batch.text) if d.name == name), 1)
     return batch.first_line - 1 + line
 
 
 def _migration_findings(
-    path: str, migration: chain.Migration, data_batches: bool, withdrawn: bool = False
+    path: str,
+    migration: chain.Migration,
+    data_batches: bool,
+    withdrawn: bool = False,
+    *,
+    schema_owner_policy: str = config.SCHEMA_OWNER_DEPLOY_USER,
+    allow_unmodelled_ddl: bool = False,
 ) -> list[Finding]:
     """data_batches: [project] data_batches of azsqlcd.toml. When it is false, a data batch is one
     DATA000 finding and no other rule reads the batch.
 
-    withdrawn: the chain line of the migration says `withdrawn`. Then PAR001 is not reported: the
-    file is merged and can never change (CHN004), no database that did not run it is sent it, and
-    the finding would stop the pull request of the withdrawal and every later one."""
+    withdrawn: the chain line of the migration says `withdrawn`. Then PAR001 and
+    SCHEMA_CREATE_FORBIDDEN are not reported: the file is merged and can never change (CHN004),
+    no database that did not run it is sent it, and the finding would stop the pull request of the
+    withdrawal and every later one."""
     out: list[Finding] = []
     if migration.mode == "nontx" and migration.expected_minutes is None:
         out.append(
@@ -1699,11 +2021,31 @@ def _migration_findings(
                 )
                 out.append(_finding("ALLOW_FORMAT", path, batch.first_line - 1 + t.line, message))
         if batch.kind == "data" and not data_batches:
-            out.append(_finding("DATA000", path, _data_line(batch), _DATA_OFF))
+            out.append(_finding("DATA000", path, _directive_line(batch, "data"), _DATA_OFF))
             continue
-        facts = classify_batch(batch, migration.mode, created, path=path)
+        if batch.kind == "ddl" and not allow_unmodelled_ddl:
+            out.append(_finding("DDL000", path, _directive_line(batch, "ddl"), _DDL_OFF))
+            continue
+        facts = classify_batch(batch, migration.mode, created, path=path, data_batches=data_batches)
         out += [f for f in facts.findings if not (withdrawn and f.code == "PAR001")]
         out += _allow_findings(path, batch, facts)
+        if (
+            schema_owner_policy == config.SCHEMA_OWNER_DBA_PRECREATED
+            and not withdrawn
+            and batch.kind in ("model", "raw", "ddl")
+        ):
+            line = create_schema_line(batch)
+            if line is not None:
+                out.append(
+                    _finding(
+                        "SCHEMA_CREATE_FORBIDDEN",
+                        path,
+                        line,
+                        "CREATE SCHEMA is forbidden when [project] schema_owner_policy = "
+                        "'dba_precreated' in azsqlcd.toml; an administrator must pre-create the "
+                        "schema (for example CREATE SCHEMA [name] AUTHORIZATION [dbo])",
+                    )
+                )
         created.update(facts.creates_tables)
     return out
 
@@ -1866,7 +2208,7 @@ def _file_keys(path: str, module_keys: Mapping[str, str]) -> list[str]:
     if kind is None:
         return []
     stem = names.key_for_path(path)[1]
-    if kind == "SCHEMA":
+    if kind in names.ONE_PART_KINDS:
         return [names.object_key(kind, None, stem)]
     return [
         names.object_key(kind, stem[:at], stem[at + 1 :])
@@ -1936,11 +2278,59 @@ def _product_findings(
     return out
 
 
+def _env_var_findings(files: Mapping[str, bytes], cfg: config.Config | None) -> list[Finding]:
+    """Validate ${AZSQLCD_VAR_<NAME>} placeholders across all configured environments."""
+    if cfg is None:
+        return []
+    out: list[Finding] = []
+    prod_env = cfg.env.get("prod")
+    if prod_env is not None:
+        for var_name, token in config.prod_env_var_warnings(prod_env.vars):
+            out.append(
+                _finding(
+                    "ENV_VAR_MISMATCH",
+                    _CONFIG_PATH,
+                    1,
+                    f"[env.prod.vars].{var_name} holds non-prod token {token!r}",
+                )
+            )
+    for path in sorted(files):
+        if security.is_security_path(path):
+            continue
+        if not (path.startswith("schema/") or path.startswith("migrations/")):
+            continue
+        if not path.endswith(".sql"):
+            continue
+        try:
+            text = files[path].decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        refs = config.find_env_var_refs(text)
+        if not refs:
+            continue
+        for var_name in refs:
+            missing_envs = [
+                env_name for env_name, env_obj in cfg.env.items() if var_name not in env_obj.vars_map
+            ]
+            if missing_envs:
+                out.append(
+                    _finding(
+                        "ENV_VAR_MISSING",
+                        path,
+                        1,
+                        f"${{AZSQLCD_VAR_{var_name}}} is not defined in [env.<name>.vars] for: "
+                        f"{', '.join(missing_envs)}",
+                    )
+                )
+    return out
+
+
 def lint_repo(
     files: Mapping[str, bytes],
     *,
     table_file_check: TableFileCheck | None = None,
     parsed: _Parsed | None = None,
+    root: release.StrPath | None = None,
 ) -> list[Finding]:
     """The rules that need one revision. files: path -> file bytes, as release.read_tree returns.
 
@@ -1952,24 +2342,53 @@ def lint_repo(
     for that batch; true gives the data rules.
 
     parsed: parse_revision(files) when the caller has it already; else the files are read here.
+    root: optional working-tree directory; when given, on-disk directory casing is checked (N4-03).
     """
+    files = {path: data for path, data in files.items() if not release.is_os_junk_file(path)}
     if parsed is None:
         parsed = _parse(files)
     out = list(parsed.findings)
+    if root is not None:
+        out += working_tree_findings(root)
     found, problem = _read_config(files)
     if problem is not None:
         out.append(_finding("CONFIG_INVALID", _CONFIG_PATH, 1, problem))
     data_batches = found is not None and found.project.data_batches
+    allow_unmodelled_ddl = found is not None and found.project.allow_unmodelled_ddl
+    schema_owner_policy = (
+        found.project.schema_owner_policy if found is not None else config.SCHEMA_OWNER_DEPLOY_USER
+    )
     out += _scope_findings(files, parsed, None if found is None else found.scope)
     out += _product_findings(files, parsed, found)
+    out += _env_var_findings(files, found)
+    sec_enabled = found is not None and found.security.enabled
+    env_vars_by_env = (
+        {e_name: e_obj.vars_map for e_name, e_obj in found.env.items()} if found is not None else {}
+    )
+    for sf in security.lint_security(files, enabled=sec_enabled, env_vars_by_env=env_vars_by_env):
+        # Avoid duplicating ENV_VAR_MISMATCH already emitted by _env_var_findings for azsqlcd.toml
+        if sf.code == "ENV_VAR_MISMATCH" and any(
+            f.code == "ENV_VAR_MISMATCH" and f.path == _CONFIG_PATH for f in out
+        ):
+            continue
+        out.append(Finding(sf.code, sf.severity, sf.path, sf.line, sf.message))
     for path in files:
+        if security.is_security_path(path) and sec_enabled:
+            continue  # security.lint_security already checks SECRET_LITERAL / SECURITY_PASSWORD_FORBIDDEN
         out += secret_findings(path, files[path])
     out += _path_findings(files, table_file_check)
     out += _chain_findings(files, parsed)
     withdrawn = {entry.file for entry in parsed.chain.entries if entry.withdrawn} if parsed.chain else set()
     for migration in parsed.migrations.values():
         path = f"migrations/{migration.file}"
-        out += _migration_findings(path, migration, data_batches, migration.file in withdrawn)
+        out += _migration_findings(
+            path,
+            migration,
+            data_batches,
+            migration.file in withdrawn,
+            schema_owner_policy=schema_owner_policy,
+            allow_unmodelled_ddl=allow_unmodelled_ddl,
+        )
     out += _module_findings(parsed.modules)
     out += _tombstone_findings(files, parsed)
     return _sorted(out)
@@ -2079,6 +2498,8 @@ def lint_change(
 
     parsed: parse_revision(head_files) when the caller has it already; else the files are read here.
     """
+    base_files = {path: data for path, data in base_files.items() if not release.is_os_junk_file(path)}
+    head_files = {path: data for path, data in head_files.items() if not release.is_os_junk_file(path)}
     base_chain = _read_sum(base_files)
     base_tombstones = {t.object_key for t in _read_tombstones(base_files)}
     head = parsed if parsed is not None else _parse(head_files)
@@ -2086,6 +2507,7 @@ def lint_change(
     project = None if found is None else found.project
     scope = None if found is None else found.scope
     data_batches = project is not None and project.data_batches
+    allow_unmodelled_ddl = project is not None and project.allow_unmodelled_ddl
     table_model = project is not None and project.table_model
     out: list[Finding] = []
 
@@ -2193,8 +2615,12 @@ def lint_change(
                 for d in batch.directives
                 if isinstance(d, chain.DeployModule)
             }
-            if batch.kind == "model" or (batch.kind == "data" and not data_batches):
-                continue  # a data batch that is switched off is DATA000 in lint_repo
+            if (
+                batch.kind == "model"
+                or (batch.kind == "data" and not data_batches)
+                or (batch.kind == "ddl" and not allow_unmodelled_ddl)
+            ):
+                continue  # a disabled batch is DATA000 or DDL000 in lint_repo
             covered = deployed | {
                 _fold(_name_parts(d.object))
                 for d in batch.directives

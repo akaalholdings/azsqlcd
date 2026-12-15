@@ -2,11 +2,15 @@
 
 A command-line tool for end-to-end CI/CD of Azure SQL Database, run by GitHub Actions.
 
-- Object files in git are the source of truth for one database in five environments.
+- Object files in git are the source of truth for one database in up to five environments (tables,
+  partition functions and schemes, external objects, views including indexed views, procedures,
+  functions, triggers, extended properties, Change Tracking, and optional declarative security).
 - Table changes are ordered, reviewed migrations. With `table_model = true` the tool writes them
-  and proves them against the object files, with no database.
+  and proves them against the object files, with no database. Non-data DDL outside the model uses
+  the opt-in `-- azsqlcd:ddl` escape hatch (`UNMODELLED_DDL`, zero DML enforced).
 - Views, procedures, functions and triggers deploy by checksum with `CREATE OR ALTER`.
-- One release is promoted dev > sandbox > test > preprod > prod, with a plan and an approval gate.
+- One release is promoted dev > sandbox > test > preprod > prod (or a configured subset), with a
+  plan and an approval gate.
 - Every run ends with an exit code and a reason code that tell what happened to the database.
 
 Azure SQL Database only. Python 3.12 or newer. The core uses the standard library only; the
@@ -44,10 +48,17 @@ applicable), `tests/live`, every automatic spike item, L8 on the second database
 L14, and L13 in part. On 2026-10-28 a check of columnstore alignment on partitioned tables.
 
 The features of 0.3.0 (`[scope]`, `align`, parking, product holds, `[env.<name>] not_managed`,
-constraint-name drift, transitive dependants) are proven against the fake engine. A live
-end-to-end run of them on 2026-10-28 (`docs/live-testing.md`, section 13) found defects in `align`
-and in `resolve --mark-applied` where a product is held; they are fixed and tested against the
-fake, and that run was not repeated.
+constraint-name drift, transitive dependants) passed live scenario runs on 2026-10-28
+(`docs/live-testing.md`, section 13).
+
+The additions of 1.0.0 (partition functions and schemes, per-partition compression, external
+objects with `[env.<name>.vars]`, indexed views, extended properties, Change Tracking, explicit
+constraint/trigger/index state DDL, `-- azsqlcd:ddl`, `fmt`, `adopt`, `plan --connect-only`,
+opt-in `[security]`, workflow updates, non-weakening `setup_repo.py`, and upgraded `port_to_org.py`)
+are proven by the full offline unit and fake-database closed-loop test suite (including a
+2,000-table verify benchmark under 1 s). They have not yet run against a live Azure SQL Database or
+live GitHub Actions runners. Use `scripts/live_cli_e2e.py` against a disposable Azure SQL Database
+to verify the 1.0.0 build live before porting (`docs/live-testing.md`, section 14).
 
 On GitHub Actions (a scratch demo repository, 2026-10-07): the workflows ran up to the Azure login
 step. Green: release create, `verify` (pass, and fail as required), dispatch of an existing

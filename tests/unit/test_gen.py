@@ -1235,3 +1235,27 @@ def test_a_revision_that_git_cannot_resolve_is_named_in_the_refusal(tmp_path: Pa
     # verify: the ref of the base, read exactly
     (finding,) = [f for f in gen.verify(repo, "refs/remotes/origin/main") if f.code == "GIT_FAILED"]
     assert "'refs/remotes/origin/main'" in finding.message
+
+
+def test_write_resum_preserves_old_migrations_when_staging_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """N4-13: write_resum stages files before removing obsolete names, so a failure keeps old files."""
+    repo, main_sum, my_line = collided(tmp_path)
+    R.commit(
+        repo,
+        "merge main",
+        {"migrations/migrations.sum": R.EMPTY_SUM + my_line + main_sum.splitlines()[1] + "\n"},
+    )
+    result = gen.resum(repo, "main")
+    original = (repo / "migrations/0001__mine.sql").read_bytes()
+
+    def boom(_src: object, _dst: object) -> None:
+        raise PermissionError("locked")
+
+    monkeypatch.setattr("os.replace", boom)
+    with pytest.raises(PermissionError):
+        gen.write_resum(repo, result)
+
+    assert (repo / "migrations/0001__mine.sql").read_bytes() == original
+    assert not list((repo / "migrations").glob("*.tmp"))

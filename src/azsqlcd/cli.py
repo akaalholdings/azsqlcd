@@ -52,11 +52,20 @@ from azsqlcd import (
     products,
     release,
     runner,
+    security,
     state,
     tables,
     trace,
 )
-from azsqlcd.config import ENVIRONMENTS, Config, for_env, load_config, resolve_target, targets_matrix
+from azsqlcd.config import (
+    ENVIRONMENTS,
+    Config,
+    for_env,
+    load_config,
+    resolve_target,
+    security_client_id,
+    targets_matrix,
+)
 from azsqlcd.errors import Exit, ToolError, refused, retry_safe, unknown
 from azsqlcd.session import (
     AUTH_SQL,
@@ -88,7 +97,7 @@ _REASON_CODE = re.compile(r"[A-Z][A-Z0-9_]*")
 _MARKUP = re.compile(r"([\\`*\[\]~|])")
 _URL_SAFE = "/:?#@!$&'*+,;=%"  # not ( ) < > [ ] and space: they would end the address
 # The commands that open a session: each call of one writes a triage log.
-_DATABASE_COMMANDS = frozenset({"plan", "deploy", "drift", "export", "baseline", "resolve", "align"})
+_DATABASE_COMMANDS = frozenset({"plan", "deploy", "drift", "export", "baseline", "resolve", "align", "adopt"})
 # Their --out holds plan.json and report.json, so the log goes to <out>/logs beside them. The --out
 # of export and of drift is a directory of repository files: no log goes there.
 _OUT_OF_THE_RUN = frozenset({"plan", "deploy", "baseline", "resolve"})
@@ -293,8 +302,8 @@ def _release(call: _Call) -> tuple[release.Bundle, Config]:
     return bundle, for_env(_config_of(bundle.files, "the release"), call.args.env)
 
 
-def _hooks(bundle: release.Bundle, config: Config) -> tables.Hooks | None:
-    return tables.Hooks(bundle, config) if config.project.table_model else None
+def _hooks(bundle: release.Bundle, config: Config, env: str | None = None) -> tables.Hooks | None:
+    return tables.Hooks(bundle, config, env=env) if config.project.table_model else None
 
 
 def _repo_url() -> str | None:
@@ -416,7 +425,8 @@ def _lint(files: Mapping[str, bytes]) -> list[lint.Finding]:
 
 # ------------------------------------------------------------------ offline commands
 def _cmd_lint(call: _Call) -> None:
-    errors = _report_findings(call, _lint(gen.read_working_tree(call.args.root)))
+    findings = lint.working_tree_findings(call.args.root) + _lint(gen.read_working_tree(call.args.root))
+    errors = _report_findings(call, sorted(set(findings), key=lambda f: (f.path, f.line, f.code, f.message)))
     if errors:
         raise refused("LINT_FAILED", errors)
 
@@ -450,7 +460,10 @@ def _base_commit(root: str, revision: str) -> str:
 
 
 def _cmd_verify(call: _Call) -> None:
-    errors = _report_findings(call, gen.verify(call.args.root, _base_commit(call.args.root, call.args.base)))
+    findings = lint.working_tree_findings(call.args.root) + gen.verify(
+        call.args.root, _base_commit(call.args.root, call.args.base)
+    )
+    errors = _report_findings(call, sorted(set(findings), key=lambda f: (f.path, f.line, f.code, f.message)))
     if errors:
         raise refused("VERIFY_FAILED", errors)
 
@@ -581,7 +594,7 @@ def _largest_nontx_minutes(files: Mapping[str, bytes]) -> int | None:
 def _cmd_targets(call: _Call) -> None:
     bundle = release.read_bundle(call.args.bundle, call.args.digest)
     config = _config_of(bundle.files, "the release")
-    matrix = targets_matrix(config, call.args.env)
+    matrix = targets_matrix(config, call.args.env, wave=call.args.wave)
     # a job timeout must not act as a client timeout on a long build (Part 2 (i))
     timeout = config.env[call.args.env].job_timeout_minutes
     largest = _largest_nontx_minutes(bundle.files)
@@ -654,7 +667,32 @@ def _cmd_products(call: _Call) -> None:
 
 
 def _cmd_setup_sql(call: _Call) -> None:
-    call.say(state.setup_sql(_root_config(call.args.root), call.args.env, call.args.target))
+    cfg = _root_config(call.args.root)
+    if call.args.security:
+        if not cfg.security.enabled:
+            raise refused(
+                "SECURITY_DISABLED",
+                "[security] enabled is false in azsqlcd.toml; set enabled = true under [security] "
+                "before generating the security setup script",
+            )
+        resolve_target(cfg, call.args.env, call.args.target)
+        client_id = security_client_id(cfg, call.args.env)
+        if client_id is None:
+            raise refused(
+                "CONFIG_INVALID",
+                f"no security_identity is configured for environment {call.args.env!r}",
+                key=f"env.{call.args.env}.security_identity",
+            )
+        call.say(
+            security.setup_security_sql(
+                cfg.project.name,
+                call.args.env,
+                client_id,
+                mode=cfg.security.mode,
+            )
+        )
+        return
+    call.say(state.setup_sql(cfg, call.args.env, call.args.target))
 
 
 # ------------------------------------------------------------------ plan and deploy
@@ -779,8 +817,77 @@ def _plan_summary(computed: plan.Plan, auth: str | None = None) -> list[str]:
     return parts
 
 
+def _cmd_fmt(call: _Call) -> None:
+    args = call.args
+    result = gen.format_repo(args.root, check=args.check)
+    if args.check:
+        if result.changed:
+            for path in result.changed:
+                call.say(f"needs format: {path}")
+            raise refused(
+                "FMT_CHECK_FAILED",
+                f"{len(result.changed)} table-class file(s) are not in canonical NF000 form "
+                f"(first: {result.changed[0]}). Run `azsqlcd fmt` to format them",
+                files=list(result.changed),
+            )
+        call.say(f"{result.checked} table-class file(s) checked: all in canonical NF000 form")
+        return
+    for path in result.changed:
+        call.say(f"formatted {path}")
+    call.say(f"{result.checked} table-class file(s) checked; {len(result.changed)} formatted")
+
+
+def _cmd_adopt(call: _Call) -> None:
+    args = call.args
+    config = _root_config(args.root)
+    _, target = resolve_target(config, args.env, args.target)
+    with _read_session(call, config) as db:
+        plan.check_fence(catalog.fence_facts(db), target.database)
+        adopted = onboard.adopt_object(db, config, args.object)
+    out = Path(args.out if args.out is not None else args.root)
+    dest = out / adopted.path
+    if dest.exists() and not args.overwrite:
+        raise refused(
+            "ADOPT_FILE_EXISTS",
+            f"{dest} already exists; pass --overwrite to replace it",
+            path=adopted.path,
+        )
+    _write(dest, adopted.data)
+    call.say(f"adopted {adopted.key} -> {adopted.path}")
+    for step in adopted.next_steps:
+        call.say(f"next: {step}")
+    call.summary.append(f"Adopted `{_md(adopted.key)}` to `{_md(adopted.path)}`.\n")
+
+
 def _cmd_plan(call: _Call) -> None:
     args = call.args
+    if args.connect_only:
+        if args.bundle is not None:
+            _, config = _release(call)
+        else:
+            config = _root_config(args.root)
+        provider = _token_provider(call)
+        token = None if isinstance(provider, SqlLogin) else provider.get()
+        minutes = None if token is None else int((token.expires_on - time.time()) // 60)
+        with _read_session(call, config) as db:
+            checked = plan.connect_check(db, config, args.env, args.target, token_minutes_left=minutes)
+        if args.out is not None:
+            out_dir = _out_dir(call)
+            if out_dir is not None:
+                _write(out_dir / "connect-check.json", checked.to_json())
+        call.say(
+            f"connect-only OK: {checked.target_id} ({checked.environment}) -> "
+            f"{checked.database} on {checked.server} ({checked.service_objective})"
+        )
+        call.say(
+            f"recorded: r{checked.recorded_release_seq} {checked.recorded_git_sha or '(no run ended ok)'}"
+        )
+        call.say(
+            f"permissions: VIEW DEFINITION={'yes' if checked.has_view_definition else 'no'}, "
+            f"VIEW DATABASE STATE={'yes' if checked.has_view_database_state else 'no'}"
+        )
+        call.outputs |= {"pending": "false", "connect_only": "true"}
+        return
     out = _out_dir(call)
     bundle, config = _release(call)
     sessions = _sessions(call, config, read_only=True)
@@ -798,11 +905,22 @@ def _cmd_plan(call: _Call) -> None:
             repo_url=_repo_url(),
             open_second_session=sessions,
             token_minutes_left=None if token is None else int((token.expires_on - time.time()) // 60),
-            table_hooks=_hooks(bundle, config),
+            table_hooks=_hooks(bundle, config, args.env),
         )
     if out is not None:
         _write(out / "plan.json", _signed(computed, call.auth).to_json())
-    call.outputs |= {"pending": str(computed.pending).lower(), "plan_sha256": computed.plan_sha256}
+    call.outputs |= {
+        "pending": str(computed.pending).lower(),
+        "plan_sha256": computed.plan_sha256,
+        "plan_outcome": computed.outcome,
+        "exact_release_applied": (
+            "true"
+            if computed.exact_release_applied is True
+            else "false"
+            if computed.exact_release_applied is False
+            else ""
+        ),
+    }
     for line in _plan_lines(computed, call.auth):
         call.say(line)
     call.summary += _plan_summary(computed, call.auth)
@@ -828,6 +946,10 @@ def _run_report(call: _Call, report: runner.Report, out: Path | None, plan_file:
             _write_after_run(call, out / "plan.json", _signed(report.plan, call.auth).to_json())
     if report.plan_sha256:
         call.outputs["plan_sha256"] = report.plan_sha256
+    if report.plan is not None:
+        call.outputs["plan_outcome"] = report.plan.outcome
+        if report.plan.exact_release_applied is not None:
+            call.outputs["exact_release_applied"] = str(report.plan.exact_release_applied).lower()
     facts = [
         ("Target", f"{report.target_id} ({report.environment})"),
         ("Release", f"r{report.release_seq} {report.git_sha}"),
@@ -894,8 +1016,29 @@ def _cmd_deploy(call: _Call) -> None:
     args = call.args
     out = _out_dir(call)
     bundle, config = _release(call)
-    expected = None if args.inline_plan else _expected_plan(args.expect_plan_file)
     sessions = _sessions(call, config)
+    if args.security:
+        expected_sec = _expected_plan(args.expect_plan_file) if args.expect_plan_file else None
+        _run(
+            call,
+            out,
+            lambda: runner.deploy_security(
+                bundle,
+                config,
+                args.env,
+                args.target,
+                expect_plan=expected_sec,
+                inline_plan=args.inline_plan,
+                session_factory=sessions,
+                token_provider=_token_provider(call),
+                audit=_audit(call),
+                tool_version=__version__,
+                tool_digest=release.tool_digest(),
+            ),
+            plan_file=False,
+        )
+        return
+    expected = None if args.inline_plan else _expected_plan(args.expect_plan_file)
     _run(
         call,
         out,
@@ -912,7 +1055,8 @@ def _cmd_deploy(call: _Call) -> None:
             tool_version=__version__,
             tool_digest=release.tool_digest(),
             repo_url=_repo_url(),
-            table_hooks=_hooks(bundle, config),
+            table_hooks=_hooks(bundle, config, args.env),
+            verify_clean_plan=args.verify_clean,
         ),
         plan_file=args.inline_plan,
     )
@@ -924,6 +1068,8 @@ def _cmd_drift(call: _Call) -> None:
     out = _out_dir(call)
     bundle, config = _release(call)
     _, target = resolve_target(config, args.env, args.target)
+    hooks = _hooks(bundle, config, args.env)
+    withdrawn_note: str | None = None
     with _read_session(call, config) as db:
         if args.export is not None and out is not None:
             plan.check_fence(catalog.fence_facts(db), target.database)
@@ -931,11 +1077,49 @@ def _cmd_drift(call: _Call) -> None:
             _write(out / path, data)
             call.say(f"wrote {out / path}")
             return
-        found = onboard.drift(db, bundle, config, args.env, args.target, _hooks(bundle, config))
+        found = onboard.drift(db, bundle, config, args.env, args.target, hooks)
+        if plan.has_withdrawn_without_replacement(bundle):
+            recorded = plan.scoped_state(state.read_state(db), config.scope)
+            w_files, w_objects = plan.withdrawn_applied_drift(db, bundle, recorded, hooks)
+            extra: list[onboard.DriftItem] = []
+            if w_objects:
+                for item in w_objects:
+                    for prop in item["properties"]:
+                        extra.append(
+                            onboard.DriftItem(
+                                str(item["object"]),
+                                str(prop),
+                                item.get("expected_sha256"),
+                                item.get("live_sha256"),
+                                onboard.MANAGED,
+                            )
+                        )
+                withdrawn_note = (
+                    f"WITHDRAWN_APPLIED: {', '.join(w_files)} was withdrawn with no replacement after "
+                    "this database applied it; compare with the table files, repair by hand, and run "
+                    "azsqlcd resolve --accept-drift"
+                )
+            elif w_files and hooks is None:
+                for w_file in w_files:
+                    extra.append(
+                        onboard.DriftItem(f"MIGRATION:{w_file}", "withdrawn", None, None, onboard.MANAGED)
+                    )
+                withdrawn_note = (
+                    f"WITHDRAWN_APPLIED: {', '.join(w_files)} was withdrawn with no replacement after "
+                    "this database applied it; compare this database with the files and repair by hand"
+                )
+            if extra:
+                merged = sorted(
+                    set((*found.items, *extra)), key=lambda item: (item.object_key, item.property)
+                )
+                found = dataclasses.replace(found, items=tuple(merged))
     # object, property and two hashes; never definition text (A25)
     for item in found.items:  # '-': an unmanaged object has no recorded hash and no live hash
         hashes = f"{item.stored_hash or '-'} {item.live_hash or '-'}"
         call.say(f"{item.cls} {item.object_key} {item.property} {hashes}")
+    if withdrawn_note is not None:
+        call.say(withdrawn_note)
+        call.summary.append(f"- {_md(withdrawn_note)}\n")
     if found.items:
         rows = [
             (i.cls, i.object_key, i.property, i.stored_hash or "", i.live_hash or "") for i in found.items
@@ -1075,7 +1259,7 @@ def _cmd_baseline(call: _Call) -> None:
         "confirm_database": args.confirm_database,
         "tool_version": __version__,
         "tool_digest": release.tool_digest(),
-        "table_hooks": _hooks(bundle, config),
+        "table_hooks": _hooks(bundle, config, args.env),
         "schema": args.schema,
     }
     done: list[onboard.BaselineResult] = []
@@ -1148,8 +1332,11 @@ def _cmd_resolve(call: _Call) -> None:
     bundle, config = _release(call)
     action = next(name for name in _RESOLVE_ACTIONS if getattr(args, name) is not None)
     subject = getattr(args, action)
-    if args.force_no_readback and action != "mark_applied":
-        raise refused("RESOLVE_NOT_APPLICABLE", "--force-no-readback is for --mark-applied only")
+    if args.force_no_readback and action not in ("mark_applied", "mark_not_applied"):
+        raise refused(
+            "RESOLVE_NOT_APPLICABLE",
+            "--force-no-readback is for --mark-applied and --mark-not-applied only",
+        )
     if action == "rebind_environment" and subject != args.env:
         raise refused(
             "REBIND_ENV_MISMATCH",
@@ -1166,12 +1353,14 @@ def _cmd_resolve(call: _Call) -> None:
         "tool_digest": release.tool_digest(),
     }
     where = (bundle, config, args.env, args.target)
-    hooks = _hooks(bundle, config)
+    hooks = _hooks(bundle, config, args.env)
     bodies: dict[str, Callable[[], runner.Report]] = {
         "mark_applied": lambda: runner.mark_applied(
             *where, subject, table_hooks=hooks, force_no_readback=args.force_no_readback, **common
         ),
-        "mark_not_applied": lambda: runner.mark_not_applied(*where, subject, **common),
+        "mark_not_applied": lambda: runner.mark_not_applied(
+            *where, subject, force_no_readback=args.force_no_readback, **common
+        ),
         "accept_drift": lambda: runner.accept_drift(*where, subject, table_hooks=hooks, **common),
         "adopt_module": lambda: runner.adopt_module(*where, subject, **common),
         "clear_run": lambda: runner.clear_run(*where, subject, **common),
@@ -1331,6 +1520,16 @@ def _utc(text: str) -> datetime:
     return value
 
 
+def _positive_int(text: str) -> int:
+    try:
+        value = int(text)
+    except ValueError:
+        value = 0
+    if value < 1:
+        raise argparse.ArgumentTypeError("must be a positive integer (1 or greater)")
+    return value
+
+
 _LOG_DIR_HELP = (
     "directory of the triage logs. Default: the variable AZSQLCD_LOG_DIR; else <--out>/logs for "
     "plan, deploy, baseline and resolve; else .azsqlcd/logs in the working directory"
@@ -1385,6 +1584,12 @@ def parsers() -> tuple[argparse.ArgumentParser, dict[str, argparse.ArgumentParse
         return command
 
     add("lint", _cmd_lint, root, help="file rules, batch classifier, allow lines, tombstones")
+    formatted = add(
+        "fmt", _cmd_fmt, root, help="format table-class files under schema/ to canonical NF000 form"
+    )
+    formatted.add_argument(
+        "--check", action="store_true", help="check only: write nothing, exit 22 if any file differs"
+    )
     verify = add(
         "verify", _cmd_verify, root, help="lint, chain, module rules and the proof of a pull request"
     )
@@ -1428,7 +1633,16 @@ def parsers() -> tuple[argparse.ArgumentParser, dict[str, argparse.ArgumentParse
         "--out", required=True, metavar="DIR", help="directory for bundle.tar and manifest.json"
     )
 
-    add("targets", _cmd_targets, bundle, help="the targets of an environment, for the workflow matrix")
+    targets_cmd = add(
+        "targets", _cmd_targets, bundle, help="the targets of an environment, for the workflow matrix"
+    )
+    targets_cmd.add_argument(
+        "--wave",
+        type=_positive_int,
+        default=None,
+        metavar="N",
+        help="only include targets assigned to rollout wave N (canary / batched production rollout)",
+    )
     listed = add("products", _cmd_products, root, help="the products of azsqlcd.toml (offline)")
     listed.add_argument("--env", metavar="E", help="also what the files hold back from this environment")
     listed.add_argument(
@@ -1437,14 +1651,45 @@ def parsers() -> tuple[argparse.ArgumentParser, dict[str, argparse.ArgumentParse
     setup = add("setup-sql", _cmd_setup_sql, root, help="print the script that an administrator runs once")
     setup.add_argument("--env", required=True, metavar="E", help="environment of azsqlcd.toml")
     setup.add_argument("--target", required=True, metavar="T", help="target id of azsqlcd.toml")
+    setup.add_argument(
+        "--security",
+        action="store_true",
+        help="print the opt-in least-privilege security setup script ([security] enabled = true)",
+    )
 
-    planned = add("plan", _cmd_plan, bundle, target, help="read-only plan of a release for a target")
-    planned.add_argument("--out", required=True, metavar="DIR", help="directory for plan.json")
+    planned = add("plan", _cmd_plan, root, target, help="read-only plan of a release for a target")
+    planned.add_argument(
+        "--bundle",
+        metavar="DIR",
+        help="directory of bundle.tar and manifest.json (required unless --connect-only)",
+    )
+    planned.add_argument(
+        "--digest", metavar="D", help="digest of the release (required unless --connect-only)"
+    )
+    planned.add_argument("--env", required=True, metavar="E", help="environment of azsqlcd.toml")
+    planned.add_argument(
+        "--out", metavar="DIR", help="directory for plan.json (required unless --connect-only)"
+    )
+    planned.add_argument(
+        "--connect-only",
+        action="store_true",
+        help="verify connection, fence, state tables and read permissions with zero writes",
+    )
 
     deploy = add("deploy", _cmd_deploy, bundle, target, help="apply a release to a target")
-    which = deploy.add_mutually_exclusive_group(required=True)
+    which = deploy.add_mutually_exclusive_group(required=False)
     which.add_argument("--expect-plan-file", metavar="FILE", help="plan.json of the plan job")
     which.add_argument("--inline-plan", action="store_true", help="plan under the lock (not gated only)")
+    deploy.add_argument(
+        "--security",
+        action="store_true",
+        help="apply declarative security files under schema/security/ using the security identity",
+    )
+    deploy.add_argument(
+        "--verify-clean",
+        action="store_true",
+        help="recompute a fresh plan under the deploy lock after commit and fail if any work remains",
+    )
     deploy.add_argument("--out", required=True, metavar="DIR", help="directory for report.json")
     deploy.add_argument(
         "--approved-by", metavar="LOGINS", help="who approved the run, for the run row (audit)"
@@ -1468,6 +1713,23 @@ def parsers() -> tuple[argparse.ArgumentParser, dict[str, argparse.ArgumentParse
     export.add_argument("--env", required=True, metavar="E", help="environment of azsqlcd.toml")
     export.add_argument("--out", required=True, metavar="DIR", help="schema/ and onboarding/<env>/ go here")
     export.add_argument("--schema", metavar="NAME", help="export this one schema: onboard schema by schema")
+
+    adopted = add(
+        "adopt",
+        _cmd_adopt,
+        root,
+        target,
+        help="read-only: export one live unmanaged object into its canonical repository file",
+    )
+    adopted.add_argument("--env", required=True, metavar="E", help="environment of azsqlcd.toml")
+    adopted.add_argument(
+        "--object",
+        required=True,
+        metavar="KEY",
+        help="object key to adopt, for example PROCEDURE:[sales].[usp_x] or TABLE:[sales].[Order]",
+    )
+    adopted.add_argument("--out", metavar="DIR", help="repository root to write into (default: --root)")
+    adopted.add_argument("--overwrite", action="store_true", help="overwrite the file if it already exists")
 
     aligned = add(
         "align",
@@ -1528,7 +1790,9 @@ def parsers() -> tuple[argparse.ArgumentParser, dict[str, argparse.ArgumentParse
         metavar="MIGRATION",
         help="end the park of a migration ([project] park_failed); the next deploy runs it again",
     )
-    resolve.add_argument("--force-no-readback", action="store_true", help="--mark-applied only")
+    resolve.add_argument(
+        "--force-no-readback", action="store_true", help="--mark-applied and --mark-not-applied only"
+    )
     resolve.add_argument("--out", metavar="DIR", help="directory for report.json")
 
     for name, handler, text in (
@@ -1563,6 +1827,18 @@ def parse(argv: Sequence[str] | None = None) -> argparse.Namespace:
         commands["gen"].error("--rename is not used with --resum")
     if args.command == "drift" and (args.export is None) != (args.out is None):
         commands["drift"].error("--export and --out are given together")
+    if args.command == "plan" and not args.connect_only:
+        for flag in ("bundle", "digest", "out"):
+            if getattr(args, flag) is None:
+                commands["plan"].error(f"the following arguments are required: --{flag}")
+    if args.command == "plan" and args.connect_only and (args.bundle is None) != (args.digest is None):
+        commands["plan"].error("--bundle and --digest are given together")
+    if args.command == "deploy" and not args.security:
+        if args.expect_plan_file is None and not args.inline_plan:
+            commands["deploy"].error(
+                "one of the arguments --expect-plan-file --inline-plan is required "
+                "(unless --security is given)"
+            )
     return args
 
 

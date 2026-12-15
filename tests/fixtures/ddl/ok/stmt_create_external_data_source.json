@@ -1,0 +1,4 @@
+{
+  "class": "CreateExternalDataSource",
+  "source": {"class": "ExternalDataSource", "name": "EDS_Lake", "location": "https://stcontoso.blob.core.windows.net/data", "source_type": "BLOB_STORAGE", "database_name": null, "credential": null, "shard_map_name": null, "pushdown": null}
+}

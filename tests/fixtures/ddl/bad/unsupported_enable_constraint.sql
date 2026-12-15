@@ -1,4 +1,4 @@
--- expect: UNSUPPORTED
--- says: CHECK CONSTRAINT
+-- expect: SYNTAX
+-- says: NOCHECK CONSTRAINT
 -- line: 4
-ALTER TABLE [sales].[OrderLine] WITH CHECK CHECK CONSTRAINT [CK_OrderLine_Qty2];
+ALTER TABLE [sales].[OrderLine] WITH CHECK NOCHECK CONSTRAINT [CK_OrderLine_Qty2];
