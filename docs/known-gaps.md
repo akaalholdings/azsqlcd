@@ -2176,19 +2176,31 @@ the offline unit and `FakeDatabase` closed-loop test suite:
     alignment, and P1-5/P1-6 immutable-release-safe `evidence-mode` (`artifact` default, `branch`,
     `release`) with multi-target retry completeness across attempts.
 
-### Still not proven live (as of 2026-12-14)
+- **Live CLI E2E and GitHub Actions + OIDC rehearsal (2026-12-15)**:
+  - Ran `scripts/live_cli_e2e.py` (`P0_preflight` through `P5_optional_security`: 143 passed, 0
+    failed, 1 skipped on single-DB `BLOB_STORAGE` external tables) plus live 101-procedure chunked
+    `--verify-clean` and `ALREADY_PAST` probes against a disposable Azure SQL Database
+    (`docs/live-testing.md`, section 14). Fixed `_partition_schemes_sql` trailing `NEXT USED`
+    destination-slot filtering found during that run.
+  - Ran a live GitHub Actions + Entra OIDC rehearsal on `ubuntu-latest` with `job_workflow_ref`-pinned
+    user-assigned managed identities and zero stored secrets, proving `G2`, `G5`, `G6` (positive and
+    negative `AADSTS700213`), `W1`, `W3`, `W6` to `W10`, `W12`, `W14`, `W15`, `onboard.yml` baseline,
+    `drift.yml` clean and security drift, `P0-2` exact-release `ALREADY_PAST`, `P0-3` fail-closed
+    `require-approval`, and `P1-5`/`P1-6` cross-attempt `artifact` and `branch` evidence.
+  - Fixed a live permission finding uncovered during the OIDC security deploy: `setup-sql --security`
+    now assigns `db_securityadmin` plus `ALTER ANY USER` instead of database-level `WITH GRANT OPTION`
+    (which failed with Azure SQL error `15151` on schema/object `GRANT`, `DENY`, and `REVOKE` while
+    over-granting direct table data access). Schema `plan` and `deploy` identities never receive
+    `db_securityadmin`, and declarative `schema/security/` files still unconditionally refuse it.
 
-- None of the 1.0.0 additions or review hardening fixes above have run against a live Azure SQL
-  Database yet (they are proven by offline unit tests and `FakeDatabase`, including the corrected
-  `sys.external_tables` / `sys.external_data_sources` query). Run `scripts/live_cli_e2e.py` against
-  a disposable Azure SQL Database to prove them live (`docs/live-testing.md`, section 14).
-- Post-login GitHub Actions steps (gate, environment approvals, fail-closed `require-approval` and
-  `prevent-self-review` enforcement, rejected-approval suppression, `<env>-security` job,
-  `evidence-mode` `artifact`/`branch` storage, runner groups, OIDC subject matching against Entra
-  for tags and SHAs, managed-identity runner split) have not yet run on live GitHub Actions runners
-  (G1 to G7, W1 to W15, B1 to B6).
-- Private-repository environment required reviewers depend on GitHub Enterprise; consumer
-  repositories, runner isolation, and production point-in-time restore cutover rehearsals remain
-  operator responsibilities prior to production cutover.
+### Still not proven live (as of 2026-12-15)
+
+- GitHub Enterprise Organisation controls: private-repository required environment reviewers and
+  positive `approved_by` / `prevent_self_review` capture (`W2`), consumer repository rulesets (`W11`),
+  private tool-repository sharing (`G1`), deployment-branch refusal (`G3`), multi-target matrix
+  approval behaviour (`G4`), scheduled matrix `drift` (`W13`), and organisation self-hosted runner
+  groups over private endpoints (`G7`, `W5`, `B1` to `B6`).
+- Consumer repository onboarding, runner isolation, and production point-in-time restore cutover
+  rehearsals remain operator responsibilities prior to production cutover.
 - Live database execution on Windows and Python 3.14 remains unproven (only the offline unit tests
   run on `windows-latest` and Python 3.14 in `ci.yml`).

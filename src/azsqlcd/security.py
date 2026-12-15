@@ -2363,8 +2363,12 @@ def security_drift(desired: SecuritySpec, live: LiveSecurity) -> list[SecurityDr
 _SECURITY_SETUP_HEADER = """\
 -- azsqlcd security setup script. An administrator runs it once in the target database after
 -- `azsqlcd setup-sql` has created schema azsqlcd and bound azsqlcd.meta.
--- It is safe to run again: every CREATE is behind a check and no db_owner or CONTROL right is granted.
--- To restrict GRANT/DENY/REVOKE further, narrow the WITH GRANT OPTION statement to specific schemas."""
+-- It is safe to run again: every CREATE is behind a check and no db_owner, db_ddladmin,
+-- CONTROL or direct table data access (SELECT/INSERT/UPDATE/DELETE) is granted.
+-- Uses db_securityadmin + ALTER ANY USER so schema- and object-level GRANT/DENY/REVOKE work
+-- on Azure SQL Database (database-level WITH GRANT OPTION fails with error 15151 on schema
+-- and object grants, denies and revokes). Keep separate_identity mode in production so the
+-- schema deploy identity never holds db_securityadmin."""
 
 
 def _stop_batch(message: str) -> str:
@@ -2386,7 +2390,10 @@ def setup_security_sql(
     """Emit idempotent T-SQL creating and granting least-privilege rights for security deploys.
 
     Checks ``[azsqlcd].[meta]`` (project, state_version and environment) BEFORE creating any user
-    or granting any permission. Never grants ``db_owner``, ``db_securityadmin`` or ``CONTROL``.
+    or granting any permission. Adds the dedicated security principal to ``db_securityadmin`` and
+    grants ``ALTER ANY USER`` so database-, schema- and object-scoped ``GRANT``/``DENY``/``REVOKE``
+    and Entra user management work on Azure SQL Database without granting ``db_owner``,
+    ``db_ddladmin``, ``CONTROL`` or direct table data access.
 
     ``security_principal`` may be either:
       - an Entra ID client ID GUID, which creates ``azsqlcd-<project>-<env>-security`` (or
@@ -2506,12 +2513,14 @@ def setup_security_sql(
         )
 
     add(
-        "manage Entra ID / Managed Identity database users without db_owner.",
-        f"GRANT ALTER ANY USER TO {quoted_user};",
+        "manage custom database roles, role memberships, and GRANT/DENY/REVOKE across database, "
+        "schema and object scopes without db_owner, db_ddladmin, CONTROL or direct table data access.",
+        f"ALTER ROLE [db_securityadmin] ADD MEMBER {quoted_user};",
     )
     add(
-        "manage custom database roles and non-privileged role memberships without db_owner.",
-        f"GRANT ALTER ANY ROLE TO {quoted_user};",
+        "manage Entra ID / Managed Identity database users without db_owner "
+        "(db_securityadmin does not include ALTER ANY USER).",
+        f"GRANT ALTER ANY USER TO {quoted_user};",
     )
     add(
         "read catalog metadata of principals, schemas and objects.",
@@ -2524,11 +2533,6 @@ def setup_security_sql(
     add(
         "read and write azsqlcd run, step and object rows (no DELETE).",
         f"GRANT SELECT, INSERT, UPDATE ON SCHEMA::{schema_quoted} TO {quoted_user};",
-    )
-    add(
-        "delegate standard application permissions via GRANT/DENY/REVOKE without db_owner or CONTROL.",
-        f"GRANT SELECT, INSERT, UPDATE, DELETE, EXECUTE, REFERENCES, VIEW DEFINITION, SHOWPLAN "
-        f"TO {quoted_user} WITH GRANT OPTION;",
     )
     add("restore normal execution after any earlier guard.", "SET NOEXEC OFF;")
 

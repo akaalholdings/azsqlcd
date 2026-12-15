@@ -821,25 +821,43 @@ def test_setup_security_sql_meta_guard_precedes_user_and_grants_least_privilege(
     create_user_idx = next(
         i for i, b in enumerate(script_batches) if "CREATE USER [azsqlcd-sales-prod-security]" in b
     )
-    first_grant_idx = next(i for i, b in enumerate(script_batches) if b.splitlines()[-1].startswith("GRANT "))
+    first_grant_idx = next(
+        i for i, b in enumerate(script_batches) if b.splitlines()[-1].startswith(("ALTER ROLE ", "GRANT "))
+    )
 
     assert meta_exists_idx < project_guard_idx < env_guard_idx < create_user_idx < first_grant_idx
     assert script_batches[-1].endswith("SET NOEXEC OFF;")
 
-    # Required least-privilege grants present.
+    # Required rights: db_securityadmin for schema/object GRANT/DENY/REVOKE + roles,
+    # ALTER ANY USER for Entra external users, metadata reads, and azsqlcd state writes.
     joined = "\n".join(script_batches)
+    assert "ALTER ROLE [db_securityadmin] ADD MEMBER [azsqlcd-sales-prod-security];" in joined
     assert "GRANT ALTER ANY USER TO [azsqlcd-sales-prod-security];" in joined
-    assert "GRANT ALTER ANY ROLE TO [azsqlcd-sales-prod-security];" in joined
     assert "GRANT VIEW DEFINITION TO [azsqlcd-sales-prod-security];" in joined
     assert "GRANT VIEW DATABASE STATE TO [azsqlcd-sales-prod-security];" in joined
     assert "GRANT SELECT, INSERT, UPDATE ON SCHEMA::[azsqlcd] TO [azsqlcd-sales-prod-security];" in joined
-    assert "WITH GRANT OPTION;" in joined
+    # Database-level WITH GRANT OPTION both over-grants direct data access and fails with
+    # Azure SQL error 15151 on schema/object GRANT/DENY/REVOKE.
+    assert "WITH GRANT OPTION" not in "\n".join(
+        line for line in joined.splitlines() if not line.lstrip().startswith("--")
+    )
 
-    # No high-privilege roles, CONTROL, IMPERSONATE, or PASSWORD in executable SQL tokens.
+    # No db_owner, db_ddladmin, direct data roles, CONTROL, IMPERSONATE, or PASSWORD in executable SQL.
     for batch in script_batches:
         toks = lex.significant(lex.tokenize(batch))
         ident_and_words = {t.value.upper() for t in toks if t.kind in ("word", "bident", "qident")}
-        assert not (ident_and_words & {"DB_OWNER", "DB_SECURITYADMIN", "CONTROL", "IMPERSONATE", "PASSWORD"})
+        assert not (
+            ident_and_words
+            & {
+                "DB_OWNER",
+                "DB_DDLADMIN",
+                "DB_DATAREADER",
+                "DB_DATAWRITER",
+                "CONTROL",
+                "IMPERSONATE",
+                "PASSWORD",
+            }
+        )
 
 
 def test_setup_security_sql_supports_display_name_and_shared_deploy_mode_and_validates_inputs():
@@ -848,6 +866,7 @@ def test_setup_security_sql_supports_display_name_and_shared_deploy_mode_and_val
 
     shared = setup_security_sql("sales", "dev", SECURITY_CLIENT_ID, mode="shared_deploy_identity")
     assert "CREATE USER [azsqlcd-sales-dev-deploy] WITH SID = 0x" in shared
+    assert "ALTER ROLE [db_securityadmin] ADD MEMBER [azsqlcd-sales-dev-deploy];" in shared
     assert "GRANT ALTER ANY USER TO [azsqlcd-sales-dev-deploy];" in shared
 
     with pytest.raises(ToolError) as bad_mode:

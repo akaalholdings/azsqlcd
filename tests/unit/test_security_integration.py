@@ -121,11 +121,13 @@ def test_setup_sql_security_cli_and_disabled_refusal(tmp_path: Path, capsys: pyt
     )
     assert rc_on == 0
     script = capsys.readouterr().out
+    assert "ALTER ROLE [db_securityadmin] ADD MEMBER [azsqlcd-sales-dev-security];" in script
     assert "GRANT ALTER ANY USER TO [azsqlcd-sales-dev-security];" in script
-    assert "GRANT ALTER ANY ROLE TO [azsqlcd-sales-dev-security];" in script
     non_comments = "\n".join(line for line in script.splitlines() if not line.lstrip().startswith("--"))
     assert "db_owner" not in non_comments.lower()
+    assert "db_ddladmin" not in non_comments.lower()
     assert "control database" not in non_comments.lower()
+    assert "with grant option" not in non_comments.lower()
 
 
 def test_separate_identity_closed_loop_deploy_security_and_drift():

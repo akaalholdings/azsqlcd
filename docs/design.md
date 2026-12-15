@@ -1100,7 +1100,10 @@ one environment does not manage", is the procedure.
   `GRANT`/`DENY`/`REVOKE` files under `schema/security/`, with an unconditional blocklist for
   high-privilege roles and permissions (`db_owner`, `db_securityadmin`, `CONTROL`, etc.). Default
   `mode = "separate_identity"` deploys via `azsqlcd deploy --security` (and the optional `stage.yml`
-  `security` job in `<env>-security`), recording `command = 'resolve'` / `step.kind = 'resolve'` so
+  `security` job in `<env>-security`) using a dedicated principal provisioned by
+  `azsqlcd setup-sql --security` (`db_securityadmin` + `ALTER ANY USER`, without `db_owner`,
+  `db_ddladmin`, `CONTROL` or direct table data access; `plan` and `deploy` identities never receive
+  `db_securityadmin`), recording `command = 'resolve'` / `step.kind = 'resolve'` so
   `STATE_VERSION = 1` stays unchanged and `recorded_release_seq` never advances ahead of schema
   deploys. `mode = "shared_deploy_identity"` appends a `security` unit to normal `plan`/`deploy`.
   `DROPPED_MODULE_GRANTS` notes run on `DROP_MODULE` regardless of `[security] enabled`.

@@ -2527,6 +2527,50 @@ def pass_p5_optional_security(ctx: RunContext) -> PassResult:
                     detail=f"role count={role_exists}",
                 )
             )
+            sec_user = f"azsqlcd-{PROJECT}-{ENV}-security"
+            sec_user_lit = names.sql_literal(sec_user)
+            q_schema = names.quote(SCHEMA)
+            q_role = names.quote(SECURITY_ROLE)
+            q_table = names.qualified(SCHEMA, "Customer")
+            impersonate_sql = (
+                "BEGIN TRANSACTION;\n"
+                "BEGIN TRY\n"
+                f"    EXECUTE AS USER = {sec_user_lit};\n"
+                "    IF IS_MEMBER(N'db_owner') = 1 OR IS_MEMBER(N'db_ddladmin') = 1\n"
+                "        THROW 51001, N'security user unexpectedly holds db_owner or db_ddladmin', 1;\n"
+                f"    GRANT SELECT ON SCHEMA::{q_schema} TO {q_role};\n"
+                f"    DENY DELETE ON SCHEMA::{q_schema} TO {q_role};\n"
+                f"    GRANT VIEW DEFINITION TO {q_role};\n"
+                f"    IF OBJECT_ID({names.sql_literal(q_table)}, N'U') IS NOT NULL\n"
+                "    BEGIN\n"
+                f"        GRANT SELECT ON OBJECT::{q_table} TO {q_role};\n"
+                f"        REVOKE SELECT ON OBJECT::{q_table} FROM {q_role};\n"
+                "    END\n"
+                "    REVERT;\n"
+                "    ROLLBACK TRANSACTION;\n"
+                "END TRY\n"
+                "BEGIN CATCH\n"
+                f"    IF USER_NAME() = {sec_user_lit} REVERT;\n"
+                "    IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;\n"
+                "    THROW;\n"
+                "END CATCH;"
+            )
+            try:
+                ctx.inspector.execute(impersonate_sql)
+                checks.append(
+                    CheckResult(
+                        name="p5_security: security principal impersonation GRANT/DENY/REVOKE check",
+                        status=PASS,
+                    )
+                )
+            except SqlError as error:
+                checks.append(
+                    CheckResult(
+                        name="p5_security: security principal impersonation GRANT/DENY/REVOKE check",
+                        status=FAIL,
+                        detail=safe_sql_error(error, ctx.redactions),
+                    )
+                )
 
     return PassResult(
         pass_id="P5_optional_security",
