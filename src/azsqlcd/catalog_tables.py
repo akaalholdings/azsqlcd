@@ -615,7 +615,7 @@ def _partition_schemes_sql(scope: _Scope) -> str | None:
         "JOIN sys.partition_functions AS pf ON pf.[function_id] = ps.[function_id] "
         "JOIN sys.destination_data_spaces AS dds ON dds.[partition_scheme_id] = ps.[data_space_id] "
         "JOIN sys.data_spaces AS fg ON fg.[data_space_id] = dds.[data_space_id] "
-        f"WHERE {where} ORDER BY ps.[name], dds.[destination_id];"
+        f"WHERE {where} AND dds.[destination_id] <= pf.[fanout] ORDER BY ps.[name], dds.[destination_id];"
     )
 
 
@@ -1590,12 +1590,14 @@ def _partition_scheme(group: Rows) -> _Built:
     fgs = tuple(str(r[3]) for r in ordered)
     if len({fold(fg) for fg in fgs}) == 1:
         obj = PartitionScheme(name, fn_name, all_to=fgs[0])
+        capture_fgs = [fgs[0]]
     else:
         obj = PartitionScheme(name, fn_name, filegroups=fgs)
+        capture_fgs = list(fgs)
     capture = {
         "kind": "PARTITION_SCHEME",
         "function": fn_name,
-        "filegroups": list(fgs),
+        "filegroups": capture_fgs,
     }
     return obj, capture, []
 

@@ -868,7 +868,7 @@ Still not proven: the 0.3.0 features on GitHub Actions; the other items that
 
 Added in 1.0.0 to verify the full command line and every 1.0.0 object type against a real,
 disposable Azure SQL Database. The script has offline unit tests in
-`tests/unit/test_live_cli_e2e.py` and has not yet been executed against a live Azure SQL Database.
+`tests/unit/test_live_cli_e2e.py` and passed all six passes (`P0` to `P5`) live on 2026-12-15.
 
 ### Safety fences (enforced before any connection)
 
@@ -909,3 +909,28 @@ Add `--with-security` to include `P5_optional_security` (requires an Entra admin
 principal permitted to create roles and grant permissions on the disposable database), or
 `--passes P0_preflight,P1_core_lifecycle` to run a subset, or `--keep` to inspect objects after the
 run.
+
+### First live CLI E2E run (2026-12-15)
+
+Ran against a temporary disposable Basic-tier Azure SQL Database (`EngineEdition = 5`,
+`SQL_Latin1_General_CP1_CI_AS`, database-level Change Tracking enabled, Entra CLI authentication,
+`mssql-python` 1.15.0, `--verify-clean` enabled on every deploy). The disposable database and
+temporary firewall rule were deleted immediately after the run.
+
+| Pass / probe | Result | Notes |
+|---|---|---|
+| `P0_preflight` | 6 pass, 0 fail | `setup-sql` idempotent apply, `plan --connect-only`, `lint`, `verify`, `build` |
+| `P1_core_lifecycle` | 11 pass, 0 fail | `gen`, `verify`, `build`, `plan`, `deploy --verify-clean`, `drift`, exit 30, `align`, `resolve --accept-drift`, re-deploy |
+| `P2_partitions_and_external` | 45 pass, 0 fail, 1 skipped | Partition function/scheme, per-partition compression, `REBUILD PARTITION = 2`, `SWITCH`, `SPLIT RANGE`, `MERGE RANGE`, `EXTERNAL DATA SOURCE` with `[env.disposable.vars]`; `CREATE EXTERNAL TABLE` over `TYPE = BLOB_STORAGE` cleanly skipped on single Azure SQL Database (unsupported data source type) |
+| `P3_views_props_ct_state` | 57 pass, 0 fail | Schema-bound indexed view with `UNIQUE CLUSTERED INDEX`, `MS_Description` extended properties, table-level Change Tracking, constraint `NOCHECK`/`CHECK`, trigger `DISABLE`/`ENABLE`, index `DISABLE`/`REBUILD` |
+| `P4_escape_hatch_and_adopt` | 16 pass, 0 fail | `-- azsqlcd:ddl`, `fmt --check`, `export` (including fixed `sys.external_tables` / `sys.external_data_sources` catalog queries), `baseline --schema`, clean `drift`, `adopt`, `resolve --adopt-module` |
+| `P5_optional_security` | 8 pass, 0 fail | `setup-sql --security` idempotent apply, `deploy --security`, custom role + schema `SELECT` grant verified in catalog |
+| Live P0-1 / P0-2 probe | pass | 101 existing procedures baselined and overwritten across 2 chunks (`[100, 1]`) with `table_model = true` and `--verify-clean` confirming `NOOP`; `ALREADY_PAST` `exact_release_applied` verified live (`True` for applied release, `False` for wrong tool digest and skipped release) |
+
+Live finding fixed before the final green run: `_partition_schemes_sql` in `catalog_tables.py` now
+filters `dds.[destination_id] <= pf.[fanout]` and normalises `ALL TO` scheme captures so SQL Server's
+trailing `NEXT USED` destination slot after `MERGE RANGE` (and partition-count changes after
+`SPLIT RANGE`) never produce false `DRIFT_FOUND`.
+
+Still unproven live: GitHub Actions end-to-end promotion with Entra OIDC, environment approvals, and
+runner groups (`G1` to `G7`, `W1` to `W15` in `docs/known-gaps.md`).

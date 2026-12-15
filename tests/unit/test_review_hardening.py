@@ -1346,3 +1346,40 @@ def test_verify_workflow_sqlproj_step_validates_path_and_runs_dotnet_build(tmp_p
     assert (good_dir / "log.txt").read_text(encoding="utf-8").splitlines() == [
         "dotnet build sql/db.sqlproj -p:NetCoreBuild=true --nologo"
     ]
+
+
+def test_partition_scheme_catalog_query_excludes_next_used_and_normalises_all_to():
+    """Live Azure SQL regression: MERGE RANGE leaves a trailing NEXT USED row in
+    sys.destination_data_spaces (destination_id = fanout + 1), and SPLIT/MERGE change partition
+    count on ALL TO schemes without changing the scheme definition."""
+    sql = catalog_tables._partition_schemes_sql(catalog_tables._Scope(True, include_extended=True))
+    assert sql is not None
+    assert "dds.[destination_id] <= pf.[fanout]" in sql
+
+    # ALL TO ([PRIMARY]) produces the same capture before and after SPLIT/MERGE partition count changes.
+    _, cap_3, _ = catalog_tables._partition_scheme(
+        [
+            ("PS_Year", "PF_Year", 1, "PRIMARY"),
+            ("PS_Year", "PF_Year", 2, "PRIMARY"),
+            ("PS_Year", "PF_Year", 3, "PRIMARY"),
+        ]
+    )
+    _, cap_4, _ = catalog_tables._partition_scheme(
+        [
+            ("PS_Year", "PF_Year", 1, "PRIMARY"),
+            ("PS_Year", "PF_Year", 2, "PRIMARY"),
+            ("PS_Year", "PF_Year", 3, "PRIMARY"),
+            ("PS_Year", "PF_Year", 4, "PRIMARY"),
+        ]
+    )
+    assert cap_3 == cap_4 == {"kind": "PARTITION_SCHEME", "function": "PF_Year", "filegroups": ["PRIMARY"]}
+
+    # Distinct per-partition filegroups keep their exact list and detect drift.
+    _, cap_fg, _ = catalog_tables._partition_scheme(
+        [
+            ("PS_Year", "PF_Year", 1, "PRIMARY"),
+            ("PS_Year", "PF_Year", 2, "FG_Archive"),
+        ]
+    )
+    assert cap_fg["filegroups"] == ["PRIMARY", "FG_Archive"]
+    assert cap_fg != cap_3
