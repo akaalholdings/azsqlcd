@@ -1162,16 +1162,23 @@ mode = "separate_identity"  # default; or "shared_deploy_identity"
 ```
 
 1. Add `security_identity` to `[identities]` and each `[env.<name>]` in `azsqlcd.toml`.
-2. Print and run the least-privilege security identity setup script:
+2. Print and run the security identity setup script:
    `azsqlcd setup-sql --security --env <env> --target <target>`.
-3. In `separate_identity` mode, schema deploys stay least-privilege (`db_ddladmin` only) and never
-   run security statements. When `plan` detects security changes, it records `SECURITY_PENDING:` in
-   `plan.json`. Uncomment `# security: true` (and `# runs-on-security:` when splitting
-   managed-identity runners) in `.github/workflows/db.yml` to run `azsqlcd deploy --security` behind
-   the gated `<env>-security` GitHub environment.
-4. High-privilege roles and permissions (`db_owner`, `db_securityadmin`, `db_accessadmin`,
-   `CONTROL`, `ALTER ANY USER`, `TAKE OWNERSHIP`, and related grants) are unconditionally refused
-   by `lint`, `plan`, and `deploy`.
+   It creates the dedicated security principal and assigns `db_securityadmin` plus `ALTER ANY USER`,
+   `VIEW DEFINITION`, `VIEW DATABASE STATE`, and `SELECT, INSERT, UPDATE ON SCHEMA::[azsqlcd]`
+   (no `db_owner`, no `db_ddladmin`, no `CONTROL`, and no direct `SELECT`/`INSERT`/`UPDATE`/`DELETE`
+   on application tables). `db_securityadmin` is required on Azure SQL Database so schema- and
+   object-scoped `GRANT`, `DENY`, and `REVOKE` statements succeed (database-level `WITH GRANT OPTION`
+   fails with SQL error `15151` on schema and object grants, denies, and revokes).
+3. Keep `mode = "separate_identity"` (the default) in production so schema deploys stay
+   `db_ddladmin`-only and never hold `db_securityadmin` or `ALTER ANY USER`. When `plan` detects
+   security changes, it records `SECURITY_PENDING:` in `plan.json`. Uncomment `# security: true`
+   (and `# runs-on-security:` when splitting managed-identity runners) in `.github/workflows/db.yml`
+   to run `azsqlcd deploy --security` behind the gated `<env>-security` GitHub environment.
+4. Declarative files under `schema/security/` are still unconditionally blocked by `lint`, `plan`,
+   and `deploy` from granting or altering high-privilege roles (`db_owner`, `db_securityadmin`,
+   `db_accessadmin`, `db_ddladmin`, `db_backupoperator`) or escalation permissions (`CONTROL`,
+   `ALTER ANY USER`, `ALTER ANY ROLE`, `TAKE OWNERSHIP`, and related grants).
 5. Use `scripts/setup_repo.py --repo <owner>/<db-repo> --print-azure --with-security` (and `--bump`
    when upgrading tags) to generate the federated credentials for the `<env>-security` environments.
 

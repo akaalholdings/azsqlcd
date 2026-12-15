@@ -932,5 +932,38 @@ filters `dds.[destination_id] <= pf.[fanout]` and normalises `ALL TO` scheme cap
 trailing `NEXT USED` destination slot after `MERGE RANGE` (and partition-count changes after
 `SPLIT RANGE`) never produce false `DRIFT_FOUND`.
 
-Still unproven live: GitHub Actions end-to-end promotion with Entra OIDC, environment approvals, and
-runner groups (`G1` to `G7`, `W1` to `W15` in `docs/known-gaps.md`).
+### First live GitHub Actions + Entra OIDC rehearsal (2026-12-15)
+
+Ran end to end on GitHub-hosted `ubuntu-latest` runners against a private scratch database
+repository, two temporary Basic-tier Azure SQL Databases (`EngineEdition = 5`), and four temporary
+user-assigned managed identities (split plan, dev deploy, test deploy, and test security) with
+`job_workflow_ref`-pinned immutable OIDC subjects and zero stored secrets. All temporary databases,
+firewall rules, managed identities, and rehearsal branches were deleted immediately afterwards and
+verified by read-back.
+
+| Scenario | Result | Observed evidence |
+|---|---|---|
+| OIDC login + `WITH SID` + artefact evidence (`G2`, `P1-6`) | pass | `azure/login@v3` with `allow-no-subscriptions: true` and zero Azure RBAC roles authenticated `WITH SID = 0x..., TYPE = E` users with no Entra directory lookup; `evidence-mode: artifact` stored evidence without mutating the GitHub Release |
+| `onboard.yml` (`action=baseline`) + tag rebuild (`G5`) | pass | Baselined both `dev` and `test` via OIDC and verified deterministic tag rebuild digest matching |
+| Full `db.yml` promotion (ungated `dev` -> gated `test`) | pass | Split read-only plan and deploy identities, `--expect-plan-file` lock revalidation, `--verify-clean`, and `evidence-mode: branch` pushing evidence to orphan branch `azsqlcd-evidence` |
+| PR `verify.yml` -> merge -> `deploy --security` -> failed-job retry (`W3`, `W7`, `P1-5`) | pass | PR verified offline; schema migration and security deploy ran on separate identities; failed-job rerun reused Attempt 1 plan artefacts (`W7`), preserved both Attempt 1 and Attempt 2 security reports on `azsqlcd-evidence` (`P1-5`), and updated the existing incident issue without duplicating it (`W3`) |
+| `drift.yml` clean and security drift | pass | Clean target exited 0; target without security deploy exited 30 (`DRIFT_FOUND`) listing missing role and schema grant |
+| `ALREADY_PAST` exact release proof (`P0-2`) | pass | Re-promoting an earlier release verified `exact_release_applied=true` on both `dev` and `test` before allowing progression |
+| Entra OIDC `job_workflow_ref` negative bypass (`G6`) | pass | Calling `azure/login` from an unauthorised workflow file in `dev` was rejected by Entra with `AADSTS700213` |
+| Fail-closed `require_approval` (`P0-3`) | pass | `require_approval = true` with `gated = false` refused at `build` (`CONFIG_INVALID`); gated `test` with `require-approval: true` and no required reviewers failed closed in `deploy` before `azure/login` and skipped database sign-in |
+
+Live finding uncovered and fixed after this rehearsal: `azsqlcd setup-sql --security` previously
+emitted database-level `GRANT SELECT, INSERT, UPDATE, DELETE, ... WITH GRANT OPTION`, which both
+over-granted direct table data access and failed under the real security managed identity with Azure
+SQL error `15151` on `GRANT ... ON SCHEMA::[...]`, `OBJECT::[...]`, `DENY`, and `REVOKE`.
+`setup_security_sql` now assigns `ALTER ROLE [db_securityadmin] ADD MEMBER ...` plus
+`GRANT ALTER ANY USER` (verified live on Azure SQL Database via rolled-back `EXECUTE AS USER` for
+schema `GRANT`, object `GRANT`/`REVOKE`, schema `DENY`, and database `GRANT`, without `db_owner`,
+`db_ddladmin`, `CONTROL`, or direct table data access), and `P5_optional_security` in
+`scripts/live_cli_e2e.py` now includes an impersonated `EXECUTE AS USER` check.
+
+Still unproven live (requires a GitHub Enterprise Organisation): private-repository required
+environment reviewers and positive `approved_by` / `prevent_self_review` enforcement (`W2`),
+private tool-repository workflow sharing (`G1`), branch-policy and multi-target approval rules
+(`G3`, `G4`), organisation self-hosted runner groups over private endpoints (`G7`, `W5`), and live
+Windows / Python 3.14 database runs.

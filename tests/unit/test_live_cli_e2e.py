@@ -778,3 +778,5 @@ def test_p5_optional_security_generates_valid_files_and_invokes_deploy_security(
     res = live_cli_e2e.pass_p5_optional_security(ctx)
     assert res.status == live_cli_e2e.PASS, res.checks
     assert any(args[:2] == ["deploy", "--security"] for args in calls), calls
+    expected_user = f"azsqlcd-{live_cli_e2e.PROJECT}-{live_cli_e2e.ENV}-security"
+    assert any(f"EXECUTE AS USER = N'{expected_user}'" in b for b in session.batches)
